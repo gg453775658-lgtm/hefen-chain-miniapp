@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {emptyState} from '../server/model.mjs';
+import {placeSupplyOrder,supplyQuote,supplyView,supplyPayment,supplyCancel,supplyDispatch,supplyReceipt} from '../server/supply.mjs';
+
+const n=new Date('2026-12-16T07:00:00Z');
+const gen=(state,requestId='raw-order-001',qty=2)=>placeSupplyOrder(state,'longxu',{requestId,items:[{productId:'rice-pho',qty}]},n);
+test('截单时间使用北京时间，跨日顺延且节点按店',()=>{
+  assert.equal(supplyQuote('longxu',n).deliveryDate,'2026-12-17');
+  assert.equal(supplyQuote('wanxiu',new Date('2026-12-16T08:00:00Z')).deliveryDate,'2026-12-18');
+  assert.equal(supplyQuote('longxu',n).nodes[1].id,'longxu-hub');
+});
+test('余额不可超扣、退款只返一次、另一家不可读或付',()=>{
+  const s=emptyState(),too=gen(s,'raw-order-high',20);
+  assert.throws(()=>supplyPayment(s,'longxu',too.id,{action:'wallet'},n),/余额不足/);
+  assert.deepEqual(supplyView(s,'wanxiu',n).orders,[]);
+  assert.throws(()=>supplyPayment(s,'wanxiu',too.id,{action:'wallet'},n),/不存在/);
+  const o=gen(s);
+  supplyPayment(s,'longxu',o.id,{action:'wallet'},n);
+  supplyPayment(s,'longxu',o.id,{action:'wallet'},n);
+  assert.equal(supplyView(s,'longxu',n).wallet.balanceFen,40400);
+  supplyCancel(s,'longxu',o.id,{},n);
+  supplyCancel(s,'longxu',o.id,{},n);
+  const {wallet}=supplyView(s,'longxu',n);
+  assert.equal(wallet.balanceFen,50000);
+  assert.deepEqual(wallet.entries.map(x=>x.amountFen),[-9600,9600]);
+  assert.deepEqual(s.ledger,[]);
+});
+test('扫描凭证、配送顺序、差异签收和申请重放',()=>{
+  const s=emptyState(),o=gen(s);
+  assert.equal(o.status,'submitted');assert.equal(o.deliveryStatus,'await_pay');
+  assert.throws(()=>supplyDispatch(s,o.id,{action:'pack'},n),/付款/);
+  const {paymentIntentId}=supplyPayment(s,'longxu',o.id,{action:'qr_intent'},n);
+  assert.throws(()=>supplyPayment(s,'longxu',o.id,{action:'qr_confirm',intentId:'wrong'},n),/凭证/);
+  supplyPayment(s,'longxu',o.id,{action:'qr_confirm',intentId:paymentIntentId},n);
+  assert.equal(supplyView(s,'longxu',n).wallet.balanceFen,50000);
+  supplyDispatch(s,o.id,{action:'pack'},n);
+  assert.throws(()=>supplyCancel(s,'longxu',o.id,{},n),/备货/);
+  supplyDispatch(s,o.id,{action:'dispatch'},n);
+  assert.throws(()=>supplyDispatch(s,o.id,{action:'deliver'},n),/分拨/);
+  supplyDispatch(s,o.id,{action:'arrive',nodeId:'longxu-hub'},n);
+  supplyDispatch(s,o.id,{action:'deliver'},n);
+  assert.throws(()=>supplyReceipt(s,'longxu',o.id,{items:[{productId:'rice-pho',acceptedQty:3}]},n),/数量/);
+  const receipt={items:[{productId:'rice-pho',acceptedQty:1}]};
+  const first=supplyReceipt(s,'longxu',o.id,receipt,n);
+  assert.equal(first.applied,true);
+  assert.deepEqual(first.accepted,receipt.items);
+  assert.equal(o.deliveryStatus,'received_with_issue');
+  assert.equal(supplyReceipt(s,'longxu',o.id,receipt,n).applied,false);
+  assert.throws(()=>supplyReceipt(s,'longxu',o.id,{items:[{productId:'rice-pho',acceptedQty:2}]},n),/不能再次修改/);
+  supplyDispatch(s,o.id,{action:'resolve_issue',note:'联系门店核对缺件，不自动退款'},n);
+  assert.ok(o.issueResolution?.at);
+  assert.deepEqual(s.ledger,[]);
+});

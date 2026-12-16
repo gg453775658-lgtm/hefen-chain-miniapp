@@ -1,0 +1,30 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import vm from 'node:vm';
+import {createDemoServer} from '../server/index.mjs';
+
+test('网页版门店和总部工作台可从真实 HTTP 渲染采购、余额和配送动作', async t=>{
+ const server=createDemoServer({db:null,now:()=>new Date('2026-12-16T04:00:00Z')});
+ server.listen(0,'127.0.0.1');await once(server,'listening');
+ t.after(()=>new Promise(resolve=>server.close(resolve)));
+ const origin='http://127.0.0.1:'+server.address().port;
+ const screen={innerHTML:''}, message={textContent:''}, handlers={};
+ const headers={'content-type':'application/json','x-demo-role':'store','x-demo-store':'longxu'};
+ const post=(url,data)=>fetch(origin+url,{method:'POST',headers,body:JSON.stringify(data)}).then(r=>r.json());
+ const po=await post('/api/procurement',{requestId:'workbench-supply-001',items:[{productId:'rice-pho',qty:1}]});
+ assert.ok(po.id);
+ const markup=await (await fetch(origin+'/')).text();
+ assert.match(markup, /id="screen"/);
+ const script=await (await fetch(origin+'/app.js')).text();
+ const dom={querySelector:q=>q==='#screen'?screen:message,querySelectorAll:()=>[],addEventListener:(k,f)=>(handlers[k]??=[]).push(f)};
+ vm.runInNewContext(script,{document:dom,localStorage:{},crypto,Intl,FormData,console,fetch:(path,init)=>fetch(origin+path,init)});
+ for(let i=0;i<40&&!screen.innerHTML;i++)await new Promise(r=>setTimeout(r,10));
+ assert.match(screen.innerHTML,/招牌鲜汤牛肉河粉/);
+ await handlers.click[0]({target:{closest:()=>({dataset:{mode:'store'},type:'button'})}});
+ assert.match(screen.innerHTML,/工厂采购商城/);assert.match(screen.innerHTML,/演示|模拟余额/);
+ assert.match(screen.innerHTML,/龙圩分拨站/);assert.match(screen.innerHTML,/生成扫码付款单/);
+ await post('/api/supply/orders/'+po.id+'/pay',{action:'wallet'});
+ await handlers.click[0]({target:{closest:()=>({dataset:{mode:'hq'},type:'button'})}});
+ assert.match(screen.innerHTML,/工厂供货与配送/);assert.match(screen.innerHTML,/确认备货/);
+});

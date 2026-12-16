@@ -3,10 +3,12 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  Fault, requireThat, stores, products, supplies, bizDate, storeById, seedState,
-  createOrder, payOrder, refundOrder, changeStatus, createProcurement, settle,
+  Fault, requireThat, stores, products, bizDate, storeById, seedState,
+  createOrder, payOrder, refundOrder, changeStatus, settle,
   hqView, updateBanner,
 } from './model.mjs';
+import {supplyView,placeSupplyOrder,supplyPayment,supplyDispatch,supplyReceipt,supplyCancel} from './supply.mjs';
+import {visibleCatalog,inventoryView,reserveRetail,consumeRetail,pendingExpired,acceptProcurementStock} from './inventory.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const defaultDb=resolve(root,'.data/demo.json');
@@ -52,7 +54,7 @@ async function requestBody(req){
 }
 function actor(req){
   const role=req.headers['x-demo-role'];
-  if(role==='hq')return {role};
+  if(role==='hq'||role==='logistics')return {role};
   if(role==='store')return {role,storeId:storeById(req.headers['x-demo-store']).id};
   requireThat(role===undefined,'无效的演示角色',403);
   return {role:'customer'};
@@ -60,6 +62,11 @@ function actor(req){
 function canOperate(who,storeId){return who.role==='hq' || (who.role==='store' && who.storeId===storeId);}
 function requireOperator(who,storeId){requireThat(canOperate(who,storeId),'不能操作此门店的订单',403);}
 const requireHQ=who=>requireThat(who.role==='hq','仅供总部演示角色操作',403);
+function publicLogistics(order){
+  const {id,number,storeId,deliveryStatus,deliveryDate,plannedStart,plannedEnd,nodes,events,dispatchedAt,deliveredAt,receivedAt,receipt,issue,issueResolution,sla}=order;
+  return {id,number,storeId,deliveryStatus,deliveryDate,plannedStart,plannedEnd,nodes,events,dispatchedAt,deliveredAt,receivedAt,receipt,issue,issueResolution,sla,
+    items:order.items.map(({productId,name,qty,unit})=>({productId,name,qty,unit}))};
+}
 
 export function createDemoServer({db=defaultDb,now=()=>new Date()}={}){
   let state=load(db,now());
@@ -80,18 +87,24 @@ export function createDemoServer({db=defaultDb,now=()=>new Date()}={}){
       if(pathname==='/api/health' && method==='GET')return json(res,{mode:'simulation',businessDate:day});
       if(pathname==='/api/catalog' && method==='GET'){
         const store=storeById(searchParams.get('storeId')||stores[0].id);
-        return json(res,{store,stores,banner:state.banner,products});
+        return json(res,{store,stores,banner:state.banner,...visibleCatalog(state,store.id,products,clock)});
       }
       if(pathname==='/api/orders' && method==='GET'){
         const clientId=searchParams.get('clientId'), storeId=searchParams.get('storeId');
         if(storeId)requireOperator(who,storeById(storeId).id);
         else if(who.role!=='hq')requireThat(typeof clientId==='string'&&/^[\w-]{8,90}$/.test(clientId),'缺少有效客户端编号',400);
         const list=state.orders.filter(x=>(!storeId||x.storeId===storeId)&&(!clientId||x.clientId===clientId));
-        return json(res,{orders:[...list].reverse()});
+        return json(res,{orders:[...list].reverse().map(order=>pendingExpired(order,clock)?{...order,status:'expired'}:order)});
       }
       if(pathname==='/api/procurement' && method==='GET'){
         requireThat(who.role==='store','采购仅供门店演示角色使用',403);
-        return json(res,{products:supplies,orders:state.procurement.filter(o=>o.storeId===who.storeId).reverse()});
+        return json(res,{...supplyView(state,who.storeId,clock),inventory:inventoryView(state,who.storeId,clock)});
+      }
+      if(pathname==='/api/supply/overview' && method==='GET'){
+        requireThat(who.role==='hq'||who.role==='logistics','采购配送仅供总部和配送员查看',403);
+        const v=supplyView(state,null,clock);
+        if(who.role==='logistics')return json(res,{stores,orders:v.orders.filter(x=>['in_transit','delivered'].includes(x.deliveryStatus)).map(publicLogistics)});
+        return json(res,{orders:v.orders,products:v.products,stores,inventory:stores.map(x=>inventoryView(state,x.id,clock))});
       }
       if(pathname==='/api/hq' && method==='GET'){
         requireHQ(who);
@@ -104,9 +117,28 @@ export function createDemoServer({db=defaultDb,now=()=>new Date()}={}){
       if(pathname==='/api/orders'){
         if(body.channel==='pos')requireOperator(who,body.storeId);
         result=createOrder(next,body,clock);
+        reserveRetail(next,result,clock);
       } else if(pathname==='/api/procurement'){
         requireThat(who.role==='store','采购仅供门店演示角色使用',403);
-        result=createProcurement(next,who.storeId,body,clock);
+        result=placeSupplyOrder(next,who.storeId,body,clock);
+      } else if(pathname.startsWith('/api/supply/orders/')){
+        const match=pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel)$/);
+        requireThat(match,'找不到采购接口',404);
+        const [,orderId,action]=match;
+        if(action==='dispatch'){
+          const routeActions=['arrive','deliver','exception'];
+          requireThat(who.role==='hq'||(who.role==='logistics'&&routeActions.includes(body.action)),'没有相应的配送操作权限',403);
+          result=supplyDispatch(next,orderId,body,clock);
+          if(who.role==='logistics')result=publicLogistics(result);
+        }else{
+          requireThat(who.role==='store','仅门店可支付、取消或签收自己的采购单',403);
+          if(action==='pay')result=supplyPayment(next,who.storeId,orderId,body,clock);
+          else if(action==='cancel')result=supplyCancel(next,who.storeId,orderId,body,clock);
+          else{
+            result=supplyReceipt(next,who.storeId,orderId,body,clock);
+            if(result.applied)acceptProcurementStock(next,result.order,result.accepted,clock);
+          }
+        }
       } else if(pathname==='/api/hq/settle'){
         requireHQ(who); result={batches:settle(next,body.date??day,clock)};
       } else if(pathname==='/api/hq/banner'){
@@ -120,6 +152,7 @@ export function createDemoServer({db=defaultDb,now=()=>new Date()}={}){
         if(action==='pay'){
           const consumer=order.channel==='mini' && typeof body.clientId==='string' && body.clientId===order.clientId;
           requireThat(consumer || canOperate(who,order.storeId),'不能操作此门店的订单',403);
+          consumeRetail(next,order,clock);
           result=payOrder(next,order,clock);
         } else {
           requireOperator(who,order.storeId);
@@ -131,7 +164,7 @@ export function createDemoServer({db=defaultDb,now=()=>new Date()}={}){
     }catch(error){
       const status=error instanceof Fault?error.status:500;
       if(status===500)console.error(error.message);
-      if(!res.headersSent && !res.destroyed)json(res,{error:statusText[status]||error.message},status);
+      if(!res.headersSent && !res.destroyed)json(res,{error:statusText[status]||error.message,...(error instanceof Fault&&error.code?{code:error.code}:{})},status);
     }
   });
 }
