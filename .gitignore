@@ -1,0 +1,7 @@
+.data/
+node_modules/
+.env*
+!.env.example
+.DS_Store
+project.private.config.json
+*.log

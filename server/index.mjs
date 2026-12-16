@@ -1,0 +1,143 @@
+import { createServer } from 'node:http';
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  Fault, requireThat, stores, products, supplies, bizDate, storeById, seedState,
+  createOrder, payOrder, refundOrder, changeStatus, createProcurement, settle,
+  hqView, updateBanner,
+} from './model.mjs';
+
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
+const defaultDb=resolve(root,'.data/demo.json');
+const staticRoutes=new Map([
+  ['/', ['web/index.html','text/html; charset=utf-8']],
+  ['/index.html', ['web/index.html','text/html; charset=utf-8']],
+  ['/app.js', ['web/app.js','application/javascript; charset=utf-8']],
+  ['/art/banner-bowl.png', ['miniprogram/art/banner-bowl.png','image/png']],
+]);
+const isLoopbackIP=x=>x==='127.0.0.1' || x==='::1' || x==='::ffff:127.0.0.1';
+const statusText={500:'演示服务发生错误'};
+
+function load(db,now) {
+  if(!db)return seedState(now);
+  let raw;
+  try{raw=readFileSync(db,'utf8');}
+  catch(error){if(error.code==='ENOENT')return seedState(now);throw error;}
+  const state=JSON.parse(raw);
+  if(state.schema!==1)throw Error('Unsupported demo file schema');
+  return state;
+}
+function persist(db,state) {
+  if(!db)return;
+  mkdirSync(dirname(db),{recursive:true});
+  const tmp=db+'.tmp';
+  writeFileSync(tmp,JSON.stringify(state,null,2),{mode:0o600});
+  renameSync(tmp,db);
+}
+function json(res,data,status=200){
+  res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'});
+  res.end(JSON.stringify(data));
+}
+async function requestBody(req){
+  requireThat((req.headers['content-type'] || '').split(';')[0].trim().toLowerCase()==='application/json','请求必须为 JSON',415);
+  let size=0; const chunks=[];
+  for await(const chunk of req){
+    size+=chunk.length;requireThat(size<=32768,'请求过大',413);chunks.push(chunk);
+  }
+  let data;
+  try{ data=JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw new Fault('请求 JSON 无效',400); }
+  requireThat(data!==null && typeof data==='object' && !Array.isArray(data),'请求必须是 JSON 对象');return data;
+}
+function actor(req){
+  const role=req.headers['x-demo-role'];
+  if(role==='hq')return {role};
+  if(role==='store')return {role,storeId:storeById(req.headers['x-demo-store']).id};
+  requireThat(role===undefined,'无效的演示角色',403);
+  return {role:'customer'};
+}
+function canOperate(who,storeId){return who.role==='hq' || (who.role==='store' && who.storeId===storeId);}
+function requireOperator(who,storeId){requireThat(canOperate(who,storeId),'不能操作此门店的订单',403);}
+const requireHQ=who=>requireThat(who.role==='hq','仅供总部演示角色操作',403);
+
+export function createDemoServer({db=defaultDb,now=()=>new Date()}={}){
+  let state=load(db,now());
+  return createServer(async(req,res)=>{
+    try{
+      requireThat(isLoopbackIP(req.socket.remoteAddress),'仅允许在本机使用演示服务',403);
+      requireThat(/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host||''),'仅接受本机地址',403);
+      const {pathname,searchParams}=new URL(req.url,'http://localhost');
+      if(!pathname.startsWith('/api/')){
+        const file=staticRoutes.get(pathname);
+        requireThat(file && ['GET','HEAD'].includes(req.method),'找不到页面',404);
+        let content;
+        try{content=readFileSync(resolve(root,file[0]));}catch(error){if(error.code==='ENOENT')throw new Fault('找不到文件',404);throw error;}
+        res.writeHead(200,{'content-type':file[1],'content-length':content.length,'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer'});
+        return res.end(req.method==='HEAD'?undefined:content);
+      }
+      const who=actor(req), clock=now(), day=bizDate(clock), method=req.method;
+      if(pathname==='/api/health' && method==='GET')return json(res,{mode:'simulation',businessDate:day});
+      if(pathname==='/api/catalog' && method==='GET'){
+        const store=storeById(searchParams.get('storeId')||stores[0].id);
+        return json(res,{store,stores,banner:state.banner,products});
+      }
+      if(pathname==='/api/orders' && method==='GET'){
+        const clientId=searchParams.get('clientId'), storeId=searchParams.get('storeId');
+        if(storeId)requireOperator(who,storeById(storeId).id);
+        else if(who.role!=='hq')requireThat(typeof clientId==='string'&&/^[\w-]{8,90}$/.test(clientId),'缺少有效客户端编号',400);
+        const list=state.orders.filter(x=>(!storeId||x.storeId===storeId)&&(!clientId||x.clientId===clientId));
+        return json(res,{orders:[...list].reverse()});
+      }
+      if(pathname==='/api/procurement' && method==='GET'){
+        requireThat(who.role==='store','采购仅供门店演示角色使用',403);
+        return json(res,{products:supplies,orders:state.procurement.filter(o=>o.storeId===who.storeId).reverse()});
+      }
+      if(pathname==='/api/hq' && method==='GET'){
+        requireHQ(who);
+        return json(res,hqView(state,searchParams.get('date')||day));
+      }
+      if(method!=='POST')throw new Fault('找不到接口',404);
+      const body=await requestBody(req);
+      const next=structuredClone(state);
+      let result;
+      if(pathname==='/api/orders'){
+        if(body.channel==='pos')requireOperator(who,body.storeId);
+        result=createOrder(next,body,clock);
+      } else if(pathname==='/api/procurement'){
+        requireThat(who.role==='store','采购仅供门店演示角色使用',403);
+        result=createProcurement(next,who.storeId,body,clock);
+      } else if(pathname==='/api/hq/settle'){
+        requireHQ(who); result={batches:settle(next,body.date??day,clock)};
+      } else if(pathname==='/api/hq/banner'){
+        requireHQ(who);result=updateBanner(next,body);
+      } else {
+        const match=pathname.match(/^\/api\/orders\/([a-f0-9-]+)\/(pay|refund|status)$/);
+        requireThat(match,'找不到接口',404);
+        const [,orderId,action]=match;
+        const order=next.orders.find(o=>o.id===orderId);
+        requireThat(order,'订单不存在',404);
+        if(action==='pay'){
+          const consumer=order.channel==='mini' && typeof body.clientId==='string' && body.clientId===order.clientId;
+          requireThat(consumer || canOperate(who,order.storeId),'不能操作此门店的订单',403);
+          result=payOrder(next,order,clock);
+        } else {
+          requireOperator(who,order.storeId);
+          result=action==='refund'?refundOrder(next,order,clock):changeStatus(order,body.status,clock);
+        }
+      }
+      persist(db,next); state=next;
+      return json(res,result);
+    }catch(error){
+      const status=error instanceof Fault?error.status:500;
+      if(status===500)console.error(error.message);
+      if(!res.headersSent && !res.destroyed)json(res,{error:statusText[status]||error.message},status);
+    }
+  });
+}
+
+if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+  const port=Number(process.env.PORT||8787);
+  const server=createDemoServer();
+  server.listen(port,'127.0.0.1',()=>console.log('河粉工厂｜本地模拟 http://127.0.0.1:'+port));
+}

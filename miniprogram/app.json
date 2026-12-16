@@ -1,0 +1,10 @@
+{
+  "pages": [
+    "pages/home/index"
+  ],
+  "window": {
+    "navigationBarTitleText": "河粉工厂",
+    "navigationBarBackgroundColor": "#f7f2e7",
+    "backgroundColor": "#f7f2e7"
+  }
+}
