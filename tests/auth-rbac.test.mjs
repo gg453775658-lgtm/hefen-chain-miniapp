@@ -206,6 +206,9 @@ test('环境变量自定义账号密码、错密码401、登出后令牌失效40
     requestId: 'e2e-po-001',
     items: [{ productId: 'rice-pho', qty: 1 }],
   }, storeAuth);
+  assert.equal(po.approvalStatus, 'pending');
+  assert.equal((await call('/api/supply/orders/' + po.id + '/pay', { action: 'wallet' }, storeAuth)).status, 409);
+  assert.equal((await call('/api/supply/orders/' + po.id + '/approval', { action: 'approve' }, hqAuth)).data.approvalStatus, 'approved');
   assert.equal((await call('/api/supply/orders/' + po.id + '/pay', { action: 'wallet' }, storeAuth)).data.paymentStatus, 'paid');
 
   // 3) 总部推进供货配送、修改宣传文案并次日执行 T+1 模拟结算

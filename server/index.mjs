@@ -9,8 +9,15 @@ import {
   hqView, updateBanner,
   getStoreOps, setStoreBusinessStatus, setProductSoldOut,
 } from './model.mjs';
-import { supplyView, placeSupplyOrder, supplyPayment, supplyDispatch, supplyReceipt, supplyCancel } from './supply.mjs';
-import { visibleCatalog, inventoryView, hqLowStockSummary, reserveRetail, consumeRetail, restoreRetail, pendingExpired, acceptProcurementStock } from './inventory.mjs';
+import {
+  supplyView, supplyPayables, placeSupplyOrder, supplyApproval,
+  supplyPayment, supplyDispatch, supplyReceipt, supplyResolveDiscrepancy, supplyCancel,
+} from './supply.mjs';
+import {
+  visibleCatalog, inventoryView, hqLowStockSummary,
+  reserveRetail, consumeRetail, restoreRetail, canRestoreRetailOnRefund,
+  migrateLegacyHolds, pendingExpired, acceptProcurementStock,
+} from './inventory.mjs';
 import { createAuth } from './auth.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -41,6 +48,8 @@ function load(db, now, catalog) {
   catch (error) { if (error.code === 'ENOENT') return seedState(now, catalog); throw error; }
   const state = JSON.parse(raw);
   if (state.schema !== 1) throw Error('Unsupported demo file schema');
+  // 升级兼容：将旧版未含配方字段的待付款占用迁移为完整占用，无法满足配方库存时直接失效以便重下单。
+  migrateLegacyHolds(state, now, catalog);
   return state;
 }
 function persist(db, state) {
@@ -169,6 +178,10 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         const inv = inventoryView(state, who.storeId, clock, activeCatalog);
         return json(res, { ...ops, stockGrams: view.stockGrams, products: view.products, lowStockItems: inv.lowStockItems, lowStockCount: inv.lowStockCount, ingredients: inv.ingredients });
       }
+      if (pathname === '/api/supply/payables' && method === 'GET') {
+        requireHQ(who);
+        return json(res, supplyPayables(state, null, clock, activeCatalog));
+      }
       if (pathname === '/api/supply/overview' && method === 'GET') {
         requireThat(who.role === 'hq' || who.role === 'logistics', '采购配送仅供已登录总部或配送员查看', 403);
         const v = supplyView(state, null, clock, activeCatalog);
@@ -179,6 +192,8 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           stores,
           inventory: stores.map(x => inventoryView(state, x.id, clock, activeCatalog)),
           lowStockAlerts: hqLowStockSummary(state, clock, activeCatalog),
+          accountsPayable: v.accountsPayable,
+          discrepancies: v.discrepancies,
         });
       }
       if (pathname === '/api/hq' && method === 'GET') {
@@ -216,13 +231,19 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的商品售罄状态', 403);
         result = setProductSoldOut(next, who.storeId, body, clock, activeCatalog, who.username);
       } else if (pathname.startsWith('/api/supply/orders/')) {
-        const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel)$/);
+        const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel|approval|discrepancy)$/);
         requireThat(match, '找不到采购接口', 404);
         const [, orderId, action] = match;
-        if (action === 'dispatch') {
+        if (action === 'approval') {
+          requireHQ(who);
+          result = supplyApproval(next, orderId, body, clock, activeCatalog, who.username);
+        } else if (action === 'discrepancy') {
+          requireHQ(who);
+          result = supplyResolveDiscrepancy(next, orderId, body, clock, activeCatalog, who.username);
+        } else if (action === 'dispatch') {
           const routeActions = ['arrive', 'deliver', 'exception'];
           requireThat(who.role === 'hq' || (who.role === 'logistics' && routeActions.includes(body.action)), '没有相应的配送操作权限', 403);
-          result = supplyDispatch(next, orderId, body, clock, activeCatalog);
+          result = supplyDispatch(next, orderId, body, clock, activeCatalog, who.username);
           if (who.role === 'logistics') result = publicLogistics(result);
         } else {
           requireThat(who.role === 'store', '仅已登录门店可支付、取消或签收自己的采购单', 403);
@@ -255,6 +276,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           } else if (who.role !== 'hq') {
             throw new Fault('无权操作订单付款', 403);
           }
+          // 预留规则：待付款单若已在下单时成功占用库存且未超时，即使门店后续手动售罄该商品，仍允许完成付款。
           consumeRetail(next, order, clock, activeCatalog);
           result = payOrder(next, order, clock);
         } else {
@@ -263,8 +285,16 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           requireThat(order, '订单不存在', 404);
           requireOperator(who, order.storeId);
           if (action === 'refund') {
+            const wasAlreadyRefunded = order.status === 'refunded';
+            const priorStatus = wasAlreadyRefunded ? order.refundedFromStatus : order.status;
             result = refundOrder(next, order, clock);
-            restoreRetail(next, result, clock, activeCatalog);
+            const restoredNow = restoreRetail(next, result, clock, activeCatalog, { previousStatus: priorStatus });
+            if (!wasAlreadyRefunded) {
+              result.inventoryRestored = restoredNow;
+              result.inventoryReturnReason = restoredNow
+                ? 'unmade_auto_restored'
+                : (canRestoreRetailOnRefund(result, priorStatus) ? 'no_inventory_debit' : 'prepared_no_auto_restore');
+            }
           } else {
             result = changeStatus(order, body.status, clock);
           }

@@ -260,6 +260,11 @@ test('v0.5 总部电脑版：订单/采购/库存/财务模块渲染现有 API �
   });
   const { data: po } = await post('/api/procurement', { requestId: 'hq-desktop-po-01', items: [{ productId: 'rice-pho', qty: 2 }] }, storeLogin.token);
   assert.ok(po.id && Number.isInteger(po.totalFen));
+  assert.equal(po.approvalStatus, 'pending');
+  const { data: hqSeedLogin } = await post('/api/auth/hq/login', {
+    username: DEMO_CREDENTIALS.hq.user, password: DEMO_CREDENTIALS.hq.pass,
+  });
+  assert.equal((await post('/api/supply/orders/' + po.id + '/approval', { action: 'approve' }, hqSeedLogin.token)).status, 200);
   assert.equal((await post('/api/supply/orders/' + po.id + '/pay', { action: 'wallet' }, storeLogin.token)).status, 200);
 
   const env = await openHq();

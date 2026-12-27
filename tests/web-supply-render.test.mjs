@@ -71,6 +71,22 @@ test('三个独立网页入口（顾客/门店/总部）分别渲染、登录后
   }).then(r => r.json());
   const po = await postStore('/api/procurement', { requestId: 'workbench-supply-001', items: [{ productId: 'rice-pho', qty: 1 }] });
   assert.ok(po.id);
+  assert.equal(po.approvalStatus, 'pending');
+
+  // HQ approves the procurement order so store can view payment actions
+  const hqLoginRes = await fetch(origin + '/api/auth/hq/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ username: DEMO_CREDENTIALS.hq.user, password: DEMO_CREDENTIALS.hq.pass }),
+  });
+  assert.equal(hqLoginRes.status, 200);
+  const { token: hqToken } = await hqLoginRes.json();
+  const approveRes = await fetch(origin + '/api/supply/orders/' + po.id + '/approval', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + hqToken },
+    body: JSON.stringify({ action: 'approve' }),
+  });
+  assert.equal(approveRes.status, 200);
 
   const [customerHtml, storeHtml, hqHtml, commonJs, appJs, storeJs, hqJs] = await Promise.all([
     fetch(origin + '/').then(r => r.text()),

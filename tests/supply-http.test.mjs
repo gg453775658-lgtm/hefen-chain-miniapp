@@ -50,6 +50,10 @@ test('真实 HTTP：付款锁配送窗口、跨店隔离、采购签收入库联
   const [status, supply] = await call('/api/procurement', { requestId: 'two-cases-raw-rice', items: [{ productId: 'rice-pho', qty: 2 }] }, store);
   assert.equal(status, 200); assert.equal(supply.deliveryDate, '2026-12-17');
   const path = '/api/supply/orders/' + supply.id;
+  assert.equal(supply.approvalStatus, 'pending');
+  assert.equal((await call(path + '/pay', { action: 'wallet' }, store))[0], 409);
+  assert.equal((await call(path + '/dispatch', { action: 'pack' }, hq))[0], 409);
+  assert.equal((await call(path + '/approval', { action: 'approve' }, hq))[0], 200);
   assert.equal((await call(path + '/dispatch', { action: 'pack' }, hq))[0], 409);
   assert.equal((await call(path + '/pay', { action: 'wallet' }, other))[0], 404);
   assert.equal((await call(path + '/pay', { action: 'wallet' }, hq))[0], 403);
@@ -99,7 +103,7 @@ test('真实 HTTP：付款锁配送窗口、跨店隔离、采购签收入库联
 });
 
 test('真实 HTTP：付款占用超时释放、模拟扫码误凭证不扣款、预发车取消只冲销一次', async t => {
-  const { at, call, store } = await demo(t, '2026-12-16T03:00:00Z');
+  const { at, call, hq, store } = await demo(t, '2026-12-16T03:00:00Z');
   const [, r] = await call('/api/orders', order('will-expire-full-basket', 5));
   at('2026-12-16T03:16:00Z');
   assert.equal((await call('/api/catalog'))[1].stockGrams, 1500);
@@ -107,6 +111,7 @@ test('真实 HTTP：付款占用超时释放、模拟扫码误凭证不扣款、
   assert.equal((await call('/api/orders?clientId=customer-test-01'))[1].orders[0].status, 'expired');
   const [, supply] = await call('/api/procurement', { requestId: 'qr-only-procurement', items: [{ productId: 'broth-base', qty: 1 }] }, store);
   const path = '/api/supply/orders/' + supply.id;
+  assert.equal((await call(path + '/approval', { action: 'approve' }, hq))[0], 200);
   const [, intent] = await call(path + '/pay', { action: 'qr_intent' }, store);
   assert.equal(intent.paymentStatus, 'unpaid');
   assert.equal((await call(path + '/pay', { action: 'qr_confirm', intentId: 'wrong' }, store))[0], 409);
