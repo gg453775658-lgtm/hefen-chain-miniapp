@@ -4,7 +4,8 @@
 // 其余模块为界面原型，页面内以「界面原型 · 未接真实数据」模拟标记明确标注，示例数据不写入任何接口。
 (function initHq(root) {
   const {
-    fmt, E, O, rowsOf, cDate, cnTime, state, createApi, diagnoseAuthError, safeStorage, section, blank,
+    fmt, E, O, rowsOf, cDate, cnTime, state, approvalState, discrepancyType, discrepancyState,
+    createApi, diagnoseAuthError, safeStorage, section, blank,
     diningLabel, orderCards, formatStockQty, inventoryView, supplyOrders
   } = root.HF;
 
@@ -295,16 +296,22 @@
   function supplyBuckets(orders) {
     const xs = rowsOf(orders);
     const ds = o => o.deliveryStatus || o.delivery?.status;
-    const openIssue = o => o.issue && !o.issueResolution;
-    const actionable = o => openIssue(o)
-      || ((o.paymentStatus === 'paid') && !TERMINAL_SUPPLY.includes(ds(o)) && ['await_dispatch', 'pending', 'packed', 'in_transit'].includes(ds(o)));
+    const ap = o => o.approvalStatus || 'pending';
+    const cancelled = o => ds(o) === 'cancelled' || ds(o) === 'canceled' || o.status === 'cancelled';
+    const openIssue = o => (o.discrepancy && o.discrepancy.status === 'pending') || (o.issue && !o.discrepancy && !o.issueResolution);
+    const pendingApproval = o => ap(o) === 'pending' && !cancelled(o);
+    const actionable = o => pendingApproval(o)
+      || openIssue(o)
+      || (ap(o) === 'approved' && o.paymentStatus === 'paid' && !TERMINAL_SUPPLY.includes(ds(o)) && ['await_dispatch', 'pending', 'packed', 'in_transit'].includes(ds(o)));
     return {
       all: xs,
+      pending_approval: xs.filter(pendingApproval),
       todo: xs.filter(actionable),
-      unpaid: xs.filter(o => ds(o) === 'await_pay'),
-      awaitDispatch: xs.filter(o => o.paymentStatus === 'paid' && ['await_dispatch', 'pending'].includes(ds(o))),
+      unpaid: xs.filter(o => ap(o) === 'approved' && ds(o) === 'await_pay' && !cancelled(o)),
+      awaitDispatch: xs.filter(o => ap(o) === 'approved' && o.paymentStatus === 'paid' && ['await_dispatch', 'pending'].includes(ds(o))),
       transit: xs.filter(o => ['packed', 'in_transit', 'delivered'].includes(ds(o))),
       done: xs.filter(o => TERMINAL_SUPPLY.includes(ds(o))),
+      rejected: xs.filter(o => ap(o) === 'rejected'),
       issue: xs.filter(openIssue)
     };
   }
@@ -476,21 +483,104 @@
   // ---------- 05 采购管理 ----------
 
   const PURCHASE_FILTERS = [
-    ['all', '全部'], ['todo', '待总部处理'], ['unpaid', '门店待付款'], ['transit', '配送中'], ['done', '已签收/已关闭'], ['issue', '配送异常']
+    ['all', '全部'], ['pending_approval', '待审批'], ['todo', '待总部处理'], ['unpaid', '已批准待付款'], ['transit', '配送中'], ['done', '已签收/已关闭'], ['rejected', '已驳回'], ['issue', '待处理差异/异常']
   ];
 
   function purchaseView(h, supply) {
     const b = supplyBuckets(supply?.orders);
     const filter = b[purchaseFilter] ? purchaseFilter : 'all';
     const list = b[filter];
-    return headerCard('采购管理', h, '门店原料采购单（B2B，与顾客收银独立）：备货、发车、分拨、送达与异常处理；门店实收签字后才入库', { withDate: false })
+    const ap = supply?.accountsPayable || { stores: [], totals: {} };
+    const apStores = rowsOf(ap.stores);
+    const apTotals = ap.totals || {};
+    const discrepancies = rowsOf(supply?.discrepancies);
+    const pendingDiscrepancies = discrepancies.filter(d => d.status === 'pending');
+
+    return headerCard('采购管理', h, '门店原料采购单（B2B，与顾客收银独立）：总部审批流、按门店应付账款汇总（人民币 RMB）、签收差异闭环与配送调度', { withDate: false })
       + '<div class="grid-4 pad">'
-      + kpi('采购单总数', E(b.all.length) + ' 单')
-      + kpi('待备货', E(b.awaitDispatch.length) + ' 单')
-      + kpi('配送中 / 待签收', E(b.transit.length) + ' 单')
-      + kpi('未结异常', E(b.issue.length) + ' 单')
+      + kpi('待总部审批', '<span class="' + (b.pending_approval.length ? 'price' : '') + '">' + E(b.pending_approval.length) + ' 单</span>', '<span class="small">未批准不得付款/备货</span>')
+      + kpi('采购总额（已批准 · 人民币 RMB）', '<span class="price">' + fmt(apTotals.totalPurchaseFen || 0) + '</span>', '<span class="small">有效采购 ' + E(apTotals.approvedOrderCount || 0) + ' 单</span>')
+      + kpi('应付待付（人民币 RMB）', '<span class="price">' + fmt(apTotals.unpaidFen || 0) + '</span>', '<span class="small">净已付 ' + fmt(apTotals.paidFen || 0) + '</span>')
+      + kpi('待处理签收差异', '<span class="' + (pendingDiscrepancies.length ? 'price' : '') + '">' + E(pendingDiscrepancies.length) + ' 单</span>', '<span class="small">差异总额 ' + fmt(apTotals.discrepancyFen || 0) + '</span>')
       + '</div>'
-      + section('采购单',
+      + section('采购审批列表',
+        '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>门店采购单提交后默认处于「待总部审批」状态，未经总部批准不得执行模拟付款或工厂备货；驳回时须填写原因并实时向门店展示。</span></div>'
+        + table(
+          ['采购单号', '门店', '采购商品', '采购金额（元）', '提交时间', '审批状态', '审批操作'],
+          b.pending_approval.map(o => [
+            '<b>' + E(o.number || o.id) + '</b>',
+            E(names(o.storeId)),
+            '<span class="small">' + rowsOf(o.items).map(x => E(x.name || x.productId) + ' × ' + E(x.qty)).join('、') + '</span>',
+            '<span class="num price">' + fmt(o.totalFen) + '</span>',
+            E(cnTime(o.createdAt)),
+            '<span class="pill pill-warn">' + approvalState(o.approvalStatus || 'pending') + '</span>',
+            '<div class="row">'
+              + '<button type="button" class="primary" data-supply="approve" data-id="' + O(o, 'id') + '">批准采购</button>'
+              + '<button type="button" class="danger" data-supply="reject" data-id="' + O(o, 'id') + '">驳回采购</button>'
+              + '</div>'
+          ]),
+          '当前无待总部审批的门店采购单。',
+          ' data-table="purchase-approvals"'
+        ),
+        liveBadge('/api/supply/overview · 总部审批流'))
+      + section('应付账款汇总（按门店 · 人民币 RMB）',
+        '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>口径说明：仅统计总部已批准且未取消的 B2B 采购单（待审批、已驳回与已取消不计入应付）；净已付 = 累计模拟实付 − 已确认冲销；净应付 = 采购总额 − 已确认冲销 = 已付 + 待付。金额内部以整数分记账，以人民币 RMB（元）展示，非真实资金划拨。</span></div>'
+        + table(
+          ['门店', '类型', '有效单数', '采购总额', '已付（净）', '待付', '差异金额', '差异处理明细'],
+          apStores.map(r => [
+            '<b>' + E(r.storeName || names(r.storeId)) + '</b>'
+              + (r.pendingApprovalCount > 0 ? '<div class="small">另有待审 ' + E(r.pendingApprovalCount) + ' 单（' + fmt(r.pendingApprovalFen) + '）</div>' : ''),
+            '<span class="pill">' + E(r.storeKind || '—') + '</span>',
+            '<span class="num">' + E(r.approvedOrderCount) + ' 单</span>',
+            '<span class="num price">' + fmt(r.totalPurchaseFen) + '</span>',
+            '<span class="num">' + fmt(r.paidFen) + '</span>',
+            '<span class="num price">' + fmt(r.unpaidFen) + '</span>',
+            '<span class="num">' + fmt(r.discrepancyFen) + '</span>',
+            '<span class="small">待处理 ' + fmt(r.pendingDiscrepancyFen)
+              + ' · 已冲销 ' + fmt(r.offsetConfirmedFen)
+              + ' · 已补发 ' + fmt(r.reshippedDiscrepancyFen) + '</span>'
+          ]).concat(apStores.length ? [[
+            '<b>全门店合计</b>',
+            '<span class="pill">人民币 RMB</span>',
+            '<span class="num"><b>' + E(apTotals.approvedOrderCount || 0) + ' 单</b></span>',
+            '<span class="num price"><b>' + fmt(apTotals.totalPurchaseFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(apTotals.paidFen || 0) + '</b></span>',
+            '<span class="num price"><b>' + fmt(apTotals.unpaidFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(apTotals.discrepancyFen || 0) + '</b></span>',
+            '<span class="small">待处理 ' + fmt(apTotals.pendingDiscrepancyFen || 0)
+              + ' · 已冲销 ' + fmt(apTotals.offsetConfirmedFen || 0)
+              + ' · 已补发 ' + fmt(apTotals.reshippedDiscrepancyFen || 0) + '</span>'
+          ]] : []),
+          '暂无应付账款数据。',
+          ' data-table="purchase-ap"'
+        ),
+        liveBadge('/api/supply/overview · 人民币 RMB'))
+      + section('签收差异处理闭环（短少/破损）',
+        table(
+          ['采购单号', '门店', '差异类型', '差异明细', '差异金额', '差异状态', '说明与结论', '总部处理'],
+          discrepancies.map(d => [
+            '<b>' + E(d.orderNumber || d.orderId) + '</b>',
+            E(d.storeName || names(d.storeId)),
+            '<span class="pill pill-accent">' + discrepancyType(d.type) + '</span>',
+            '<span class="small">' + rowsOf(d.items).map(x => E(x.name || x.productId) + ' 差 ' + E(x.diffQty) + ' ' + E(x.unit || '') + '（' + fmt(x.diffFen) + '）').join('、') + '</span>',
+            '<span class="num price">' + fmt(d.amountFen) + '</span>',
+            '<span class="pill ' + (d.status === 'pending' ? 'pill-warn' : 'pill-open') + '">' + discrepancyState(d.status) + '</span>',
+            '<div class="small">门店：' + E(d.note || '—') + '</div>'
+              + (d.resolutionNote ? '<div class="small">总部：' + E(d.resolutionNote) + '</div>' : ''),
+            d.status === 'pending'
+              ? '<div class="row">'
+                + (d.paymentStatus === 'paid'
+                  ? '<button type="button" class="danger" data-supply="offset_confirmed" data-id="' + O(d, 'orderId') + '">确认冲销</button>'
+                  : '')
+                + '<button type="button" class="primary" data-supply="reshipped" data-id="' + O(d, 'orderId') + '">已补发</button>'
+                + '</div>'
+              : '<span class="small">已闭环' + (d.resolvedAt ? ' · ' + E(cnTime(d.resolvedAt)) : '') + '</span>'
+          ]),
+          '当前无短少或破损签收差异单。',
+          ' data-table="purchase-discrepancies"'
+        ),
+        liveBadge('待处理 / 已确认冲销 / 已补发'))
+      + section('全部采购单与配送调度',
         '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>模拟余额/模拟扫码付款（非真实收款；人民币 RMB）。配送节点为模拟时效，完成以门店签收为准。</span></div>'
         + '<div class="row filter-bar" role="tablist" aria-label="采购单筛选">'
         + PURCHASE_FILTERS.map(([id, label]) => '<button type="button" class="' + (id === filter ? 'on' : 'ghost') + '" data-purchase-filter="' + id + '"' + (id === filter ? ' aria-pressed="true"' : '') + '>' + label + '（' + E(b[id].length) + '）</button>').join('')
@@ -855,6 +945,33 @@
     const [action, nodeId] = b.dataset.supply.split(':');
     const id = b.dataset.id;
     const rootPath = '/supply/orders/' + encodeURIComponent(id);
+    if (action === 'approve') {
+      return run(async () => {
+        await api(rootPath + '/approval', { action: 'approve' });
+        return '采购单已批准，门店现可执行模拟付款。';
+      });
+    }
+    if (action === 'reject') {
+      const reason = prompt('请填写驳回原因（必填，门店可见）');
+      if (!reason || !String(reason).trim()) return;
+      return run(async () => {
+        await api(rootPath + '/approval', { action: 'reject', reason: String(reason).trim() });
+        return '采购单已驳回，门店可查看驳回原因。';
+      });
+    }
+    if (action === 'offset_confirmed' || action === 'reshipped') {
+      const note = prompt(
+        action === 'offset_confirmed'
+          ? '请填写确认冲销说明（模拟退款，非真实资金）'
+          : '请填写补发处理说明'
+      );
+      if (!note || !String(note).trim()) return;
+      if (action === 'offset_confirmed' && !confirm('确认按实收差额执行模拟冲销退款（非真实资金）？')) return;
+      return run(async () => {
+        await api(rootPath + '/discrepancy', { action, note: String(note).trim() });
+        return action === 'offset_confirmed' ? '差异单已确认冲销（模拟退款已登记）。' : '差异单已标记为已补发。';
+      });
+    }
     let note;
     if (['exception', 'resolve_issue', 'refund_shortage'].includes(action)) {
       note = prompt(

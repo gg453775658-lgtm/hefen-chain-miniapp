@@ -135,11 +135,26 @@
     return { count, totalFen };
   }
 
+  function storePayablesCard(ap) {
+    if (!ap) return '';
+    return '<div class="card stack" data-store-ap="1">'
+      + '<div class="row-between"><b>本店采购应付概览（人民币 RMB）</b><span class="sim-tag">模拟/演示 · 仅限本店</span></div>'
+      + '<div class="grid-4">'
+      + '<div><span class="small">已批准采购总额</span><div class="kpi-value price">' + fmt(ap.totalPurchaseFen || 0) + '</div></div>'
+      + '<div><span class="small">已付（净）</span><div class="kpi-value">' + fmt(ap.paidFen || 0) + '</div></div>'
+      + '<div><span class="small">待付</span><div class="kpi-value price">' + fmt(ap.unpaidFen || 0) + '</div></div>'
+      + '<div><span class="small">签收差异金额</span><div class="kpi-value">' + fmt(ap.discrepancyFen || 0) + '</div></div>'
+      + '</div>'
+      + '<p class="small">仅计入总部已批准且未取消的采购单；待总部审批 ' + E(ap.pendingApprovalCount || 0) + ' 单（' + fmt(ap.pendingApprovalFen || 0) + '）暂不计入应付。</p>'
+      + '</div>';
+  }
+
   function procurement(p) {
     procProducts = rowsOf(p.products);
     const { count, totalFen } = calcProcTotals();
     return '<div class="stack">'
       + '<div class="grid">' + walletView(p.wallet) + quoteView(p.quote) + '</div>'
+      + storePayablesCard(p.accountsPayable)
       + inventoryView(p.inventory, names)
       + '<form id="purchase" class="stack">'
       + '<div class="grid">'
@@ -166,12 +181,12 @@
       + '<div class="proc-summary">'
       + '<div>'
       + '<div>已选采购数量：<b class="num" data-proc-count>' + count + '</b> 件 · 本次采购合计（人民币 RMB）：<b class="price" data-proc-total>' + fmt(totalFen) + '</b></div>'
-      + '<div class="small" style="margin-top:4px">提交后可选模拟余额/模拟扫码付款（非真实收款）。</div>'
+      + '<div class="small" style="margin-top:4px">提交后须经总部审批通过，方可进行模拟余额或模拟扫码付款（非真实收款）。</div>'
       + '</div>'
       + '<button type="submit" class="primary" data-proc-submit>提交门店采购单 · ' + fmt(totalFen) + '</button>'
       + '</div>'
       + '</form>'
-      + '<div class="section-head pad"><h3>本店采购记录</h3><span class="soft">点击「采购订单详情」查看配送 5 节点 · 人民币 RMB</span></div>'
+      + '<div class="section-head pad"><h3>本店采购记录</h3><span class="soft">实时展示总部审批状态、驳回原因、差异处理进度与配送 5 节点 · 人民币 RMB</span></div>'
       + supplyOrders(p.orders, 'store', names, intents)
       + '</div>';
   }
@@ -504,14 +519,18 @@
         if (!items.length) throw Error('请先填写采购数量。');
         await api('/procurement', { items, requestId: uuid() });
         proc = {};
-        return '本店采购单已提交，请选择模拟余额或模拟扫码付款（非真实收款）。';
+        return '本店采购单已提交，请等待总部审批通过后再模拟付款。';
       });
     }
     if (f.matches('.receipt')) {
       const note = String(fd.get('note') || '');
-      const items = [...fd.entries()].filter(([k]) => k !== 'note').map(([productId, n]) => ({ productId, acceptedQty: Number(n) }));
+      const issueType = String(fd.get('issueType') || '').trim();
+      const items = [...fd.entries()]
+        .filter(([k]) => k !== 'note' && k !== 'issueType')
+        .map(([productId, n]) => ({ productId, acceptedQty: Number(n) }));
       return run(async () => {
-        await api('/supply/orders/' + encodeURIComponent(f.dataset.id) + '/receipt', { items, note });
+        const payload = { items, note, ...(issueType ? { issueType } : {}) };
+        await api('/supply/orders/' + encodeURIComponent(f.dataset.id) + '/receipt', payload);
         return '门店签收已登记，实收数量已入库。';
       });
     }
