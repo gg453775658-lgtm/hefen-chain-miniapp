@@ -3,8 +3,10 @@
     "pages/home/index"
   ],
   "window": {
-    "navigationBarTitleText": "河粉工厂",
-    "navigationBarBackgroundColor": "#f7f2e7",
-    "backgroundColor": "#f7f2e7"
+    "navigationBarTitleText": "浔味",
+    "navigationBarTextStyle": "black",
+    "navigationBarBackgroundColor": "#F7F5F0",
+    "backgroundColor": "#F7F5F0",
+    "backgroundTextStyle": "dark"
   }
 }

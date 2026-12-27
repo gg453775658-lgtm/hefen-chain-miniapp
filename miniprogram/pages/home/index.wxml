@@ -1,20 +1,372 @@
 <view class="wrap">
- <view class="top"><text class="name">河粉工厂</text><picker range="{{shops}}" value="{{shop}}" bindchange="chooseShop"><text class="shop">◉ {{shops[shop]}} ▾</text></picker></view>
- <view class="warning" wx:if="{{menuStale}}">暂时无法确认库存，回到点餐页可重试。</view><view wx:if="{{tab === 'menu'}}">
-  <view class="hero" wx:if="{{banner.active !== false}}"><text class="tag">{{banner.kicker || "WUZHOU · RICE NOODLES"}}</text><text class="title">{{banner.title}}</text><text>{{banner.subtitle}}</text><image class="bowl" src="/art/banner-bowl.png" mode="aspectFit" aria-label="河粉碗插画"/></view>
-  <view class="section">门店菜单</view><view class="muted" wx:if="{{loading}}">正在载入菜单…</view><view class="muted" wx:if="{{!online &amp;&amp; !loading}}">离线演示 · 不同步收银流水</view>
-  <view class="card row" wx:for="{{catalog}}" wx:key="id"><view class="icon">{{item.icon}}</view><view class="grow"><view class="item-title">{{item.name}}</view><view class="muted">{{item.desc}}</view><view class="price">¥{{item.display}} 起</view></view><button class="action" disabled="{{loading || menuStale || item.soldOut}}" data-id="{{item.id}}" bindtap="open">{{item.soldOut ? '今日售罄' : '选规格'}}</button></view>
- </view>
- <view wx:if="{{tab === 'cart'}}"><view class="section">购物袋 · {{shops[shop]}}</view><view wx:if="{{!cart.length}}" class="card muted">购物袋是空的，先选一碗河粉。</view>
-  <view wx:for="{{cart}}" wx:key="key" class="card row"><view class="grow"><view class="item-title">{{item.name}}</view><view class="muted">{{item.options}}</view><view class="price">¥{{item.subtotal}}</view><view wx:if="{{item.unavailable}}" class="warning">已售罄，请移除本项</view></view><button class="step" data-key="{{item.key}}" data-by="-1" bindtap="quantity" aria-label="减一份">−</button><text>{{item.qty}}</text><button class="step" data-key="{{item.key}}" data-by="1" disabled="{{item.unavailable}}" bindtap="quantity" aria-label="加一份">＋</button></view>
-  <view wx:if="{{cart.length}}" class="card"><view class="section line">合计 ¥{{total}}</view><button class="cta" bindtap="order" loading="{{busy}}" disabled="{{busy || loading || menuStale || stockBlocked || stockError}}">模拟下单</button><view class="warning" wx:if="{{stockError}}">{{stockError}}</view><view class="muted demo">演示功能，不会真实扣款。</view></view>
- </view>
- <view wx:if="{{tab === 'orders'}}"><view class="section">我的订单</view><view wx:if="{{!orders.length}}" class="card muted">还没有订单。</view><view class="card" wx:for="{{orders}}" wx:key="id" wx:for-item="order"><view class="row"><view class="grow item-title">{{order.shop}}</view><text class="badge">演示订单</text></view><view class="muted">{{order.id}} · {{order.time}}</view><view class="line" wx:for="{{order.lines}}" wx:key="key">{{item.name}} ×{{item.qty}} · {{item.options}}</view><view class="price">¥{{order.total}}</view></view></view>
- <view class="nav"><button class="{{tab === 'menu' ? 'active' : ''}}" data-tab="menu" bindtap="tab">点餐</button><button class="{{tab === 'cart' ? 'active' : ''}}" data-tab="cart" bindtap="tab">购物袋 {{count}}</button><button class="{{tab === 'orders' ? 'active' : ''}}" data-tab="orders" bindtap="tab">订单</button></view>
+  <!-- 品牌顶栏 -->
+  <view class="brand-bar">
+    <view class="brand-lockup">
+      <view class="seal-mark">浔</view>
+      <view class="brand-text">
+        <text class="brand-name">浔味·河粉工厂连锁</text>
+        <text class="brand-sub">广西梧州风味 · 现切河粉</text>
+      </view>
+    </view>
+    <text class="sim-tag">模拟/演示</text>
+  </view>
+
+  <!-- 库存同步异常提示 -->
+  <view class="stale-box" wx:if="{{menuStale}}">
+    <text class="stale-text">暂时无法确认门店库存，请重新同步后再点餐或下单。</text>
+    <button class="btn-danger-outline stale-btn" bindtap="retryCatalog">重新同步菜单</button>
+  </view>
+
+  <!-- ==================== 首页 ==================== -->
+  <view wx:if="{{tab === 'home'}}">
+    <!-- 选店卡 -->
+    <view class="card store-card">
+      <view class="row-between store-card-top">
+        <view class="row-wrap">
+          <text class="store-label">当前点餐门店</text>
+          <text class="pill" wx:if="{{currentStore.kind}}">{{currentStore.kind}}</text>
+        </view>
+        <text class="pill pill-accent" wx:if="{{online &amp;&amp; stockKg}}">河粉余量 {{stockKg}} kg</text>
+        <text class="pill" wx:elif="{{!online &amp;&amp; !loading}}">离线演示</text>
+        <text class="pill" wx:elif="{{loading}}">同步中…</text>
+      </view>
+
+      <view class="row-between store-card-main">
+        <view class="grow">
+          <text class="store-name">{{currentStore.name}}</text>
+          <text class="muted store-addr">{{currentStore.address}}</text>
+        </view>
+        <picker range="{{shopNames}}" value="{{shop}}" bindchange="chooseShop">
+          <view class="picker-trigger">
+            <text class="picker-trigger-text">切换门店 ▾</text>
+          </view>
+        </picker>
+      </view>
+    </view>
+
+    <!-- 品牌横幅（来自目录接口） -->
+    <view class="hero" wx:if="{{banner.active !== false}}">
+      <view class="hero-deco-seal">浔</view>
+      <view class="hero-kicker-row">
+        <view class="hero-kicker-line"></view>
+        <text class="hero-kicker">{{banner.kicker}}</text>
+      </view>
+      <text class="hero-title">{{banner.title}}</text>
+      <text class="hero-sub">{{banner.subtitle}}</text>
+      <button class="btn-primary hero-cta" bindtap="goMenu">{{banner.cta}}</button>
+    </view>
+
+    <!-- 顾客端核心入口：开始点餐与我的订单 -->
+    <view class="home-actions">
+      <button class="btn-primary home-action-btn" bindtap="goMenu">
+        <view class="home-action-inner">
+          <text class="home-action-title">开始点餐</text>
+          <text class="home-action-sub-light">{{count > 0 ? '购物袋已有 ' + count + ' 碗河粉' : '现切河粉 · 规格配菜实时计价'}}</text>
+        </view>
+      </button>
+
+      <button class="btn-secondary home-action-btn" bindtap="goOrders">
+        <view class="home-action-inner">
+          <text class="home-action-title-dark">我的订单</text>
+          <text class="home-action-sub-dark">{{orders.length > 0 ? '共 ' + orders.length + ' 笔演示订单' : '查看模拟订单与取餐状态'}}</text>
+        </view>
+      </button>
+    </view>
+
+    <!-- 模拟标记说明 -->
+    <view class="sim-box">
+      <view class="sim-box-head">
+        <text class="sim-tag">模拟/演示</text>
+        <text class="sim-tag">模拟扫码付款（非真实收款）</text>
+      </view>
+      <text class="sim-box-text">本小程序为顾客端演示版本，支持在线库存联动与离线降级体验；所有下单与扫码付款均为模拟演示，不产生真实收款与资金变动。</text>
+    </view>
+  </view>
+
+  <!-- ==================== 点餐页 ==================== -->
+  <view wx:if="{{tab === 'menu'}}">
+    <!-- 顶部门店切换与库存条 -->
+    <view class="card compact-store-bar">
+      <view class="row-between">
+        <view class="grow">
+          <text class="compact-store-name">{{currentStore.name}}</text>
+          <text class="muted compact-store-meta" wx:if="{{online &amp;&amp; stockKg}}">在线库存同步 · 可售河粉 {{stockKg}} kg</text>
+          <text class="muted compact-store-meta" wx:elif="{{loading}}">正在同步门店菜单与库存…</text>
+          <text class="muted compact-store-meta" wx:else>离线演示降级 · 不同步收银流水</text>
+        </view>
+        <picker range="{{shopNames}}" value="{{shop}}" bindchange="chooseShop">
+          <view class="picker-trigger">
+            <text class="picker-trigger-text">选店 ▾</text>
+          </view>
+        </picker>
+      </view>
+    </view>
+
+    <view class="section-head">
+      <text class="section-title">今日现切河粉菜单</text>
+      <text class="muted">全称展示 · 实时计价</text>
+    </view>
+
+    <view class="card muted" wx:if="{{loading &amp;&amp; !catalog.length}}">正在载入菜单与余量…</view>
+
+    <!-- 菜品卡片列表 -->
+    <view class="card product-card {{item.soldOut ? 'is-sold-out' : ''}}" wx:for="{{catalog}}" wx:key="id">
+      <view class="row-between product-badges">
+        <view class="row-wrap">
+          <text class="pill pill-accent">{{item.badge}}</text>
+          <text class="pill">{{item.category}}</text>
+        </view>
+        <text class="sold-out-pill" wx:if="{{item.soldOut}}">今日售罄</text>
+      </view>
+
+      <text class="product-name">{{item.name}}</text>
+      <text class="muted product-desc">{{item.description}}</text>
+
+      <view class="row-between product-foot">
+        <view>
+          <text class="product-price-label">基础价</text>
+          <text class="price product-price">{{item.display}}元</text>
+        </view>
+        <button
+          class="{{item.soldOut ? 'btn-secondary' : 'btn-primary'}} product-action"
+          disabled="{{loading || menuStale || item.soldOut}}"
+          data-id="{{item.id}}"
+          bindtap="open"
+        >{{item.soldOut ? '今日售罄' : '选规格配菜'}}</button>
+      </view>
+    </view>
+
+    <!-- 点餐页底部购物袋快捷入口条 -->
+    <view class="card quick-bag-bar" wx:if="{{count > 0}}">
+      <view class="row-between">
+        <view class="grow">
+          <text class="quick-bag-title">已选 {{count}} 碗</text>
+          <text class="price quick-bag-total">{{total}}元</text>
+        </view>
+        <button class="btn-primary quick-bag-btn" bindtap="goCart">查看购物袋</button>
+      </view>
+    </view>
+  </view>
+
+  <!-- ==================== 购物袋页 ==================== -->
+  <view wx:if="{{tab === 'cart'}}">
+    <view class="section-head">
+      <text class="section-title">购物袋 · {{currentStore.name}}</text>
+      <text class="pill">共 {{count}} 碗</text>
+    </view>
+
+    <view class="card empty-card" wx:if="{{!cart.length}}">
+      <text class="muted empty-text">购物袋暂无河粉。选好规格与配菜后即可查看完整价格构成并模拟下单。</text>
+      <button class="btn-primary empty-btn" bindtap="goMenu">去点餐</button>
+    </view>
+
+    <view class="stale-box" wx:if="{{stockBlocked}}">
+      <text class="stale-text">购物袋内存在已售罄的商品或碗型，请先移除后再提交订单。</text>
+    </view>
+
+    <view class="stale-box" wx:if="{{stockError}}">
+      <text class="stale-text">{{stockError}}</text>
+    </view>
+
+    <!-- 购物袋条目与单碗价格构成 -->
+    <view class="card cart-card {{item.unavailable ? 'cart-card-blocked' : ''}}" wx:for="{{cart}}" wx:key="key">
+      <view class="row-between cart-head">
+        <text class="cart-item-name grow">{{item.name}}</text>
+        <text class="price cart-item-subtotal">{{item.subtotalDisplay}}元</text>
+      </view>
+
+      <view class="breakdown-tags">
+        <text class="btag">基础价 {{item.baseDisplay}}元</text>
+        <text class="btag {{item.sizeFen > 0 ? '' : 'btag-muted'}}">{{item.sizeName}} {{item.sizeFen > 0 ? '+' + item.sizeDisplay + '元' : '0.00元'}}</text>
+        <text class="btag {{item.toppingsFen > 0 ? '' : 'btag-muted'}}">配菜 {{item.toppingsFen > 0 ? '+' + item.toppingsDisplay + '元（' + item.toppingsSummary + '）' : '0.00元'}}</text>
+      </view>
+
+      <view class="cart-formula">
+        <text class="muted">单碗构成：{{item.baseDisplay}}元 + {{item.sizeDisplay}}元 + {{item.toppingsDisplay}}元 = </text>
+        <text class="cart-formula-unit">{{item.unitDisplay}}元</text>
+      </view>
+
+      <view class="cart-soldout-note" wx:if="{{item.unavailable}}">该规格已售罄，请移除本项后再提交</view>
+
+      <view class="row-between cart-controls">
+        <text class="muted">小计（{{item.qty}} 碗）</text>
+        <view class="qty-box">
+          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="-1" bindtap="quantity" aria-label="减少一份">−</button>
+          <text class="qty-val">{{item.qty}}</text>
+          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="1" disabled="{{item.unavailable}}" bindtap="quantity" aria-label="增加一份">＋</button>
+        </view>
+      </view>
+    </view>
+
+    <!-- 购物袋价格构成汇总与模拟付款 -->
+    <view class="card checkout-card" wx:if="{{cart.length}}">
+      <text class="checkout-head">购物袋价格构成（人民币 RMB）</text>
+
+      <view class="bag-summary">
+        <view class="row-between bag-row">
+          <text class="muted">基础价合计</text>
+          <text class="bag-num">{{baseTotal}}元</text>
+        </view>
+        <view class="row-between bag-row">
+          <text class="muted">规格加价（大碗）</text>
+          <text class="bag-num">{{hasSizeExtra ? '+' + sizeTotal + '元' : '0.00元'}}</text>
+        </view>
+        <view class="row-between bag-row">
+          <text class="muted">配菜加价</text>
+          <text class="bag-num">{{hasToppingsExtra ? '+' + toppingsTotal + '元' : '0.00元'}}</text>
+        </view>
+        <view class="row-between bag-row bag-total">
+          <text class="bag-total-label">购物袋合计（共 {{count}} 碗）</text>
+          <text class="price bag-total-price">{{total}}元</text>
+        </view>
+      </view>
+
+      <view class="note-field">
+        <text class="note-label">订单备注（选填）</text>
+        <input
+          class="note-input"
+          value="{{note}}"
+          maxlength="120"
+          placeholder="如：少辣、不要葱、汤粉分装"
+          bindinput="onNoteInput"
+        />
+      </view>
+
+      <view class="sim-box checkout-sim-box">
+        <view class="sim-box-head">
+          <text class="sim-tag">模拟/演示</text>
+          <text class="sim-tag">模拟扫码付款（非真实收款）</text>
+        </view>
+        <text class="sim-box-text">{{online ? '在线模式：提交后写入本地演示后台流水，不会产生真实扣款。' : '离线演示模式：仅保存于本设备，不同步收银流水，不会产生真实扣款。'}}</text>
+      </view>
+
+      <button
+        class="btn-primary btn-full checkout-btn"
+        bindtap="order"
+        loading="{{busy}}"
+        disabled="{{busy || loading || menuStale || stockBlocked || stockError}}"
+      >模拟扫码付款（非真实收款） · {{total}}元</button>
+    </view>
+  </view>
+
+  <!-- ==================== 我的订单页 ==================== -->
+  <view wx:if="{{tab === 'orders'}}">
+    <view class="section-head">
+      <view class="row">
+        <text class="section-title">我的订单</text>
+        <text class="sim-tag">模拟/演示</text>
+      </view>
+      <button class="btn-secondary refresh-btn" wx:if="{{online}}" bindtap="refreshOrders">刷新</button>
+    </view>
+
+    <view class="card empty-card" wx:if="{{!orders.length}}">
+      <text class="muted empty-text">还没有演示订单，先去选一碗现切河粉吧。</text>
+      <button class="btn-primary empty-btn" bindtap="goMenu">开始点餐</button>
+    </view>
+
+    <view class="card order-card" wx:for="{{orders}}" wx:key="id" wx:for-item="order">
+      <view class="row-between order-head">
+        <text class="order-shop">{{order.shop}}</text>
+        <view class="row-wrap">
+          <text class="pill pill-accent">{{order.statusLabel}}</text>
+          <text class="sim-tag">{{order.isLocal ? '本机演示' : '模拟/演示'}}</text>
+        </view>
+      </view>
+
+      <text class="muted order-meta">{{order.id}} · {{order.time}}</text>
+
+      <view class="order-lines">
+        <view class="order-line" wx:for="{{order.lines}}" wx:key="key">
+          <view class="row-between">
+            <text class="order-line-name grow">{{item.name}} ×{{item.qty}}</text>
+            <text class="order-line-sub" wx:if="{{item.subtotalDisplay}}">{{item.subtotalDisplay}}元</text>
+          </view>
+          <text class="muted order-line-opt" wx:if="{{item.options}}">{{item.options}}</text>
+        </view>
+      </view>
+
+      <text class="muted order-note" wx:if="{{order.note}}">备注：{{order.note}}</text>
+
+      <view class="row-between order-foot">
+        <text class="sim-inline-hint">模拟扫码付款（非真实收款 · 人民币 RMB）</text>
+        <text class="price order-total">{{order.total}}元</text>
+      </view>
+
+      <button
+        class="btn-primary btn-full order-pay-btn"
+        wx:if="{{order.canPay}}"
+        loading="{{busy}}"
+        disabled="{{busy}}"
+        data-id="{{order.rawId}}"
+        bindtap="payPendingOrder"
+      >继续模拟扫码付款（非真实收款）</button>
+    </view>
+  </view>
+
+  <!-- ==================== 底部导航 ==================== -->
+  <view class="nav">
+    <button class="nav-btn {{tab === 'home' ? 'active' : ''}}" data-tab="home" bindtap="tab">首页</button>
+    <button class="nav-btn {{tab === 'menu' ? 'active' : ''}}" data-tab="menu" bindtap="tab">点餐</button>
+    <button class="nav-btn {{tab === 'cart' ? 'active' : ''}}" data-tab="cart" bindtap="tab">
+      <text>购物袋</text>
+      <text class="nav-badge" wx:if="{{count > 0}}">{{count}}</text>
+    </button>
+    <button class="nav-btn {{tab === 'orders' ? 'active' : ''}}" data-tab="orders" bindtap="tab">订单</button>
+  </view>
 </view>
-<view class="overlay" wx:if="{{config}}"><view class="sheet">
- <view class="row"><view class="grow section">{{config.item.name}}</view><button class="step" bindtap="close" aria-label="关闭">×</button></view>
- <view class="item-title">份量</view><view class="row line"><button wx:for="{{sizes}}" wx:key="name" data-i="{{index}}" bindtap="size" disabled="{{item.available === false}}" class="choose {{config.size === index ? 'selected' : ''}}">{{item.name}}<text wx:if="{{item.price}}"> +¥{{item.price / 100}}</text><text wx:if="{{item.available === false}}"> · 售罄</text></button></view>
- <view class="item-title">加料 · 可多选</view><checkbox-group bindchange="extra"><label wx:for="{{extras}}" wx:key="name" class="line"><checkbox value="{{index}}" color="#9b331d"/>{{item.name}} +¥{{item.price / 100}}</label></checkbox-group>
- <button class="cta" bindtap="add">加入购物袋 · ¥{{config.display}}</button>
-</view></view>
+
+<!-- ==================== 规格配菜底部弹窗 ==================== -->
+<view class="overlay" wx:if="{{config}}" bindtap="close">
+  <view class="sheet" catchtap="noop">
+    <view class="row-between sheet-head">
+      <view class="grow">
+        <text class="sheet-title">{{config.item.name}}</text>
+        <text class="muted">基础价 {{config.baseDisplay}}元</text>
+      </view>
+      <button class="close-btn btn-secondary" bindtap="close" aria-label="关闭">×</button>
+    </view>
+
+    <view class="sheet-group">
+      <text class="sheet-label">碗型规格</text>
+      <view class="size-grid">
+        <button
+          wx:for="{{sizes}}"
+          wx:key="id"
+          data-i="{{index}}"
+          bindtap="size"
+          disabled="{{item.available === false}}"
+          class="option-btn {{config.size === index ? 'selected' : ''}}"
+        >
+          <text>{{item.name}}</text>
+          <text class="option-price" wx:if="{{item.priceFen > 0}}"> +{{item.priceDisplay}}元</text>
+          <text class="option-price" wx:else>（基础价）</text>
+          <text class="option-soldout" wx:if="{{item.available === false}}"> · 已售罄</text>
+        </button>
+      </view>
+    </view>
+
+    <view class="sheet-group">
+      <text class="sheet-label">加选配菜（可多选）</text>
+      <view class="topping-grid">
+        <button
+          wx:for="{{extras}}"
+          wx:key="id"
+          data-id="{{item.id}}"
+          bindtap="toggleExtra"
+          class="topping-btn {{item.checked ? 'selected' : ''}}"
+        >
+          <view class="topping-check {{item.checked ? 'checked' : ''}}">{{item.checked ? '✓' : ''}}</view>
+          <text class="topping-name grow">{{item.name}}</text>
+          <text class="topping-price">+{{item.priceDisplay}}元</text>
+        </button>
+      </view>
+    </view>
+
+    <view class="config-breakdown">
+      <text class="config-breakdown-text">单碗价格构成：基础价 {{config.baseDisplay}}元 + 规格 {{config.sizeDisplay}}元 + 配菜 {{config.toppingsDisplay}}元 = </text>
+      <text class="price config-breakdown-total">{{config.unitDisplay}}元</text>
+    </view>
+
+    <button class="btn-primary btn-full sheet-cta" bindtap="add">加入购物袋 · {{config.unitDisplay}}元</button>
+  </view>
+</view>
