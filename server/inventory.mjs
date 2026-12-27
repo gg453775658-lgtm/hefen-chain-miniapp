@@ -1,7 +1,22 @@
-import { catalog as defaultCatalog, BUILTIN_CATALOG } from './catalog.mjs';
-import { requireThat, Fault, getStoreOps } from './model.mjs';
+import {
+  catalog as defaultCatalog,
+  BUILTIN_CATALOG,
+  MAX_RECIPE_QTY,
+  MAX_CASE_GRAMS,
+  MAX_STOCK_QTY,
+} from './catalog.mjs';
+import {
+  requireThat,
+  Fault,
+  getStoreOps,
+  safeAdd,
+  safeSub,
+  safeMul,
+  safeSum,
+} from './model.mjs';
 
 const HOLD_MS = 15 * 60 * 1000;
+const isPlainObject = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 
 function getInventoryConfig(catalog = defaultCatalog) {
   return catalog?.inventory ?? defaultCatalog.inventory ?? BUILTIN_CATALOG.inventory;
@@ -10,18 +25,44 @@ function getInventoryConfig(catalog = defaultCatalog) {
 function gramsPerBowl(sizeId, catalog = defaultCatalog) {
   const cfg = getInventoryConfig(catalog);
   const configured = cfg.rice?.sizeUsage?.[sizeId];
-  if (Number.isInteger(configured) && configured > 0) return configured;
+  if (configured !== undefined) {
+    requireThat(
+      Number.isSafeInteger(configured) && configured > 0 && configured <= MAX_RECIPE_QTY,
+      '规格河粉用量配置超出安全范围',
+      400
+    );
+    return configured;
+  }
   return sizeId === 'large' ? 300 : 200;
 }
 
 function ricePerCaseGrams(catalog = defaultCatalog) {
   const cfg = getInventoryConfig(catalog);
-  return Number.isInteger(cfg.rice?.caseGrams) && cfg.rice.caseGrams > 0 ? cfg.rice.caseGrams : 10000;
+  const configured = cfg.rice?.caseGrams;
+  if (configured !== undefined) {
+    requireThat(
+      Number.isSafeInteger(configured) && configured > 0 && configured <= MAX_CASE_GRAMS,
+      '单件河粉克重配置超出安全范围',
+      400
+    );
+    return configured;
+  }
+  return 10000;
 }
 
 function ingredientDefMap(catalog = defaultCatalog) {
   const cfg = getInventoryConfig(catalog);
   return new Map((cfg.ingredients || []).map(ing => [ing.id, ing]));
+}
+
+function isValidHold(hold) {
+  if (!isPlainObject(hold)) return false;
+  if (!Number.isSafeInteger(hold.grams) || hold.grams < 0 || !Number.isFinite(hold.expiresAt)) return false;
+  if (!isPlainObject(hold.ingredients)) return false;
+  for (const qty of Object.values(hold.ingredients)) {
+    if (!Number.isSafeInteger(qty) || qty < 1 || qty > MAX_STOCK_QTY) return false;
+  }
+  return true;
 }
 
 function row(state, storeId, catalog = defaultCatalog) {
@@ -33,11 +74,11 @@ function row(state, storeId, catalog = defaultCatalog) {
     const initialIngredients = {};
     for (const ing of cfg.ingredients || []) {
       const init = ing.initialStock?.[storeId];
-      initialIngredients[ing.id] = Number.isInteger(init) && init >= 0 ? init : 0;
+      initialIngredients[ing.id] = Number.isSafeInteger(init) && init >= 0 && init <= MAX_STOCK_QTY ? init : 0;
     }
     const initRice = cfg.rice?.initialStock?.[storeId];
     r = {
-      riceGrams: Number.isInteger(initRice) && initRice >= 0 ? initRice : 0,
+      riceGrams: Number.isSafeInteger(initRice) && initRice >= 0 && initRice <= MAX_STOCK_QTY ? initRice : 0,
       ingredients: initialIngredients,
       holds: {},
       debits: {},
@@ -51,9 +92,9 @@ function row(state, storeId, catalog = defaultCatalog) {
   }
   r.ingredients ??= {};
   for (const ing of cfg.ingredients || []) {
-    if (!Number.isInteger(r.ingredients[ing.id])) {
+    if (!Number.isSafeInteger(r.ingredients[ing.id])) {
       const init = ing.initialStock?.[storeId];
-      r.ingredients[ing.id] = Number.isInteger(init) && init >= 0 ? init : 0;
+      r.ingredients[ing.id] = Number.isSafeInteger(init) && init >= 0 && init <= MAX_STOCK_QTY ? init : 0;
     }
   }
   r.holds ??= {};
@@ -68,24 +109,29 @@ function row(state, storeId, catalog = defaultCatalog) {
 function prune(r, now) {
   const ts = now.getTime();
   for (const [id, hold] of Object.entries(r.holds)) {
-    if (hold.expiresAt <= ts) delete r.holds[id];
+    if (!hold || !Number.isFinite(hold.expiresAt) || hold.expiresAt <= ts) delete r.holds[id];
   }
 }
 
-const activeHolds = (r, now) => Object.values(r.holds).filter(h => h.expiresAt > now.getTime());
-const heldGrams = (r, now) => activeHolds(r, now).reduce((n, h) => n + (h.grams || 0), 0);
-const availableGrams = (r, now) => r.riceGrams - heldGrams(r, now);
-const heldIngredient = (r, ingId, now) => activeHolds(r, now).reduce((n, h) => n + (h.ingredients?.[ingId] || 0), 0);
-const availableIngredient = (r, ingId, now) => (r.ingredients[ingId] ?? 0) - heldIngredient(r, ingId, now);
+const activeHolds = (r, now) => Object.values(r.holds).filter(h => h && h.expiresAt > now.getTime());
+const heldGrams = (r, now) => safeSum(activeHolds(r, now).map(h => (Number.isSafeInteger(h.grams) && h.grams >= 0 ? h.grams : 0)), '河粉占用汇总');
+const availableGrams = (r, now) => safeSub(r.riceGrams, heldGrams(r, now), '河粉可用库存');
+const heldIngredient = (r, ingId, now) => safeSum(
+  activeHolds(r, now).map(h => {
+    const qty = h.ingredients?.[ingId];
+    return Number.isSafeInteger(qty) && qty >= 0 ? qty : 0;
+  }),
+  '原料占用汇总'
+);
+const availableIngredient = (r, ingId, now) => safeSub(r.ingredients[ingId] ?? 0, heldIngredient(r, ingId, now), '原料可用库存');
 
 function mergeRecipes(...recipes) {
   const total = {};
   for (const recipe of recipes) {
-    if (!recipe || typeof recipe !== 'object') continue;
+    if (!isPlainObject(recipe)) continue;
     for (const [ingId, qty] of Object.entries(recipe)) {
-      if (Number.isInteger(qty) && qty > 0) {
-        total[ingId] = (total[ingId] || 0) + qty;
-      }
+      requireThat(Number.isSafeInteger(qty) && qty > 0 && qty <= MAX_RECIPE_QTY, '配方原料用量超出安全范围', 400);
+      total[ingId] = safeAdd(total[ingId] || 0, qty, '合并配方用量');
     }
   }
   return total;
@@ -104,22 +150,28 @@ export function consumeOrderUsage(order, catalog = defaultCatalog) {
   const ingredients = {};
   for (const line of order.items || []) {
     const qty = line.qty;
-    grams += gramsPerBowl(line.sizeId, catalog) * qty;
+    requireThat(Number.isSafeInteger(qty) && qty >= 1 && qty <= 20, '订单商品数量无效', 400);
+    const bowlGrams = gramsPerBowl(line.sizeId, catalog);
+    grams = safeAdd(grams, safeMul(bowlGrams, qty, '订单河粉用量'), '订单河粉总用量');
+    requireThat(grams <= MAX_STOCK_QTY, '订单河粉用量超出安全上限', 400);
+
     const prodRecipe = cfg.productRecipes?.[line.productId];
     if (prodRecipe) {
       for (const [ingId, perUnit] of Object.entries(prodRecipe)) {
-        if (Number.isInteger(perUnit) && perUnit > 0) {
-          ingredients[ingId] = (ingredients[ingId] || 0) + perUnit * qty;
-        }
+        requireThat(Number.isSafeInteger(perUnit) && perUnit > 0 && perUnit <= MAX_RECIPE_QTY, '商品配方用量超出安全范围', 400);
+        const lineNeed = safeMul(perUnit, qty, '商品配方用量');
+        ingredients[ingId] = safeAdd(ingredients[ingId] || 0, lineNeed, '原料总用量');
+        requireThat(ingredients[ingId] <= MAX_STOCK_QTY, '订单原料总用量超出安全上限', 400);
       }
     }
     for (const toppingId of line.toppingIds || []) {
       const topRecipe = cfg.toppingRecipes?.[toppingId];
       if (!topRecipe) continue;
       for (const [ingId, perUnit] of Object.entries(topRecipe)) {
-        if (Number.isInteger(perUnit) && perUnit > 0) {
-          ingredients[ingId] = (ingredients[ingId] || 0) + perUnit * qty;
-        }
+        requireThat(Number.isSafeInteger(perUnit) && perUnit > 0 && perUnit <= MAX_RECIPE_QTY, '配菜配方用量超出安全范围', 400);
+        const lineNeed = safeMul(perUnit, qty, '配菜配方用量');
+        ingredients[ingId] = safeAdd(ingredients[ingId] || 0, lineNeed, '原料总用量');
+        requireThat(ingredients[ingId] <= MAX_STOCK_QTY, '订单原料总用量超出安全上限', 400);
       }
     }
   }
@@ -136,27 +188,91 @@ export function pendingExpired(order, now) {
   return order.status === 'pending_payment' && Date.parse(order.createdAt) + HOLD_MS <= now.getTime();
 }
 
+export function canRestoreRetailOnRefund(order, previousStatus) {
+  const originStatus = previousStatus ?? order?.refundedFromStatus;
+  return order?.status === 'refunded' && originStatus === 'paid';
+}
+
+export function migrateLegacyHolds(state, now = new Date(), catalog = defaultCatalog) {
+  if (!isPlainObject(state?.inventory)) return { migrated: 0, invalidated: 0 };
+  let migrated = 0;
+  let invalidated = 0;
+  const orderById = new Map((state.orders || []).map(o => [o.id, o]));
+  for (const store of catalog.stores || []) {
+    if (!state.inventory[store.id]) continue;
+    const inv = row(state, store.id, catalog);
+    prune(inv, now);
+    for (const [orderId, hold] of Object.entries(inv.holds)) {
+      if (isValidHold(hold)) continue;
+      const order = orderById.get(orderId);
+      const prevExpiresAt = hold?.expiresAt;
+      delete inv.holds[orderId];
+      if (!order || order.storeId !== store.id || order.status !== 'pending_payment' || pendingExpired(order, now)) {
+        invalidated++;
+        continue;
+      }
+      try {
+        const { grams, ingredients } = consumeOrderUsage(order, catalog);
+        const enoughRice = grams <= availableGrams(inv, now);
+        const enoughIng = Object.entries(ingredients).every(([ingId, need]) => need <= availableIngredient(inv, ingId, now));
+        if (!enoughRice || !enoughIng) {
+          invalidated++;
+          continue;
+        }
+        const orderExpiry = Date.parse(order.createdAt) + HOLD_MS;
+        inv.holds[orderId] = {
+          grams,
+          ingredients,
+          expiresAt: Number.isFinite(prevExpiresAt) ? Math.min(prevExpiresAt, orderExpiry) : orderExpiry,
+        };
+        migrated++;
+      } catch {
+        invalidated++;
+      }
+    }
+  }
+  return { migrated, invalidated };
+}
+
+// 预留规则：下单创建待付款单时即占用河粉与配菜原料（15 分钟有效）。
+// 后续若门店将该商品标记为手动售罄，仅拦截新下单；已占用库存的待付款单在有效期内仍允许完成付款并实扣已预留库存。
 export function reserveRetail(state, order, now, catalog = defaultCatalog) {
   if (order.status !== 'pending_payment') return false;
   requireThat(!pendingExpired(order, now), '订单已过库存保留时间，请重新下单', 409);
   const inventory = row(state, order.storeId, catalog);
   prune(inventory, now);
-  if (inventory.holds[order.id] || inventory.debits[order.id]) return false;
+  if (inventory.debits[order.id]) return false;
+
+  const existingHold = inventory.holds[order.id];
+  if (existingHold) {
+    if (isValidHold(existingHold)) return false;
+    // 旧版占用缺少 ingredients 配方字段：必须迁移为含配方的完整占用，库存不足时立即失效旧占用并拒绝付款（禁止漏扣配菜）。
+    delete inventory.holds[order.id];
+  }
+
   const { grams, ingredients } = consumeOrderUsage(order, catalog);
+  const hadLegacyHold = Boolean(existingHold);
   if (grams > availableGrams(inventory, now)) {
-    stockError('门店河粉库存不足或规格已售罄，请刷新菜单后修改数量');
+    stockError(hadLegacyHold
+      ? '旧版订单库存占用已失效且河粉库存不足，请重新下单'
+      : '门店河粉库存不足或规格已售罄，请刷新菜单后修改数量');
   }
   const ingMap = ingredientDefMap(catalog);
   for (const [ingId, need] of Object.entries(ingredients)) {
     if (need > availableIngredient(inventory, ingId, now)) {
       const name = ingMap.get(ingId)?.name || ingId;
-      stockError('门店配菜/原料「' + name + '」库存不足或已售罄，请刷新菜单后调整配菜或数量');
+      stockError(hadLegacyHold
+        ? '旧版订单库存占用缺少配菜配方且当前「' + name + '」库存不足，已失效请重新下单'
+        : '门店配菜/原料「' + name + '」库存不足或已售罄，请刷新菜单后调整配菜或数量');
     }
   }
+  const orderExpiry = Date.parse(order.createdAt) + HOLD_MS;
   inventory.holds[order.id] = {
     grams,
     ingredients,
-    expiresAt: Date.parse(order.createdAt) + HOLD_MS,
+    expiresAt: existingHold && Number.isFinite(existingHold.expiresAt)
+      ? Math.min(existingHold.expiresAt, orderExpiry)
+      : orderExpiry,
   };
   return true;
 }
@@ -167,18 +283,20 @@ export function consumeRetail(state, order, now, catalog = defaultCatalog) {
   if (order.status !== 'pending_payment') return false;
   reserveRetail(state, order, now, catalog);
   const hold = inventory.holds[order.id];
-  if (!hold || inventory.riceGrams < hold.grams) {
+  if (!isValidHold(hold) || inventory.riceGrams < hold.grams) {
+    delete inventory.holds[order.id];
     stockError('门店库存状态发生变化，请重新下单');
   }
-  const holdIngredients = hold.ingredients || {};
+  const holdIngredients = hold.ingredients;
   for (const [ingId, qty] of Object.entries(holdIngredients)) {
     if ((inventory.ingredients[ingId] ?? 0) < qty) {
+      delete inventory.holds[order.id];
       stockError('门店配菜/原料库存状态发生变化，请重新下单');
     }
   }
-  inventory.riceGrams -= hold.grams;
+  inventory.riceGrams = safeSub(inventory.riceGrams, hold.grams, '河粉库存扣减');
   for (const [ingId, qty] of Object.entries(holdIngredients)) {
-    inventory.ingredients[ingId] -= qty;
+    inventory.ingredients[ingId] = safeSub(inventory.ingredients[ingId], qty, '原料库存扣减');
   }
   delete inventory.holds[order.id];
   const at = now.toISOString();
@@ -211,19 +329,22 @@ export function consumeRetail(state, order, now, catalog = defaultCatalog) {
   return true;
 }
 
-export function restoreRetail(state, order, now, catalog = defaultCatalog) {
+// 区分财务退款与库存退回：仅未开始制作（refundedFromStatus === 'paid'）的退款单自动回补原料库存；
+// 已进入制作中（preparing）、待取餐（ready）或已完成（completed）的订单退款仅做财务退款，不得自动回补原料库存。
+export function restoreRetail(state, order, now, catalog = defaultCatalog, { previousStatus } = {}) {
   const inventory = row(state, order.storeId, catalog);
   prune(inventory, now);
   if (inventory.refunds[order.id]) return false;
+  if (!canRestoreRetailOnRefund(order, previousStatus)) return false;
   const debit = inventory.debits[order.id];
   if (!debit) return false;
   const at = now.toISOString();
-  const grams = Number.isInteger(debit.grams) ? debit.grams : 0;
-  const debitIngredients = debit.ingredients || {};
-  inventory.riceGrams += grams;
+  const grams = Number.isSafeInteger(debit.grams) && debit.grams >= 0 ? debit.grams : 0;
+  const debitIngredients = isPlainObject(debit.ingredients) ? debit.ingredients : {};
+  inventory.riceGrams = safeAdd(inventory.riceGrams, grams, '河粉库存回补');
   for (const [ingId, qty] of Object.entries(debitIngredients)) {
-    if (Number.isInteger(qty) && qty > 0) {
-      inventory.ingredients[ingId] = (inventory.ingredients[ingId] ?? 0) + qty;
+    if (Number.isSafeInteger(qty) && qty > 0) {
+      inventory.ingredients[ingId] = safeAdd(inventory.ingredients[ingId] ?? 0, qty, '原料库存回补');
     }
   }
   inventory.refunds[order.id] = { grams, ingredients: { ...debitIngredients }, at };
@@ -238,7 +359,7 @@ export function restoreRetail(state, order, now, catalog = defaultCatalog) {
   }
   const ingMap = ingredientDefMap(catalog);
   for (const [ingId, qty] of Object.entries(debitIngredients)) {
-    if (!Number.isInteger(qty) || qty <= 0) continue;
+    if (!Number.isSafeInteger(qty) || qty <= 0) continue;
     const def = ingMap.get(ingId);
     inventory.movements.push({
       kind: 'recipe_refund',
@@ -258,27 +379,38 @@ export function acceptProcurementStock(state, order, items, now, catalog = defau
   const inventory = row(state, order.storeId, catalog);
   prune(inventory, now);
   if (inventory.receipts[order.id]) return false;
-  inventory.receipts[order.id] = true;
   const perCase = ricePerCaseGrams(catalog);
+  let nextRice = inventory.riceGrams;
+  const nextSupplies = { ...inventory.supplies };
+  const pendingMovements = [];
+  const at = now.toISOString();
   for (const line of items) {
+    requireThat(Number.isSafeInteger(line.acceptedQty) && line.acceptedQty >= 0 && line.acceptedQty <= 99, '实收数量无效', 400);
     if (line.acceptedQty <= 0) continue;
     let grams = 0;
     if (line.productId === 'rice-pho') {
-      grams = line.acceptedQty * perCase;
-      inventory.riceGrams += grams;
+      grams = safeMul(line.acceptedQty, perCase, '采购河粉入库克重');
+      nextRice = safeAdd(nextRice, grams, '河粉入库库存');
+      requireThat(nextRice <= MAX_STOCK_QTY, '河粉库存超出安全上限', 400);
     } else {
-      inventory.supplies[line.productId] = (inventory.supplies[line.productId] || 0) + line.acceptedQty;
+      const updatedQty = safeAdd(nextSupplies[line.productId] || 0, line.acceptedQty, '物料入库库存');
+      requireThat(updatedQty <= MAX_STOCK_QTY, '物料库存超出安全上限', 400);
+      nextSupplies[line.productId] = updatedQty;
     }
-    inventory.movements.push({
+    pendingMovements.push({
       kind: 'supply_receipt',
       orderId: order.id,
       number: order.number,
       productId: line.productId,
       qty: line.acceptedQty,
       grams,
-      at: now.toISOString(),
+      at,
     });
   }
+  inventory.riceGrams = nextRice;
+  inventory.supplies = nextSupplies;
+  inventory.receipts[order.id] = true;
+  inventory.movements.push(...pendingMovements);
   return true;
 }
 
@@ -289,13 +421,13 @@ export function inventoryView(state, storeId, now, catalog = defaultCatalog) {
   const storeName = store?.name || storeId;
   const heldRice = heldGrams(r, now);
   const availRice = availableGrams(r, now);
-  const riceThreshold = Number.isInteger(cfg.rice?.lowStockThreshold) ? cfg.rice.lowStockThreshold : 0;
+  const riceThreshold = Number.isSafeInteger(cfg.rice?.lowStockThreshold) ? cfg.rice.lowStockThreshold : 0;
   const riceLowStock = availRice <= riceThreshold;
 
   const ingredients = (cfg.ingredients || []).map(ing => {
     const stockQty = r.ingredients[ing.id] ?? 0;
     const heldQty = heldIngredient(r, ing.id, now);
-    const availableQty = stockQty - heldQty;
+    const availableQty = safeSub(stockQty, heldQty, '原料可用库存');
     const lowStock = availableQty <= ing.lowStockThreshold;
     return {
       ingredientId: ing.id,
@@ -323,7 +455,7 @@ export function inventoryView(state, storeId, now, catalog = defaultCatalog) {
       heldQty: heldRice,
       availableQty: availRice,
       lowStockThreshold: riceThreshold,
-      deficitQty: Math.max(0, riceThreshold - availRice),
+      deficitQty: Math.max(0, safeSub(riceThreshold, availRice, '低库存缺口')),
       soldOut: availRice <= 0,
     });
   }
@@ -340,7 +472,7 @@ export function inventoryView(state, storeId, now, catalog = defaultCatalog) {
       heldQty: ing.heldQty,
       availableQty: ing.availableQty,
       lowStockThreshold: ing.lowStockThreshold,
-      deficitQty: Math.max(0, ing.lowStockThreshold - ing.availableQty),
+      deficitQty: Math.max(0, safeSub(ing.lowStockThreshold, ing.availableQty, '低库存缺口')),
       soldOut: ing.soldOut,
     });
   }
@@ -388,8 +520,14 @@ export function visibleCatalog(state, storeId, products, now, catalog = defaultC
   const cfg = getInventoryConfig(catalog);
   const stockGrams = inv.availableRiceGrams;
   const availMap = Object.fromEntries(inv.ingredients.map(i => [i.ingredientId, i.availableQty]));
-  const storeStatus = getStoreOps(state, storeId, catalog);
-  const soldOutSet = new Set(storeStatus.soldOutProductIds);
+  const storeOps = getStoreOps(state, storeId, catalog);
+  const soldOutSet = new Set(storeOps.soldOutProductIds);
+  // 公开菜单仅暴露顾客所需的营业与售罄状态，不得泄露 updatedBy/updatedAt 等内部操作员信息。
+  const publicStoreStatus = {
+    storeId,
+    isOpen: storeOps.isOpen,
+    soldOutProductIds: [...storeOps.soldOutProductIds],
+  };
 
   const menu = products.map(product => {
     const manualSoldOut = soldOutSet.has(product.id);
@@ -409,7 +547,6 @@ export function visibleCatalog(state, storeId, products, now, catalog = defaultC
       const stockAvailable = hasEnoughIngredients(combined, availMap);
       return {
         ...topping,
-        recipe: tRecipe,
         stockAvailable,
         available: !manualSoldOut && stockAvailable,
       };
@@ -427,8 +564,8 @@ export function visibleCatalog(state, storeId, products, now, catalog = defaultC
   return {
     products: menu,
     stockGrams,
-    isOpen: storeStatus.isOpen,
-    soldOutProductIds: storeStatus.soldOutProductIds,
-    storeStatus,
+    isOpen: publicStoreStatus.isOpen,
+    soldOutProductIds: publicStoreStatus.soldOutProductIds,
+    storeStatus: publicStoreStatus,
   };
 }

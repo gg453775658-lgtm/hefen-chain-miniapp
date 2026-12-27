@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { catalog as defaultCatalog, stores, products, supplies, defaultBanner, catalogVersion } from './catalog.mjs';
+import {
+  catalog as defaultCatalog, stores, products, supplies, defaultBanner, catalogVersion,
+  MAX_PRICE_FEN, MAX_ORDER_TOTAL_FEN, MAX_SUPPLY_MIN_QTY,
+} from './catalog.mjs';
 export { stores, products, supplies, defaultBanner, catalogVersion };
 const tz = 'Asia/Shanghai';
 const clone = structuredClone;
 export const bizDate = date => new Intl.DateTimeFormat('en-CA',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit'}).format(date);
 export const offsetDate = (date,n) => new Date(Date.parse(date+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
-const sum = list => list.reduce((a,b)=>a+b,0);
 const id = () => randomUUID();
 export class Fault extends Error {
   constructor(message,status=400,code=undefined){
@@ -15,6 +17,33 @@ export class Fault extends Error {
   }
 }
 export function requireThat(ok,message,status,code){if(!ok)throw new Fault(message,status,code);}
+export function safeAdd(a,b,label='数值运算'){
+  requireThat(Number.isSafeInteger(a) && Number.isSafeInteger(b),label+'必须为安全整数',400);
+  const out=a+b;
+  requireThat(Number.isSafeInteger(out),label+'超出安全整数范围',400);
+  return out;
+}
+export function safeSub(a,b,label='数值运算'){
+  requireThat(Number.isSafeInteger(a) && Number.isSafeInteger(b),label+'必须为安全整数',400);
+  const out=a-b;
+  requireThat(Number.isSafeInteger(out),label+'超出安全整数范围',400);
+  return out;
+}
+export function safeMul(a,b,label='数值运算'){
+  requireThat(Number.isSafeInteger(a) && Number.isSafeInteger(b),label+'必须为安全整数',400);
+  const out=a*b;
+  requireThat(Number.isSafeInteger(out),label+'超出安全整数范围',400);
+  return out;
+}
+export function safeSum(list,label='汇总运算'){
+  let acc=0;
+  for(const value of list) acc=safeAdd(acc,value,label);
+  return acc;
+}
+function requirePriceFen(value,label='单价'){
+  requireThat(Number.isSafeInteger(value) && value>=0 && value<=MAX_PRICE_FEN,label+'超出允许的安全金额范围',400);
+  return value;
+}
 const validId = x => typeof x==='string' && /^[\w-]{8,90}$/.test(x);
 export const shortText = (x,n,empty=true) => {
   requireThat(typeof x==='string' && x.trim().length<=n && (empty || x.trim().length>0),'文字为空或超出长度');
@@ -97,7 +126,7 @@ function nextPickupNo(state,storeId,day){
   state.pickupCounters[key]+=1;
   return 'A'+String(state.pickupCounters[key]).padStart(3,'0');
 }
-const itemQty = (qty,max) => {requireThat(Number.isInteger(qty) && qty>=1 && qty<=max,'数量不在允许范围内');return qty;};
+const itemQty = (qty,max) => {requireThat(Number.isSafeInteger(qty) && qty>=1 && qty<=max,'数量不在允许范围内');return qty;};
 function orderItems(items, catalog = defaultCatalog) {
   requireThat(Array.isArray(items) && items.length>=1 && items.length<=25,'请选择 1–25 个商品规格');
   return items.map(row=>{
@@ -110,14 +139,22 @@ function orderItems(items, catalog = defaultCatalog) {
     requireThat(Array.isArray(toppingIds) && toppingIds.length<=p.toppings.length && new Set(toppingIds).size===toppingIds.length,'配菜不合法或重复');
     const toppings=toppingIds.map(t=>p.toppings.find(opt=>opt.id===t));
     requireThat(toppings.every(Boolean),'有配菜不可选');
-    const quantity=itemQty(qty,20), unitFen=p.priceFen+s.priceFen+sum(toppings.map(t=>t.priceFen));
-    return {productId,name:p.name,sizeId,sizeName:s.name,toppingIds,toppingNames:toppings.map(t=>t.name),qty:quantity,unitFen,totalFen:unitFen*quantity};
+    const quantity=itemQty(qty,20);
+    const baseFen=requirePriceFen(p.priceFen,'商品单价');
+    const sizeFen=requirePriceFen(s.priceFen,'规格加价');
+    const toppingsFen=safeSum(toppings.map(t=>requirePriceFen(t.priceFen,'配菜加价')),'配菜金额');
+    const unitFen=safeAdd(safeAdd(baseFen,sizeFen,'商品金额'),toppingsFen,'单碗金额');
+    const totalFen=safeMul(unitFen,quantity,'订单行金额');
+    requireThat(totalFen<=MAX_ORDER_TOTAL_FEN,'订单行金额超出安全上限',400);
+    return {productId,name:p.name,sizeId,sizeName:s.name,toppingIds,toppingNames:toppings.map(t=>t.name),qty:quantity,unitFen,totalFen};
   });
 }
 function orderNumber(prefix,date,n) {return prefix+date.slice(2).replaceAll('-','')+'-'+String(n).padStart(4,'0');}
 function stamp(now){return {createdAt:now.toISOString(),businessDate:bizDate(now)};}
 function addLedger(state,order,type,now){
-  const row={id:id(),orderId:order.id,orderNumber:order.number,storeId:order.storeId,type,amountFen:type==='sale'?order.totalFen:-order.totalFen,allocatedBatchId:null,...stamp(now)};
+  requireThat(Number.isSafeInteger(order.totalFen) && order.totalFen>=0,'账本金额必须为安全非负整数',400);
+  const amountFen=type==='sale'?order.totalFen:safeSub(0,order.totalFen,'退款账本金额');
+  const row={id:id(),orderId:order.id,orderNumber:order.number,storeId:order.storeId,type,amountFen,allocatedBatchId:null,...stamp(now)};
   state.ledger.push(row);
   return row;
 }
@@ -136,6 +173,8 @@ export function createOrder(state,body,now=new Date(),catalog=defaultCatalog){
     normalizedTableNo=null;
   }
   const items=orderItems(body.items,catalog), noteText=shortText(note,120);
+  const totalFen=safeSum(items.map(i=>i.totalFen),'订单总金额');
+  requireThat(totalFen<=MAX_ORDER_TOTAL_FEN,'订单总金额超出安全上限',400);
   const existing=state.orders.find(o=>o.clientId===clientId && o.requestId===requestId);
   if(existing) {
     requireThat(
@@ -157,7 +196,7 @@ export function createOrder(state,body,now=new Date(),catalog=defaultCatalog){
   requireThat(!blockedItem,blockedItem?('商品「'+blockedItem.name+'」已售罄，暂不可下单'):'商品已售罄',409,'PRODUCT_SOLD_OUT');
   const day=bizDate(now);
   const pickupNo=nextPickupNo(state,storeId,day);
-  const order={id:id(),number:orderNumber('HF',day,state.orders.length+1),storeId,clientId,requestId,status:'pending_payment',channel,diningType,tableNo:normalizedTableNo,pickupNo,totalFen:sum(items.map(i=>i.totalFen)),items,note:noteText,...stamp(now)};
+  const order={id:id(),number:orderNumber('HF',day,state.orders.length+1),storeId,clientId,requestId,status:'pending_payment',channel,diningType,tableNo:normalizedTableNo,pickupNo,totalFen,items,note:noteText,...stamp(now)};
   state.orders.push(order);
   return order;
 }
@@ -171,6 +210,7 @@ export function payOrder(state,order,now=new Date()){
 export function refundOrder(state,order,now=new Date()){
   if(order.status==='refunded')return order;
   requireThat(['paid','preparing','ready','completed'].includes(order.status),'只有已支付订单可退款',409);
+  order.refundedFromStatus=order.status;
   order.status='refunded'; order.refundedAt=now.toISOString(); order.refundedBusinessDate=bizDate(now);
   addLedger(state,order,'refund',now);
   return order;
@@ -189,16 +229,22 @@ export function createProcurement(state,storeId,body,now=new Date(),catalog=defa
   const items=body.items.map(({productId,qty})=>{
     const p=catalog.supplies.find(x=>x.id===productId);
     requireThat(p,'采购商品不存在');
+    const unitFen=requirePriceFen(p.priceFen,'采购商品单价');
+    requireThat(Number.isSafeInteger(p.minimum) && p.minimum>=1 && p.minimum<=MAX_SUPPLY_MIN_QTY,'采购最低起订量配置无效',400);
     const quantity=itemQty(qty,99);
     requireThat(quantity>=p.minimum,'未达最低采购量');
-    return {productId,name:p.name,unit:p.unit,qty:quantity,unitFen:p.priceFen,totalFen:p.priceFen*quantity};
+    const totalFen=safeMul(unitFen,quantity,'采购行金额');
+    requireThat(totalFen<=MAX_ORDER_TOTAL_FEN,'采购行金额超出安全上限',400);
+    return {productId,name:p.name,unit:p.unit,qty:quantity,unitFen,totalFen};
   });
+  const totalFen=safeSum(items.map(i=>i.totalFen),'采购单总金额');
+  requireThat(totalFen<=MAX_ORDER_TOTAL_FEN,'采购单总金额超出安全上限',400);
   const existing=state.procurement.find(o=>o.storeId===storeId && o.requestId===body.requestId);
   if(existing) {
     requireThat(JSON.stringify(existing.items)===JSON.stringify(items),'请求编号已使用，请刷新重试',409);
     return existing;
   }
-  const order={id:id(),number:orderNumber('CG',bizDate(now),state.procurement.length+1),storeId,requestId:body.requestId,items,totalFen:sum(items.map(i=>i.totalFen)),status:'submitted',...stamp(now)};
+  const order={id:id(),number:orderNumber('CG',bizDate(now),state.procurement.length+1),storeId,requestId:body.requestId,items,totalFen,status:'submitted',...stamp(now)};
   state.procurement.push(order);
   return order;
 }
@@ -216,13 +262,14 @@ function isEligible(state,row,date){
 function storeSettlementScope(state,storeId,date){
   const prior=state.batches.find(b=>b.storeId===storeId && b.date===date) || null;
   if(prior){
+    requireThat(Number.isSafeInteger(prior.netFen),'已结算批次金额无效',400);
     return {prior,entries:[],salesFen:0,refundsFen:0,netFen:0,pendingFen:0,carryFen:0,settledFen:prior.netFen};
   }
   const entries=state.ledger.filter(r=>r.storeId===storeId && isEligible(state,r,date));
-  const salesFen=sum(entries.filter(x=>x.type==='sale').map(x=>x.amountFen));
-  const refundsFen=-sum(entries.filter(x=>x.type==='refund').map(x=>x.amountFen)) || 0;
-  const netFen=salesFen-refundsFen;
-  return {prior:null,entries,salesFen,refundsFen,netFen,pendingFen:Math.max(0,netFen),carryFen:Math.max(0,-netFen),settledFen:0};
+  const salesFen=safeSum(entries.filter(x=>x.type==='sale').map(x=>x.amountFen),'待结算收款汇总');
+  const refundsFen=safeSum(entries.filter(x=>x.type==='refund').map(x=>safeSub(0,x.amountFen,'待结算退款金额')),'待结算退款汇总');
+  const netFen=safeSub(salesFen,refundsFen,'待结算净额');
+  return {prior:null,entries,salesFen,refundsFen,netFen,pendingFen:Math.max(0,netFen),carryFen:Math.max(0,safeSub(0,netFen,'待下期抵扣金额')),settledFen:0};
 }
 export function settle(state,date,now=new Date(),catalog=defaultCatalog){
   checkDate(date);
@@ -249,14 +296,14 @@ export function hqView(state,date,catalog=defaultCatalog){
   checkDate(date);
   const orders=state.orders.filter(x=>x.businessDate===date || x.paidBusinessDate===date);
   const ledger=state.ledger.filter(x=>x.businessDate===date), batches=state.batches.filter(x=>x.date===date);
-  const salesFen=sum(ledger.filter(x=>x.type==='sale').map(x=>x.amountFen));
-  const refundsFen=-sum(ledger.filter(x=>x.type==='refund').map(x=>x.amountFen)) || 0;
+  const salesFen=safeSum(ledger.filter(x=>x.type==='sale').map(x=>x.amountFen),'当日收款汇总');
+  const refundsFen=safeSum(ledger.filter(x=>x.type==='refund').map(x=>safeSub(0,x.amountFen,'当日退款金额')),'当日退款汇总');
   const paidOrderCount=orders.filter(x=>x.paidBusinessDate===date).length;
   const storeSummaries=catalog.stores.map(store=>{
     const storeOrders=orders.filter(x=>x.storeId===store.id);
     const storeLedger=ledger.filter(x=>x.storeId===store.id);
-    const storeSalesFen=sum(storeLedger.filter(x=>x.type==='sale').map(x=>x.amountFen));
-    const storeRefundsFen=-sum(storeLedger.filter(x=>x.type==='refund').map(x=>x.amountFen)) || 0;
+    const storeSalesFen=safeSum(storeLedger.filter(x=>x.type==='sale').map(x=>x.amountFen),'门店收款汇总');
+    const storeRefundsFen=safeSum(storeLedger.filter(x=>x.type==='refund').map(x=>safeSub(0,x.amountFen,'门店退款金额')),'门店退款汇总');
     const scope=storeSettlementScope(state,store.id,date);
     return {
       storeId:store.id,
@@ -264,7 +311,7 @@ export function hqView(state,date,catalog=defaultCatalog){
       orderCount:storeOrders.length,
       salesFen:storeSalesFen,
       refundsFen:storeRefundsFen,
-      netSalesFen:storeSalesFen-storeRefundsFen,
+      netSalesFen:safeSub(storeSalesFen,storeRefundsFen,'门店有效收银'),
       pendingFen:scope.pendingFen,
       carryFen:scope.carryFen,
       settledFen:scope.settledFen,
@@ -286,10 +333,10 @@ export function hqView(state,date,catalog=defaultCatalog){
       paidOrderCount,
       salesFen,
       refundsFen,
-      netSalesFen:salesFen-refundsFen,
-      pendingFen:sum(storeSummaries.map(x=>x.pendingFen)),
-      carryFen:sum(storeSummaries.map(x=>x.carryFen)),
-      settledFen:sum(batches.map(b=>b.netFen)),
+      netSalesFen:safeSub(salesFen,refundsFen,'总部有效收银'),
+      pendingFen:safeSum(storeSummaries.map(x=>x.pendingFen),'待结算汇总'),
+      carryFen:safeSum(storeSummaries.map(x=>x.carryFen),'待抵扣汇总'),
+      settledFen:safeSum(batches.map(b=>b.netFen),'已结算批次汇总'),
     },
   };
 }

@@ -6,9 +6,18 @@ import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { BUILTIN_CATALOG, DEFAULT_CATALOG_PATH, loadCatalog } from '../server/catalog.mjs';
-import { emptyState, createOrder, payOrder, refundOrder } from '../server/model.mjs';
-import { reserveRetail, consumeRetail, restoreRetail, inventoryView, visibleCatalog } from '../server/inventory.mjs';
+import {
+  BUILTIN_CATALOG, DEFAULT_CATALOG_PATH, loadCatalog,
+  MAX_PRICE_FEN, MAX_ORDER_TOTAL_FEN, MAX_RECIPE_QTY, MAX_CASE_GRAMS, MAX_STOCK_QTY,
+} from '../server/catalog.mjs';
+import {
+  emptyState, createOrder, payOrder, refundOrder, changeStatus,
+  createProcurement, settle, hqView,
+} from '../server/model.mjs';
+import {
+  reserveRetail, consumeRetail, restoreRetail, consumeOrderUsage,
+  acceptProcurementStock, inventoryView, visibleCatalog,
+} from '../server/inventory.mjs';
 import { createDemoServer } from '../server/index.mjs';
 import { DEMO_CREDENTIALS } from '../server/auth.mjs';
 
@@ -643,4 +652,525 @@ test('XW-403 顾客端网页与小程序端联动：配菜售罄时不可选且�
   pageInstance.toggleExtra({ currentTarget: { dataset: { id: 'egg' } } });
   assert.ok(toasts.includes('该配菜已售罄'));
   assert.deepEqual(pageInstance.data.config.extraIds, []);
+});
+
+test('PR14 P1-1 回归：区分财务退款与库存退回（未制作退款可回补，已制作/待取餐/已完成退款不得自动回补原料库存）', async t => {
+  // 1) 领域层验证：preparing / ready / completed 与无前置状态的旧退款单均不得自动回补
+  const now = new Date('2026-12-16T04:00:00Z');
+  for (const targetStatus of ['preparing', 'ready', 'completed']) {
+    const st = emptyState();
+    const o = createOrder(st, {
+      storeId: 'longxu',
+      clientId: 'pr14-p1-dom-' + targetStatus,
+      requestId: 'pr14-p1-dom-req-' + targetStatus,
+      items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg', 'tofu'], qty: 1 }],
+    }, now);
+    assert.equal(reserveRetail(st, o, now), true);
+    assert.equal(consumeRetail(st, o, now), true);
+    payOrder(st, o, now);
+    for (const step of ['preparing', 'ready', 'completed']) {
+      changeStatus(o, step, now);
+      if (step === targetStatus) break;
+    }
+    const beforeInv = inventoryView(st, 'longxu', now);
+    refundOrder(st, o, now);
+    assert.equal(o.status, 'refunded');
+    assert.equal(o.refundedFromStatus, targetStatus);
+    assert.equal(restoreRetail(st, o, now), false, targetStatus + ' 订单退款不得回补库存');
+    const afterInv = inventoryView(st, 'longxu', now);
+    assert.equal(afterInv.riceGrams, beforeInv.riceGrams);
+    assert.deepEqual(afterInv.ingredients, beforeInv.ingredients);
+    assert.equal(afterInv.movements.some(m => m.kind === 'retail_refund' || m.kind === 'recipe_refund'), false);
+  }
+
+  // 缺失 refundedFromStatus 的未知历史退款单同样不得自动回补
+  {
+    const st = emptyState();
+    const o = createOrder(st, {
+      storeId: 'longxu',
+      clientId: 'pr14-p1-unknown-01',
+      requestId: 'pr14-p1-unknown-req-01',
+      items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+    }, now);
+    consumeRetail(st, o, now);
+    payOrder(st, o, now);
+    o.status = 'refunded';
+    assert.equal(restoreRetail(st, o, now), false);
+    assert.equal(inventoryView(st, 'longxu', now).riceGrams, 1300);
+  }
+
+  // 2) HTTP 层验证：未制作(paid)退款回补库存；制作中(preparing)、待取餐(ready)、已完成(completed)退款仅财务退款不回补
+  const { call, login } = await startServer(t, { initial: '2026-12-16T04:00:00Z' });
+  const lxAuth = await login('store', 'longxu');
+  const hqAuth = await login('hq');
+  const getInv = async () => (await call('/api/procurement', undefined, lxAuth)).data.inventory;
+  const findIng = (inv, id) => inv.ingredients.find(x => x.ingredientId === id);
+
+  const placeAndPay = async (tag) => {
+    const c = await call('/api/orders', {
+      storeId: 'longxu',
+      clientId: 'pr14-p1-http-' + tag,
+      requestId: 'pr14-p1-http-req-' + tag,
+      items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg', 'tofu'], qty: 1 }],
+    });
+    assert.equal(c.status, 200);
+    const p = await call('/api/orders/' + c.data.id + '/pay', { clientId: 'pr14-p1-http-' + tag });
+    assert.equal(p.status, 200);
+    return p.data;
+  };
+
+  // A) 未制作（paid）-> 退款：财务退款 + 自动回补原料库存
+  const unmade = await placeAndPay('unmade');
+  const invBeforeUnmadeRefund = await getInv();
+  assert.equal(invBeforeUnmadeRefund.riceGrams, 1300);
+  assert.equal(findIng(invBeforeUnmadeRefund, 'beef').stockQty, 950);
+  assert.equal(findIng(invBeforeUnmadeRefund, 'egg').stockQty, 19);
+  assert.equal(findIng(invBeforeUnmadeRefund, 'tofu').stockQty, 27);
+
+  const unmadeRef = await call('/api/orders/' + unmade.id + '/refund', {}, lxAuth);
+  assert.equal(unmadeRef.status, 200);
+  assert.equal(unmadeRef.data.status, 'refunded');
+  assert.equal(unmadeRef.data.refundedFromStatus, 'paid');
+  assert.equal(unmadeRef.data.inventoryRestored, true);
+  assert.equal(unmadeRef.data.inventoryReturnReason, 'unmade_auto_restored');
+  // 重放退款保持幂等与原标记
+  const unmadeReplay = await call('/api/orders/' + unmade.id + '/refund', {}, hqAuth);
+  assert.equal(unmadeReplay.status, 200);
+  assert.equal(unmadeReplay.data.inventoryRestored, true);
+  const invAfterUnmadeRefund = await getInv();
+  assert.equal(invAfterUnmadeRefund.riceGrams, 1500);
+  assert.equal(findIng(invAfterUnmadeRefund, 'beef').stockQty, 1000);
+  assert.equal(findIng(invAfterUnmadeRefund, 'egg').stockQty, 20);
+  assert.equal(findIng(invAfterUnmadeRefund, 'tofu').stockQty, 30);
+
+  // B) preparing / ready / completed -> 退款：均记财务退款，但均不自动回补原料库存
+  for (const [idx, targetStatus] of ['preparing', 'ready', 'completed'].entries()) {
+    const ord = await placeAndPay(targetStatus);
+    for (const st of ['preparing', 'ready', 'completed']) {
+      const upd = await call('/api/orders/' + ord.id + '/status', { status: st }, lxAuth);
+      assert.equal(upd.status, 200);
+      if (st === targetStatus) break;
+    }
+    const invBefore = await getInv();
+    const ref = await call('/api/orders/' + ord.id + '/refund', {}, lxAuth);
+    assert.equal(ref.status, 200);
+    assert.equal(ref.data.status, 'refunded');
+    assert.equal(ref.data.refundedFromStatus, targetStatus);
+    assert.equal(ref.data.inventoryRestored, false);
+    assert.equal(ref.data.inventoryReturnReason, 'prepared_no_auto_restore');
+    // 重放退款仍不回补
+    const refReplay = await call('/api/orders/' + ord.id + '/refund', {}, hqAuth);
+    assert.equal(refReplay.status, 200);
+    assert.equal(refReplay.data.inventoryRestored, false);
+
+    const invAfter = await getInv();
+    assert.equal(invAfter.riceGrams, invBefore.riceGrams, targetStatus + ' 退款不得回补河粉');
+    assert.equal(findIng(invAfter, 'beef').stockQty, findIng(invBefore, 'beef').stockQty);
+    assert.equal(findIng(invAfter, 'egg').stockQty, findIng(invBefore, 'egg').stockQty);
+    assert.equal(findIng(invAfter, 'tofu').stockQty, findIng(invBefore, 'tofu').stockQty);
+    assert.equal(invAfter.movements.filter(m => m.orderId === ord.id && (m.kind === 'retail_refund' || m.kind === 'recipe_refund')).length, 0);
+
+    // 校验财务账本确实记入退款流水（区分财务退款与库存退回）
+    const hqDay = await call('/api/hq?date=2026-12-16', undefined, hqAuth);
+    const refundEntries = hqDay.data.ledger.filter(e => e.orderId === ord.id && e.type === 'refund');
+    assert.equal(refundEntries.length, 1);
+    assert.equal(refundEntries[0].amountFen, -ord.totalFen);
+    assert.equal(hqDay.data.summary.refundsFen, ord.totalFen * (idx + 2));
+  }
+});
+
+test('PR14 P1-2 回归：旧版未付款订单占用无配方字段，升级后付款迁移旧占用或失效重下单，不得漏扣配菜', async t => {
+  const now = new Date('2026-12-16T04:05:00Z');
+  const createdAt = '2026-12-16T04:00:00.000Z';
+
+  // 1) 领域层：库存充足时迁移旧占用并全量扣减河粉+配方配菜
+  {
+    const st = emptyState();
+    const o = createOrder(st, {
+      storeId: 'longxu',
+      clientId: 'pr14-p2-dom-ok',
+      requestId: 'pr14-p2-dom-req-ok',
+      items: [{ productId: 'beef-pho', sizeId: 'large', toppingIds: ['egg', 'tofu'], qty: 1 }],
+    }, new Date(createdAt));
+    // 模拟旧版持久化占用：仅有 grams 与 expiresAt，无 ingredients 字段
+    st.inventory = {
+      longxu: {
+        riceGrams: 1500,
+        holds: { [o.id]: { grams: 300, expiresAt: Date.parse(createdAt) + 15 * 60 * 1000 } },
+        receipts: {},
+        supplies: {},
+        movements: [],
+      },
+    };
+    assert.equal(consumeRetail(st, o, now), true);
+    const inv = inventoryView(st, 'longxu', now);
+    assert.equal(inv.riceGrams, 1200);
+    assert.equal(inv.ingredients.find(i => i.ingredientId === 'beef').stockQty, 950);
+    assert.equal(inv.ingredients.find(i => i.ingredientId === 'egg').stockQty, 19);
+    assert.equal(inv.ingredients.find(i => i.ingredientId === 'tofu').stockQty, 27);
+    assert.deepEqual(st.inventory.longxu.debits[o.id].ingredients, { beef: 50, egg: 1, tofu: 3 });
+  }
+
+  // 2) 领域层：配菜不足时旧占用必须失效并拒绝付款（409 INSUFFICIENT_STOCK），不得漏扣配菜或残留河粉幽灵占用
+  {
+    const st = emptyState();
+    const o = createOrder(st, {
+      storeId: 'longxu',
+      clientId: 'pr14-p2-dom-fail',
+      requestId: 'pr14-p2-dom-req-fail',
+      items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+    }, new Date(createdAt));
+    st.inventory = {
+      longxu: {
+        riceGrams: 1500,
+        ingredients: { egg: 0, tofu: 30, greens: 1200, beef: 1000 },
+        holds: { [o.id]: { grams: 200, expiresAt: Date.parse(createdAt) + 15 * 60 * 1000 } },
+        debits: {},
+        refunds: {},
+        receipts: {},
+        supplies: {},
+        movements: [],
+      },
+    };
+    assert.throws(
+      () => consumeRetail(st, o, now),
+      err => err.status === 409 && err.code === 'INSUFFICIENT_STOCK'
+    );
+    assert.equal(st.inventory.longxu.holds[o.id], undefined, '无法迁移的旧版占用必须失效清除');
+    assert.equal(st.inventory.longxu.riceGrams, 1500);
+    assert.equal(st.inventory.longxu.debits[o.id], undefined);
+  }
+
+  // 3) HTTP + 持久化文件升级：旧版 demo.json 含两笔无配方字段的待付款占用，仅够 1 颗卤蛋
+  const dir = mkdtempSync(join(tmpdir(), 'pr14-p2-upgrade-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, 'legacy-demo.json');
+
+  const legacyState = emptyState();
+  const o1 = createOrder(legacyState, {
+    storeId: 'longxu',
+    clientId: 'pr14-p2-http-01',
+    requestId: 'pr14-p2-http-req-01',
+    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+  }, new Date(createdAt));
+  const o2 = createOrder(legacyState, {
+    storeId: 'longxu',
+    clientId: 'pr14-p2-http-02',
+    requestId: 'pr14-p2-http-req-02',
+    items: [{ productId: 'sour-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+  }, new Date(createdAt));
+  legacyState.inventory = {
+    longxu: {
+      riceGrams: 400,
+      ingredients: { egg: 1, tofu: 30, greens: 1200, beef: 1000 },
+      holds: {
+        [o1.id]: { grams: 200, expiresAt: Date.parse(createdAt) + 15 * 60 * 1000 },
+        [o2.id]: { grams: 200, expiresAt: Date.parse(createdAt) + 15 * 60 * 1000 },
+      },
+      receipts: {},
+      supplies: {},
+      movements: [],
+    },
+  };
+  writeFileSync(dbPath, JSON.stringify(legacyState, null, 2));
+
+  const server = createDemoServer({ db: dbPath, now: () => now, env: { DEMO_MODE: '1' } });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolveClose => server.close(resolveClose)));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const call = async (path, body, headers = {}) => {
+    const res = await fetch(origin + path, body === undefined
+      ? { headers }
+      : { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: res.status, data: await res.json() };
+  };
+  const lxLogin = await call('/api/auth/store/login', {
+    storeId: 'longxu',
+    username: DEMO_CREDENTIALS.stores.longxu.user,
+    password: DEMO_CREDENTIALS.stores.longxu.pass,
+  });
+  const lxAuth = { authorization: 'Bearer ' + lxLogin.data.token };
+
+  // 启动升级后：o1 旧占用迁移成功（占 200g 河粉 + 50g 牛肉 + 1 颗卤蛋）；o2 因卤蛋不足旧占用失效（释放 200g 河粉）
+  const invAfterBoot = (await call('/api/procurement', undefined, lxAuth)).data.inventory;
+  assert.equal(invAfterBoot.heldRiceGrams, 200);
+  assert.equal(invAfterBoot.availableRiceGrams, 200);
+  assert.equal(invAfterBoot.ingredients.find(i => i.ingredientId === 'egg').heldQty, 1);
+  assert.equal(invAfterBoot.ingredients.find(i => i.ingredientId === 'beef').heldQty, 50);
+
+  // o1 付款：成功且完整扣减河粉 + 牛肉 + 卤蛋
+  const pay1 = await call('/api/orders/' + o1.id + '/pay', { clientId: 'pr14-p2-http-01' });
+  assert.equal(pay1.status, 200);
+  assert.equal(pay1.data.status, 'paid');
+  const invAfterPay1 = (await call('/api/procurement', undefined, lxAuth)).data.inventory;
+  assert.equal(invAfterPay1.riceGrams, 200);
+  assert.equal(invAfterPay1.ingredients.find(i => i.ingredientId === 'egg').stockQty, 0);
+  assert.equal(invAfterPay1.ingredients.find(i => i.ingredientId === 'beef').stockQty, 950);
+
+  // o2 付款：因卤蛋不足必须被 409 拦截，不得漏扣配菜
+  const pay2 = await call('/api/orders/' + o2.id + '/pay', { clientId: 'pr14-p2-http-02' });
+  assert.equal(pay2.status, 409);
+  assert.equal(pay2.data.code, 'INSUFFICIENT_STOCK');
+
+  // o2 顾客改为不加卤蛋重新下单 -> 可正常占用剩余 200g 河粉并付款（旧无效占用未残留锁死库存）
+  const reorder = await call('/api/orders', {
+    storeId: 'longxu',
+    clientId: 'pr14-p2-http-02',
+    requestId: 'pr14-p2-http-reorder-02',
+    items: [{ productId: 'sour-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  });
+  assert.equal(reorder.status, 200);
+  assert.equal((await call('/api/orders/' + reorder.data.id + '/pay', { clientId: 'pr14-p2-http-02' })).status, 200);
+});
+
+test('PR14 P1-3 回归：公开菜单接口不得返回 updatedBy 等内部操作员字段，只返回顾客所需状态', async t => {
+  const customEnv = {
+    STORE_LONGXU_USER: 'lx-internal-op-secret',
+    STORE_LONGXU_PASS: 'lx-internal-pass-secret-01',
+    STORE_WANXIU_USER: 'wx-internal-op-secret',
+    STORE_WANXIU_PASS: 'wx-internal-pass-secret-02',
+    HQ_USER: 'hq-internal-op-secret',
+    HQ_PASS: 'hq-internal-pass-secret-03',
+  };
+  const { call } = await startServer(t, { env: customEnv });
+  const lxLogin = await call('/api/auth/store/login', {
+    storeId: 'longxu',
+    username: customEnv.STORE_LONGXU_USER,
+    password: customEnv.STORE_LONGXU_PASS,
+  });
+  assert.equal(lxLogin.status, 200);
+  const lxAuth = { authorization: 'Bearer ' + lxLogin.data.token };
+
+  // 门店操作员执行手动售罄与打烊，使 state.storeOps 记录内部 updatedBy / updatedAt
+  assert.equal((await call('/api/store/sold-out', { storeId: 'longxu', productId: 'beef-pho', soldOut: true }, lxAuth)).status, 200);
+  assert.equal((await call('/api/store/status', { storeId: 'longxu', isOpen: false }, lxAuth)).status, 200);
+
+  // 已认证本店管理接口 /api/store/operations 仍保留内部操作员审计字段（且未登录/跨店拒绝）
+  assert.equal((await call('/api/store/operations?storeId=longxu')).status, 403);
+  const opsRes = await call('/api/store/operations', undefined, lxAuth);
+  assert.equal(opsRes.status, 200);
+  assert.equal(opsRes.data.updatedBy, customEnv.STORE_LONGXU_USER);
+  assert.ok(opsRes.data.updatedAt);
+
+  // 公开菜单接口 /api/catalog 严禁泄露 updatedBy / updatedAt / 操作员账号 / 内部配方
+  const catRes = await call('/api/catalog?storeId=longxu');
+  assert.equal(catRes.status, 200);
+  assert.equal(catRes.data.isOpen, false);
+  assert.deepEqual(catRes.data.soldOutProductIds, ['beef-pho']);
+  assert.deepEqual(catRes.data.storeStatus, {
+    storeId: 'longxu',
+    isOpen: false,
+    soldOutProductIds: ['beef-pho'],
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(catRes.data.storeStatus, 'updatedBy'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(catRes.data.storeStatus, 'updatedAt'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(catRes.data, 'updatedBy'), false);
+  for (const prod of catRes.data.products) {
+    for (const top of prod.toppings) {
+      assert.equal(Object.prototype.hasOwnProperty.call(top, 'recipe'), false);
+    }
+  }
+  const rawPayload = JSON.stringify(catRes.data);
+  assert.doesNotMatch(rawPayload, /updatedBy/);
+  assert.doesNotMatch(rawPayload, /updatedAt/);
+  assert.doesNotMatch(rawPayload, /lx-internal-op-secret/);
+});
+
+test('PR14 P1-4 回归：金额/配方数量/汇总运算安全整数与上限校验，极端配置不得生成超安全整数金额', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr14-p4-safeint-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1) 配置文件极端数值均触发校验失败并安全回退内置默认
+  const extremeConfigs = [
+    ['unsafe-product-price', c => { c.products[0].priceFen = Number.MAX_SAFE_INTEGER; }],
+    ['huge-product-price', c => { c.products[0].priceFen = MAX_PRICE_FEN + 1; }],
+    ['huge-size-price', c => { c.products[0].sizes[1].priceFen = MAX_PRICE_FEN + 1; }],
+    ['huge-topping-price', c => { c.products[0].toppings[0].priceFen = MAX_PRICE_FEN + 1; }],
+    ['huge-supply-price', c => { c.supplies[0].priceFen = Number.MAX_SAFE_INTEGER; }],
+    ['huge-supply-min', c => { c.supplies[0].minimum = 100; }],
+    ['huge-case-grams', c => { c.inventory.rice.caseGrams = MAX_CASE_GRAMS + 1; }],
+    ['huge-size-usage', c => { c.inventory.rice.sizeUsage.large = MAX_RECIPE_QTY + 1; }],
+    ['huge-rice-init', c => { c.inventory.rice.initialStock.longxu = MAX_STOCK_QTY + 1; }],
+    ['huge-ing-init', c => { c.inventory.ingredients[0].initialStock.longxu = MAX_STOCK_QTY + 1; }],
+    ['huge-ing-threshold', c => { c.inventory.ingredients[0].lowStockThreshold = MAX_STOCK_QTY + 1; }],
+    ['huge-topping-recipe', c => { c.inventory.toppingRecipes.egg.egg = MAX_RECIPE_QTY + 1; }],
+    ['huge-product-recipe', c => { c.inventory.productRecipes['beef-pho'].beef = Number.MAX_SAFE_INTEGER; }],
+    ['non-safe-float-int', c => { c.products[0].priceFen = 1e20; }],
+  ];
+  for (const [name, mutate] of extremeConfigs) {
+    const p = join(dir, name + '.json');
+    writeFileSync(p, JSON.stringify(makeCustomConfig(mutate)));
+    const loaded = loadCatalog(p);
+    assert.equal(loaded.fallback, true, name + ' 极端配置必须回退内置默认');
+  }
+
+  // 2) 运行时直接注入极端 catalog 对象也必须抛出 400 Fault，绝不生成超安全整数金额或用量
+  const now = new Date('2026-12-16T04:00:00Z');
+  const extremePriceCatalog = makeCustomConfig(c => {
+    c.products[0].priceFen = Number.MAX_SAFE_INTEGER;
+  });
+  assert.throws(
+    () => createOrder(emptyState(extremePriceCatalog), {
+      storeId: 'longxu',
+      clientId: 'pr14-p4-ext-01',
+      requestId: 'pr14-p4-ext-req-01',
+      items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 2 }],
+    }, now, extremePriceCatalog),
+    err => err.status === 400
+  );
+
+  // 即使单价在上限内，多行组合超出单笔订单总额上限也必须拒绝
+  const capOrderCatalog = makeCustomConfig(c => {
+    c.products[0].priceFen = MAX_PRICE_FEN;
+    c.products[0].sizes[1].priceFen = MAX_PRICE_FEN;
+    c.products[0].toppings[0].priceFen = MAX_PRICE_FEN;
+  });
+  assert.throws(
+    () => createOrder(emptyState(capOrderCatalog), {
+      storeId: 'longxu',
+      clientId: 'pr14-p4-cap-01',
+      requestId: 'pr14-p4-cap-req-01',
+      items: [
+        { productId: 'beef-pho', sizeId: 'large', toppingIds: ['egg'], qty: 20 },
+        { productId: 'beef-pho', sizeId: 'large', toppingIds: ['egg'], qty: 20 },
+      ],
+    }, now, capOrderCatalog),
+    err => err.status === 400
+  );
+
+  // 极端采购单价同样在运行时被拦截
+  const extremeSupplyCatalog = makeCustomConfig(c => {
+    c.supplies[0].priceFen = Number.MAX_SAFE_INTEGER;
+  });
+  assert.throws(
+    () => createProcurement(emptyState(extremeSupplyCatalog), 'longxu', {
+      requestId: 'pr14-p4-po-01',
+      items: [{ productId: 'rice-pho', qty: 2 }],
+    }, now, extremeSupplyCatalog),
+    err => err.status === 400
+  );
+
+  // 极端配方数量与单件克重在运行时被拦截
+  const extremeRecipeCatalog = makeCustomConfig(c => {
+    c.inventory.toppingRecipes.egg.egg = Number.MAX_SAFE_INTEGER;
+    c.inventory.rice.caseGrams = Number.MAX_SAFE_INTEGER;
+  });
+  assert.throws(
+    () => consumeOrderUsage({ items: [{ productId: 'sour-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 2 }] }, extremeRecipeCatalog),
+    err => err.status === 400
+  );
+  assert.throws(
+    () => acceptProcurementStock(emptyState(), { id: 'po-ext', number: 'CG-1', storeId: 'longxu' }, [{ productId: 'rice-pho', acceptedQty: 2 }], now, extremeRecipeCatalog),
+    err => err.status === 400
+  );
+
+  // 汇总运算（hqView / settle）遇到超安全整数累加必须拒绝，不静默丢精度
+  const overflowState = emptyState();
+  overflowState.ledger.push(
+    { id: 'l1', orderId: 'o1', orderNumber: 'HF-1', storeId: 'longxu', type: 'sale', amountFen: Number.MAX_SAFE_INTEGER, allocatedBatchId: null, createdAt: '2026-12-15T04:00:00Z', businessDate: '2026-12-15' },
+    { id: 'l2', orderId: 'o2', orderNumber: 'HF-2', storeId: 'longxu', type: 'sale', amountFen: 100, allocatedBatchId: null, createdAt: '2026-12-15T05:00:00Z', businessDate: '2026-12-15' }
+  );
+  assert.throws(() => hqView(overflowState, '2026-12-15'), err => err.status === 400);
+  assert.throws(() => settle(overflowState, '2026-12-16', now), err => err.status === 400);
+
+  // 3) HTTP 层验证：极端配置文件自动回退；直接注入极端 catalog 返回 400 不生成超安全整数
+  const badCfgPath = join(dir, 'unsafe-product-price.json');
+  const fallbackSrv = await startServer(t, { catalogPath: badCfgPath });
+  const okOrder = await fallbackSrv.call('/api/orders', {
+    storeId: 'longxu',
+    clientId: 'pr14-p4-http-fb',
+    requestId: 'pr14-p4-http-fb-01',
+    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  });
+  assert.equal(okOrder.status, 200);
+  assert.equal(okOrder.data.totalFen, 1800);
+  assert.ok(Number.isSafeInteger(okOrder.data.totalFen) && okOrder.data.totalFen <= MAX_ORDER_TOTAL_FEN);
+
+  // 直接注入极端 catalog：若种子商品非法则在启动阶段即拒绝；若其他商品非法则在下单接口返回 400 不生成超安全整数
+  assert.throws(
+    () => createDemoServer({ db: null, now: () => now, env: { DEMO_MODE: '1' }, catalog: extremePriceCatalog }),
+    err => err.status === 400
+  );
+  const partialExtremeCatalog = makeCustomConfig(c => {
+    c.products.find(p => p.id === 'sour-pho').priceFen = Number.MAX_SAFE_INTEGER;
+  });
+  const injectedSrv = await startServer(t, { catalog: partialExtremeCatalog });
+  const badOrder = await injectedSrv.call('/api/orders', {
+    storeId: 'longxu',
+    clientId: 'pr14-p4-http-inj',
+    requestId: 'pr14-p4-http-inj-01',
+    items: [{ productId: 'sour-pho', sizeId: 'regular', toppingIds: [], qty: 2 }],
+  });
+  assert.equal(badOrder.status, 400);
+});
+
+test('PR14 预留规则：已占用库存待付款单在手动售罄后仍可完成付款，新下单拦截且超时失效，保持权限隔离', async t => {
+  const { setTime, call, login } = await startServer(t, { initial: '2026-12-16T04:00:00Z' });
+  const lxAuth = await login('store', 'longxu');
+  const wxAuth = await login('store', 'wanxiu');
+  const hqAuth = await login('hq');
+  const getInv = async () => (await call('/api/procurement', undefined, lxAuth)).data.inventory;
+
+  // 1) 手动售罄前创建两笔待付款单（均已完成河粉与牛肉/卤蛋库存占用）
+  const reservedOrder = await call('/api/orders', {
+    storeId: 'longxu',
+    clientId: 'pr14-resv-01',
+    requestId: 'pr14-resv-req-01',
+    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+  });
+  const expiringOrder = await call('/api/orders', {
+    storeId: 'longxu',
+    clientId: 'pr14-resv-02',
+    requestId: 'pr14-resv-req-02',
+    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+  });
+  assert.equal(reservedOrder.status, 200);
+  assert.equal(expiringOrder.status, 200);
+
+  // 2) 跨店权限隔离保持：万秀店不得操作龙圩店售罄或代付龙圩订单（403）
+  assert.equal((await call('/api/store/sold-out', { storeId: 'longxu', productId: 'beef-pho', soldOut: true }, wxAuth)).status, 403);
+  assert.equal((await call('/api/orders/' + reservedOrder.data.id + '/pay', {}, wxAuth)).status, 403);
+
+  // 3) 龙圩本店标记 beef-pho 手动售罄 -> 新下单立即被 409 PRODUCT_SOLD_OUT 拦截
+  assert.equal((await call('/api/store/sold-out', { storeId: 'longxu', productId: 'beef-pho', soldOut: true }, lxAuth)).status, 200);
+  const newAttempt = await call('/api/orders', {
+    storeId: 'longxu',
+    clientId: 'pr14-resv-03',
+    requestId: 'pr14-resv-req-03',
+    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  });
+  assert.equal(newAttempt.status, 409);
+  assert.equal(newAttempt.data.code, 'PRODUCT_SOLD_OUT');
+
+  // 4) 预留规则：已占用库存的待付款单在 15 分钟有效期内仍允许付款，并正确实扣河粉与配菜、入账整数分
+  setTime('2026-12-16T04:05:00Z');
+  const paid = await call('/api/orders/' + reservedOrder.data.id + '/pay', { clientId: 'pr14-resv-01' });
+  assert.equal(paid.status, 200);
+  assert.equal(paid.data.status, 'paid');
+  assert.equal(paid.data.totalFen, 2000);
+  assert.ok(Number.isSafeInteger(paid.data.totalFen));
+
+  const invAfterPay = await getInv();
+  assert.equal(invAfterPay.riceGrams, 1300);
+  assert.equal(invAfterPay.heldRiceGrams, 200); // 仅剩 expiringOrder 占用
+  assert.equal(invAfterPay.ingredients.find(i => i.ingredientId === 'beef').stockQty, 950);
+  assert.equal(invAfterPay.ingredients.find(i => i.ingredientId === 'egg').stockQty, 19);
+
+  const hqDay = await call('/api/hq?date=2026-12-16', undefined, hqAuth);
+  assert.equal(hqDay.data.summary.salesFen, 2000);
+
+  // 5) 另一笔待付款单超过 15 分钟保留期后占用自动释放，不得再付款（409）
+  setTime('2026-12-16T04:16:00Z');
+  const latePay = await call('/api/orders/' + expiringOrder.data.id + '/pay', { clientId: 'pr14-resv-02' });
+  assert.equal(latePay.status, 409);
+  const invAfterExpire = await getInv();
+  assert.equal(invAfterExpire.heldRiceGrams, 0);
+  assert.equal(invAfterExpire.ingredients.find(i => i.ingredientId === 'beef').heldQty, 0);
+  assert.equal(invAfterExpire.ingredients.find(i => i.ingredientId === 'egg').heldQty, 0);
+
+  // 文档已明确说明该预留规则
+  const opsDoc = readFileSync(resolve(root, 'docs/store-operations.md'), 'utf8');
+  assert.match(opsDoc, /预留规则/);
+  assert.match(opsDoc, /不得自动回补原料库存/);
 });

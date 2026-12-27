@@ -34,8 +34,6 @@
   const eventLabels = {
     schedule_updated: '付款后配送窗口已更新',
     placed: '采购单创建',
-    approved: '总部审批通过',
-    rejected: '总部驳回采购单',
     qr_intent: '创建模拟扫码付款单',
     cancelled: '采购单取消',
     received_with_issue: '差异签收',
@@ -46,33 +44,11 @@
     received: '门店签收入库',
     exception: '配送异常登记',
     resolve_issue: '异常结论已记录',
-    discrepancy_offset: '差异单已确认冲销（模拟退款）',
-    discrepancy_reshipped: '差异单已安排补发',
     resolved: '异常已解除',
     paid: '已完成模拟付款',
     created: '采购单创建'
   };
   const eventState = s => eventLabels[s] || s;
-
-  const approvalLabels = {
-    pending: '待总部审批',
-    approved: '已批准',
-    rejected: '已驳回'
-  };
-  const approvalState = s => E(approvalLabels[s] || s || '待总部审批');
-
-  const discrepancyTypeLabels = {
-    shortage: '短少',
-    damaged: '破损'
-  };
-  const discrepancyType = s => E(discrepancyTypeLabels[s] || s || '差异');
-
-  const discrepancyStatusLabels = {
-    pending: '待处理',
-    offset_confirmed: '已确认冲销',
-    reshipped: '已补发'
-  };
-  const discrepancyState = s => E(discrepancyStatusLabels[s] || s || '待处理');
 
   const supplyLabels = {
     await_pay: '待付款',
@@ -595,29 +571,21 @@
     if (!xs?.length) return blank('暂无原料采购单。');
     return '<div class="stack">' + xs.map(o => {
       if (o.paymentIntentId) intents[o.id] = o.paymentIntentId;
-      const approval = o.approvalStatus || 'pending';
       const pay = o.paymentStatus || o.payment?.status;
       const ds = o.deliveryStatus || o.delivery?.status;
       const delivery = o.delivery || {};
       const route = rowsOf(delivery.nodes || o.nodes || o.route?.nodes || delivery.route?.nodes || o.route);
       const events = rowsOf(delivery.timeline || o.timeline || o.events || delivery.events);
-      const cancelled = ds === 'cancelled' || ds === 'canceled' || o.status === 'cancelled';
       const terminal = ['received', 'completed', 'cancelled', 'canceled', 'partial', 'partially_received', 'received_with_issue'].includes(ds)
-        || ['cancelled', 'canceled'].includes(o.status)
-        || approval === 'rejected';
-      const approvalPillClass = approval === 'approved'
-        ? 'pill pill-open'
-        : (approval === 'rejected' ? 'pill pill-accent' : 'pill pill-warn');
+        || ['cancelled', 'canceled'].includes(o.status);
 
       let actions = '';
       if (actor === 'store') {
-        if (approval === 'approved' && pay === 'unpaid' && !terminal) {
+        if (pay === 'unpaid' && !terminal) {
           actions = supplyButton('wallet', o.id, '余额模拟付款', 'primary')
             + supplyButton('qr_intent', o.id, '生成扫码付款单')
             + ((intents[o.id] || o.paymentIntentId) ? supplyButton('qr_confirm', o.id, '确认模拟扫码已付款', 'primary') : '')
             + supplyButton('cancel', o.id, '取消采购', 'ghost');
-        } else if (approval === 'pending' && pay === 'unpaid' && !cancelled) {
-          actions = supplyButton('cancel', o.id, '取消采购', 'ghost');
         }
         if (ds === 'delivered') {
           actions += '<form class="receipt stack card" style="width:100%;margin-top:8px" data-id="' + O(o, 'id') + '">'
@@ -627,14 +595,7 @@
               + '<input class="count" type="number" min="0" max="' + E(i.qty) + '" value="' + E(i.qty) + '" required name="' + O(i, 'productId') + '">'
               + '</label>').join('')
             + '</div>'
-            + '<label class="field-full">如有差异，选择差异类型'
-            + '<select name="issueType">'
-            + '<option value="">足额签收（无差异）</option>'
-            + '<option value="shortage">短少（实收少于采购数量）</option>'
-            + '<option value="damaged">破损（到货破损不可用）</option>'
-            + '</select>'
-            + '</label>'
-            + '<label class="field-full">短少或破损说明<input name="note" placeholder="如：外箱破损 1 件 / 少到 1 件" maxlength="100"></label>'
+            + '<label class="field-full">短少或损坏备注<input name="note" placeholder="如：外箱破损，少收 1 件" maxlength="100"></label>'
             + '<button type="submit" class="primary">确认签收并入库</button>'
             + '</form>';
         }
@@ -642,11 +603,7 @@
           actions += supplyButton('cancel', o.id, '取消并模拟退款', 'danger');
         }
       } else if (actor === 'hq') {
-        if (approval === 'pending' && !cancelled) {
-          actions += supplyButton('approve', o.id, '批准采购', 'primary')
-            + supplyButton('reject', o.id, '驳回采购', 'danger');
-        }
-        if (approval === 'approved' && pay === 'paid' && !terminal) {
+        if (pay === 'paid' && !terminal) {
           if (ds === 'await_dispatch' || ds === 'pending') actions += supplyButton('pack', o.id, '确认备货', 'primary');
           if (ds === 'packed') actions += supplyButton('dispatch', o.id, '发车配送', 'primary');
           if (ds === 'in_transit') {
@@ -659,13 +616,11 @@
             actions += supplyButton('exception', o.id, '登记配送异常', 'danger');
           }
         }
-        if (o.discrepancy && o.discrepancy.status === 'pending') {
-          if (pay === 'paid') {
-            actions += supplyButton('offset_confirmed', o.id, '确认冲销（模拟退款）', 'danger');
-          }
-          actions += supplyButton('reshipped', o.id, '标记已补发', 'primary');
-        } else if (o.issue && !o.discrepancy && !o.issueResolution) {
+        if (o.issue && !o.issueResolution) {
           actions += supplyButton('resolve_issue', o.id, '记录异常结论');
+          if (o.issue.type === 'shortage' && pay === 'paid') {
+            actions += supplyButton('refund_shortage', o.id, '核销短少并模拟退款', 'danger');
+          }
         }
       }
 
@@ -682,9 +637,7 @@
       const slaText = o.sla
         ? ({
           scheduled: '待按计划配送',
-          await_approval: '待总部审批，批准后方可付款与备货',
-          rejected: '总部已驳回，不可付款或备货',
-          await_payment: '已批准待付款，预计窗口未锁定',
+          await_payment: '待付款，预计窗口未锁定',
           overdue: '配送超时 ' + o.sla.lateMinutes + ' 分钟',
           late: '实际到店晚 ' + o.sla.lateMinutes + ' 分钟',
           on_time: '按时到店',
@@ -692,58 +645,26 @@
         }[o.sla.status] || '待更新') + (o.sla.transitMinutes != null ? ' · 实际运输 ' + o.sla.transitMinutes + ' 分钟' : '')
         : '';
 
-      const disc = o.discrepancy;
-      const discrepancyHtml = disc
-        ? '<div class="notice stack" style="margin:0;gap:4px" data-discrepancy-status="' + E(disc.status) + '">'
-          + '<div class="row">'
-          + '<b>签收差异单（' + discrepancyType(disc.type) + '）</b>'
-          + '<span class="pill ' + (disc.status === 'pending' ? 'pill-accent' : 'pill-open') + '">' + discrepancyState(disc.status) + '</span>'
-          + '<span class="price push">差异金额 ' + fmt(disc.amountFen) + '</span>'
-          + '</div>'
-          + '<p class="small" style="color:var(--ink)">差异明细：'
-          + rowsOf(disc.items).map(d => E(d.name || d.productId) + '（采 ' + E(d.orderedQty) + ' / 实收 ' + E(d.acceptedQty) + ' / 差 ' + E(d.diffQty) + '，' + fmt(d.diffFen) + '）').join('、')
-          + '</p>'
-          + '<p class="small" style="color:var(--ink)">门店说明：' + E(disc.note) + '</p>'
-          + (disc.status === 'pending'
-            ? '<p class="small">处理进度：待总部处理（确认冲销或安排补发）</p>'
-            : '<p class="small" style="color:var(--ink)">总部处理结论（' + discrepancyState(disc.status) + '）：' + E(disc.resolutionNote || '')
-              + (disc.refundFen > 0 ? ' · 模拟冲销 ' + fmt(disc.refundFen) : '')
-              + (disc.resolvedAt ? ' · ' + E(cnTime(disc.resolvedAt)) : '')
-              + '</p>')
-          + '</div>'
-        : (o.issue
-          ? '<div class="notice" style="margin:0">异常说明：' + O(o.issue, 'note')
-            + (o.issueResolution ? ' · 处理结论：' + O(o.issueResolution, 'note') : ' · 待总部处理') + '</div>'
-          : '');
-
-      return '<article class="card stack" data-approval-status="' + E(approval) + '">'
+      return '<article class="card stack">'
         + '<div class="row">'
         + '<b>' + E(o.number || o.id) + '</b>'
         + '<span class="soft">' + E(names(o.storeId)) + '</span>'
-        + '<span class="' + approvalPillClass + '">' + approvalState(approval) + '</span>'
         + '<span class="pill">' + supplyState(pay) + '</span>'
         + '<span class="pill pill-accent">' + supplyState(ds) + '</span>'
         + '<span class="price push">' + fmt(o.totalFen) + '</span>'
         + '</div>'
         + '<p class="soft">' + rowsOf(o.items).map(x => E(x.name || x.productId) + ' × ' + E(x.qty)).join('、') + '</p>'
-        + (approval === 'pending' && !cancelled
-          ? '<div class="info-box small" style="margin:0">审批状态：<b>待总部审批</b>。未获总部批准前，不得模拟付款或备货。</div>'
-          : '')
-        + (approval === 'rejected'
-          ? '<div class="notice" style="margin:0" data-rejection-reason="1"><b>总部已驳回</b> · 驳回原因：' + E(o.approvalReason || '未填写')
-            + (o.rejectedAt ? '（' + E(cnTime(o.rejectedAt)) + '）' : '') + '</div>'
-          : '')
-        + (approval === 'approved' && o.approvedAt
-          ? '<p class="small">总部审批：已批准' + (o.approvalReason ? '（备注：' + E(o.approvalReason) + '）' : '') + ' · ' + E(cnTime(o.approvedAt)) + '</p>'
-          : '')
         + (slaText ? '<p class="small">时效状态：' + E(slaText) + '</p>' : '')
-        + (o.refundAmountFen ? '<p class="small">模拟已冲销/退款（人民币 RMB）：' + fmt(o.refundAmountFen) + '</p>' : '')
-        + ((intents[o.id] || o.paymentIntentId) && approval === 'approved' && pay === 'unpaid' && !terminal
+        + (o.refundAmountFen ? '<p class="small">模拟已退（人民币 RMB）：' + fmt(o.refundAmountFen) + '</p>' : '')
+        + ((intents[o.id] || o.paymentIntentId) && pay === 'unpaid' && !terminal
           ? '<div class="sim-banner" style="margin:0"><span class="sim-tag">模拟/演示</span><span>模拟扫码付款单：'
             + E(intents[o.id] || o.paymentIntentId)
             + ' · 模拟余额/模拟扫码付款（非真实收款，人民币 RMB），仅作演示验证。</span></div>'
           : '')
-        + discrepancyHtml
+        + (o.issue
+          ? '<div class="notice" style="margin:0">异常说明：' + O(o.issue, 'note')
+            + (o.issueResolution ? ' · 处理结论：' + O(o.issueResolution, 'note') : ' · 待总部处理') + '</div>'
+          : '')
         + '<details class="order-detail"' + (activeDelivery ? ' open' : '') + '>'
         + '<summary>采购订单详情 · 配送 5 节点进度（已完成 ' + doneCount + '/5）</summary>'
         + '<div class="order-detail-body stack">'
@@ -772,7 +693,6 @@
 
   root.HF = {
     fmt, E, O, rowsOf, uuid, cDate, cnTime, state, eventState, supplyState,
-    approvalState, discrepancyType, discrepancyState,
     createApi, diagnoseAuthError, safeStorage, section, blank, heroArt, dishArt,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,
     diningLabel, orderCards, formatStockQty, inventoryView, supplyOrders

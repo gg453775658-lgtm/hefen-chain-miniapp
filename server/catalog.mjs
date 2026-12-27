@@ -74,11 +74,18 @@ export const BUILTIN_CATALOG = Object.freeze({
   },
 });
 
+export const MAX_PRICE_FEN = 10_000_000;
+export const MAX_ORDER_TOTAL_FEN = 1_000_000_000;
+export const MAX_SUPPLY_MIN_QTY = 99;
+export const MAX_RECIPE_QTY = 100_000;
+export const MAX_CASE_GRAMS = 10_000_000;
+export const MAX_STOCK_QTY = 1_000_000_000;
+
 const isPlainObject = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 const isNonEmptyString = x => typeof x === 'string' && x.trim().length > 0;
 const isString = x => typeof x === 'string';
-const isNonNegInt = x => Number.isInteger(x) && x >= 0;
-const isPosInt = x => Number.isInteger(x) && x >= 1;
+const isNonNegInt = (x, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(x) && x >= 0 && x <= max;
+const isPosInt = (x, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(x) && x >= 1 && x <= max;
 
 function validateOptionList(list, { allowEmpty = false } = {}) {
   if (!Array.isArray(list)) return null;
@@ -88,7 +95,7 @@ function validateOptionList(list, { allowEmpty = false } = {}) {
   for (const item of list) {
     if (!isPlainObject(item)) return null;
     if (!isNonEmptyString(item.id) || seen.has(item.id)) return null;
-    if (!isNonEmptyString(item.name) || !isNonNegInt(item.priceFen)) return null;
+    if (!isNonEmptyString(item.name) || !isNonNegInt(item.priceFen, MAX_PRICE_FEN)) return null;
     seen.add(item.id);
     out.push({ id: item.id, name: item.name, priceFen: item.priceFen });
   }
@@ -132,11 +139,21 @@ function validateProducts(list) {
     if (!isPlainObject(item)) return null;
     if (!isNonEmptyString(item.id) || seen.has(item.id)) return null;
     if (!isNonEmptyString(item.name) || !isString(item.description) || !isString(item.category)) return null;
-    if (!isNonNegInt(item.priceFen)) return null;
+    if (!isNonNegInt(item.priceFen, MAX_PRICE_FEN)) return null;
     if (!isString(item.badge) || !isString(item.art)) return null;
     const sizes = validateOptionList(item.sizes, { allowEmpty: false });
     const toppings = validateOptionList(item.toppings, { allowEmpty: true });
     if (!sizes || !toppings) return null;
+    let maxSizeFen = 0;
+    for (const s of sizes) {
+      if (s.priceFen > maxSizeFen) maxSizeFen = s.priceFen;
+    }
+    let maxUnitFen = item.priceFen + maxSizeFen;
+    if (!Number.isSafeInteger(maxUnitFen)) return null;
+    for (const t of toppings) {
+      maxUnitFen += t.priceFen;
+      if (!Number.isSafeInteger(maxUnitFen) || maxUnitFen > MAX_ORDER_TOTAL_FEN) return null;
+    }
     seen.add(item.id);
     out.push({
       id: item.id,
@@ -161,7 +178,9 @@ function validateSupplies(list) {
     if (!isPlainObject(item)) return null;
     if (!isNonEmptyString(item.id) || seen.has(item.id)) return null;
     if (!isNonEmptyString(item.name) || !isNonEmptyString(item.unit) || !isString(item.description)) return null;
-    if (!isNonNegInt(item.priceFen) || !isPosInt(item.minimum)) return null;
+    if (!isNonNegInt(item.priceFen, MAX_PRICE_FEN) || !isPosInt(item.minimum, MAX_SUPPLY_MIN_QTY)) return null;
+    const minTotalFen = item.priceFen * item.minimum;
+    if (!Number.isSafeInteger(minTotalFen) || minTotalFen > MAX_ORDER_TOTAL_FEN) return null;
     seen.add(item.id);
     out.push({
       id: item.id,
@@ -175,14 +194,14 @@ function validateSupplies(list) {
   return out;
 }
 
-function validateIntMap(obj, { positive = false, allowEmpty = true } = {}) {
+function validateIntMap(obj, { positive = false, allowEmpty = true, max = Number.MAX_SAFE_INTEGER } = {}) {
   if (!isPlainObject(obj)) return null;
   const entries = Object.entries(obj);
   if (!allowEmpty && entries.length === 0) return null;
   const out = {};
   for (const [k, v] of entries) {
     if (!isNonEmptyString(k)) return null;
-    if (positive ? !isPosInt(v) : !isNonNegInt(v)) return null;
+    if (positive ? !isPosInt(v, max) : !isNonNegInt(v, max)) return null;
     out[k.trim()] = v;
   }
   return out;
@@ -194,7 +213,7 @@ function validateRecipeMap(rawMap, validIngredientIds) {
   const out = {};
   for (const [ownerId, recipe] of Object.entries(rawMap)) {
     if (!isNonEmptyString(ownerId)) return null;
-    const parsed = validateIntMap(recipe, { positive: true, allowEmpty: true });
+    const parsed = validateIntMap(recipe, { positive: true, allowEmpty: true, max: MAX_RECIPE_QTY });
     if (!parsed) return null;
     for (const ingId of Object.keys(parsed)) {
       if (!validIngredientIds.has(ingId)) return null;
@@ -219,11 +238,11 @@ function validateInventory(rawInv) {
     const lowStockThreshold = rawInv.rice.lowStockThreshold === undefined ? defaultRice.lowStockThreshold : rawInv.rice.lowStockThreshold;
     const sizeUsage = rawInv.rice.sizeUsage === undefined
       ? structuredClone(defaultRice.sizeUsage)
-      : validateIntMap(rawInv.rice.sizeUsage, { positive: true, allowEmpty: false });
+      : validateIntMap(rawInv.rice.sizeUsage, { positive: true, allowEmpty: false, max: MAX_RECIPE_QTY });
     const initialStock = rawInv.rice.initialStock === undefined
       ? structuredClone(defaultRice.initialStock)
-      : validateIntMap(rawInv.rice.initialStock, { positive: false, allowEmpty: true });
-    if (!isNonEmptyString(unit) || !isPosInt(caseGrams) || !isNonNegInt(lowStockThreshold) || !sizeUsage || !initialStock) {
+      : validateIntMap(rawInv.rice.initialStock, { positive: false, allowEmpty: true, max: MAX_STOCK_QTY });
+    if (!isNonEmptyString(unit) || !isPosInt(caseGrams, MAX_CASE_GRAMS) || !isNonNegInt(lowStockThreshold, MAX_STOCK_QTY) || !sizeUsage || !initialStock) {
       return null;
     }
     rice = { unit: unit.trim(), caseGrams, lowStockThreshold, sizeUsage, initialStock };
@@ -236,10 +255,10 @@ function validateInventory(rawInv) {
     if (!isPlainObject(item)) return null;
     if (!isNonEmptyString(item.id) || seenIng.has(item.id.trim())) return null;
     if (!isNonEmptyString(item.name) || !isNonEmptyString(item.unit)) return null;
-    if (!isNonNegInt(item.lowStockThreshold)) return null;
+    if (!isNonNegInt(item.lowStockThreshold, MAX_STOCK_QTY)) return null;
     const initialStock = item.initialStock === undefined
       ? {}
-      : validateIntMap(item.initialStock, { positive: false, allowEmpty: true });
+      : validateIntMap(item.initialStock, { positive: false, allowEmpty: true, max: MAX_STOCK_QTY });
     if (!initialStock) return null;
     const id = item.id.trim();
     seenIng.add(id);

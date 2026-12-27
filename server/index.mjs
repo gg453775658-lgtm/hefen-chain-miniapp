@@ -9,10 +9,7 @@ import {
   hqView, updateBanner,
   getStoreOps, setStoreBusinessStatus, setProductSoldOut,
 } from './model.mjs';
-import {
-  supplyView, supplyPayables, placeSupplyOrder, supplyApproval,
-  supplyPayment, supplyDispatch, supplyReceipt, supplyResolveDiscrepancy, supplyCancel,
-} from './supply.mjs';
+import { supplyView, placeSupplyOrder, supplyPayment, supplyDispatch, supplyReceipt, supplyCancel } from './supply.mjs';
 import {
   visibleCatalog, inventoryView, hqLowStockSummary,
   reserveRetail, consumeRetail, restoreRetail, canRestoreRetailOnRefund,
@@ -178,10 +175,6 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         const inv = inventoryView(state, who.storeId, clock, activeCatalog);
         return json(res, { ...ops, stockGrams: view.stockGrams, products: view.products, lowStockItems: inv.lowStockItems, lowStockCount: inv.lowStockCount, ingredients: inv.ingredients });
       }
-      if (pathname === '/api/supply/payables' && method === 'GET') {
-        requireHQ(who);
-        return json(res, supplyPayables(state, null, clock, activeCatalog));
-      }
       if (pathname === '/api/supply/overview' && method === 'GET') {
         requireThat(who.role === 'hq' || who.role === 'logistics', '采购配送仅供已登录总部或配送员查看', 403);
         const v = supplyView(state, null, clock, activeCatalog);
@@ -192,8 +185,6 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           stores,
           inventory: stores.map(x => inventoryView(state, x.id, clock, activeCatalog)),
           lowStockAlerts: hqLowStockSummary(state, clock, activeCatalog),
-          accountsPayable: v.accountsPayable,
-          discrepancies: v.discrepancies,
         });
       }
       if (pathname === '/api/hq' && method === 'GET') {
@@ -231,19 +222,13 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的商品售罄状态', 403);
         result = setProductSoldOut(next, who.storeId, body, clock, activeCatalog, who.username);
       } else if (pathname.startsWith('/api/supply/orders/')) {
-        const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel|approval|discrepancy)$/);
+        const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel)$/);
         requireThat(match, '找不到采购接口', 404);
         const [, orderId, action] = match;
-        if (action === 'approval') {
-          requireHQ(who);
-          result = supplyApproval(next, orderId, body, clock, activeCatalog, who.username);
-        } else if (action === 'discrepancy') {
-          requireHQ(who);
-          result = supplyResolveDiscrepancy(next, orderId, body, clock, activeCatalog, who.username);
-        } else if (action === 'dispatch') {
+        if (action === 'dispatch') {
           const routeActions = ['arrive', 'deliver', 'exception'];
           requireThat(who.role === 'hq' || (who.role === 'logistics' && routeActions.includes(body.action)), '没有相应的配送操作权限', 403);
-          result = supplyDispatch(next, orderId, body, clock, activeCatalog, who.username);
+          result = supplyDispatch(next, orderId, body, clock, activeCatalog);
           if (who.role === 'logistics') result = publicLogistics(result);
         } else {
           requireThat(who.role === 'store', '仅已登录门店可支付、取消或签收自己的采购单', 403);
