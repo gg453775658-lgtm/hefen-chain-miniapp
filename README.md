@@ -21,7 +21,7 @@
 
 - [梧州连锁试点手册](docs/chain-launch-playbook.md)：主体、点单与收银、资金路径、T+1、试点和签约验收。
 - [样板门店通关手册](docs/store-operations.md)：店员、工厂和总部每日怎么操作。
-- 运行 node pilot/run.mjs 看资金链路；运行 node --test pilot/*.test.mjs 重跑验证。该模块独立模拟持牌支付机构和银行凭证，不调用任何外部支付。
+- 运行 node pilot/run.mjs 看资金链路；npm test 已纳入 pilot 测试（也可单独运行 node --test pilot/*.test.mjs 重跑验证）。该模块独立模拟持牌支付机构和银行凭证，不调用任何外部支付。
 
 ## 文件地图
 
@@ -34,6 +34,8 @@
 | [验收与迭代](docs/product-draft.md) | P0 验收、上线后的数据与门店职责 |
 | [正式支付设计](docs/payment-production.md) | 微信支付官方能力、总部看账、T+1 合同及验收清单 |
 
+
+检查全部 JS/MJS 语法并运行全部 16 项测试（含 `tests` 与 `pilot`）：
 
 ~~~sh
 npm run check
