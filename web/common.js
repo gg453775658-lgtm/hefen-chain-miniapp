@@ -82,7 +82,8 @@
         method: body !== undefined && body !== null ? 'POST' : 'GET',
         body: body !== undefined && body !== null ? JSON.stringify(body) : undefined
       });
-      const result = await res.json();
+      let result = {};
+      try { result = await res.json(); } catch {}
       if (!res.ok) {
         const error = Error(result.error || '请求失败');
         error.code = result.code;
@@ -91,6 +92,33 @@
       }
       return result;
     };
+  }
+
+  async function diagnoseAuthError(api, err, { hasSession, expectedRole }) {
+    if (!hasSession) {
+      return { kind: 'unauthenticated', message: err?.message || '请求失败' };
+    }
+    if (err?.status === 401) {
+      return { kind: 'expired', message: '登录会话已失效或过期，已清除本机数据，请重新登录。' };
+    }
+    if (err?.status === 403) {
+      try {
+        const me = await api('/auth/me');
+        const validRole = expectedRole === 'store'
+          ? (me?.role === 'store' && Boolean(me?.storeId))
+          : (me?.role === expectedRole);
+        if (validRole) {
+          return { kind: 'forbidden', message: '权限拒绝：' + (err.message || '无权执行该操作') };
+        }
+        return { kind: 'expired', message: '登录会话已失效，已清除本机数据，请重新登录。' };
+      } catch (meErr) {
+        if (meErr?.status === 401) {
+          return { kind: 'expired', message: '登录会话已失效或过期，已清除本机数据，请重新登录。' };
+        }
+        return { kind: 'unknown', message: err.message || '请求被拒绝，请稍后重试。' };
+      }
+    }
+    return { kind: 'other', message: err?.message || '请求失败' };
   }
 
   function safeStorage(kind) {
@@ -558,7 +586,7 @@
 
   root.HF = {
     fmt, E, O, rowsOf, uuid, cDate, cnTime, state, eventState, supplyState,
-    createApi, safeStorage, section, blank, heroArt, dishArt,
+    createApi, diagnoseAuthError, safeStorage, section, blank, heroArt, dishArt,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,
     orderCards, inventoryView, supplyOrders
   };

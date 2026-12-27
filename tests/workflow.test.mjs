@@ -48,7 +48,7 @@ test('结算后退款留在新期间，负额不打款且下一批按门店抵�
 });
 test('走真实 HTTP 入口完成点单、POS、后厨、采购、首页配置、次日模拟批次和退款', async () => {
   let now = t1;
-  const server = createDemoServer({ db: null, now: () => now });
+  const server = createDemoServer({ db: null, now: () => now, env: { DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const base = 'http://127.0.0.1:' + server.address().port;
   const api = async (path, body, headers = {}) => {
@@ -56,7 +56,7 @@ test('走真实 HTTP 入口完成点单、POS、后厨、采购、首页配置�
     return { status: res.status, data: await res.json() };
   };
   const login = async (role, storeId) => {
-    const creds = DEMO_CREDENTIALS[role];
+    const creds = role === 'store' ? DEMO_CREDENTIALS.stores[storeId] : DEMO_CREDENTIALS[role];
     const { status, data } = await api('/api/auth/login', {
       role,
       ...(storeId ? { storeId } : {}),
@@ -67,8 +67,8 @@ test('走真实 HTTP 入口完成点单、POS、后厨、采购、首页配置�
     return { authorization: 'Bearer ' + data.token };
   };
   try {
-    const hq = await login('hq');
-    const staff = await login('store', 'longxu');
+    let hq = await login('hq');
+    let staff = await login('store', 'longxu');
     const other = await login('store', 'wanxiu');
 
     assert.equal((await fetch(base + '/')).status, 200);
@@ -110,6 +110,8 @@ test('走真实 HTTP 入口完成点单、POS、后厨、采购、首页配置�
     assert.equal(today.data.ledger.filter(e => e.orderId === order.id).length, 1);
     assert.equal((await api('/api/hq/settle', { date: bizDate(t2) }, hq)).status, 409);
     now = t2;
+    hq = await login('hq');
+    staff = await login('store', 'longxu');
     const batches = (await api('/api/hq/settle', { date: bizDate(t2) }, hq)).data.batches;
     assert.equal(batches.find(x => x.storeId === 'longxu').netFen, 13200);
     assert.equal((await api('/api/hq/settle', { date: bizDate(t2) }, hq)).data.batches[0].id, batches[0].id);

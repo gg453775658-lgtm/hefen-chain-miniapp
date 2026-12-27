@@ -1,7 +1,7 @@
 'use strict';
 (function initHq(root) {
   const {
-    fmt, E, O, rowsOf, cDate, state, createApi, safeStorage, section, blank,
+    fmt, E, O, rowsOf, cDate, state, createApi, diagnoseAuthError, safeStorage, section, blank,
     orderCards, inventoryView, supplyOrders
   } = root.HF;
 
@@ -32,6 +32,15 @@
     else storage.removeItem(SESSION_KEY);
   }
 
+  function clearSensitiveData() {
+    saveSession(null);
+    stores = [];
+    date = '';
+    for (const k of Object.keys(intents)) delete intents[k];
+    if (screen) screen.innerHTML = '';
+    renderSessionBar();
+  }
+
   function renderSessionBar() {
     if (!sessionBar) return;
     if (!session) {
@@ -52,7 +61,7 @@
       + '</div>'
       + '<label>总部账号<input name="username" required autocomplete="username" placeholder="请输入总部账号"></label>'
       + '<label>登录密码<input name="password" type="password" required autocomplete="current-password" placeholder="请输入登录密码"></label>'
-      + '<div class="info-box small">本地未配置环境变量 <code>HQ_USER</code> / <code>HQ_PASS</code> 时使用演示默认账号，详见项目 README。</div>'
+      + '<div class="info-box small">总部账号通过环境变量 <code>HQ_USER</code> / <code>HQ_PASS</code> 独立配置（不得与门店、配送共用密码）；未配置时仅在开启 <code>DEMO_MODE=1</code> 的本机演示模式下启用默认账号，详见项目 README。</div>'
       + '<button type="submit" class="primary">登录总部运营端</button>'
       + '</form>'
       + '</div>';
@@ -115,10 +124,13 @@
     if (session?.token) {
       try {
         const me = await api('/auth/me');
-        if (me.role !== 'hq') saveSession(null);
-        else session = { ...session, ...me };
+        if (me.role !== 'hq') clearSensitiveData();
+        else {
+          session = { ...session, ...me };
+          storage.setItem(SESSION_KEY, JSON.stringify(session));
+        }
       } catch {
-        saveSession(null);
+        clearSensitiveData();
       }
     }
     renderSessionBar();
@@ -143,11 +155,16 @@
       await render();
       message.textContent = msg || '';
     } catch (e) {
-      if (e.status === 401) {
-        saveSession(null);
-        try { await render(); } catch {}
+      if (e.status === 401 || e.status === 403) {
+        const diag = await diagnoseAuthError(api, e, { hasSession: Boolean(session?.token), expectedRole: 'hq' });
+        if (diag.kind === 'expired') {
+          clearSensitiveData();
+          try { await render(); } catch {}
+        }
+        message.textContent = diag.message;
+      } else {
+        message.textContent = e.message;
       }
-      message.textContent = e.message;
     } finally {
       busy = false;
     }
@@ -158,8 +175,16 @@
     if (!b || (b.type === 'submit' && b.form)) return;
     if (b.id === 'logout-btn') {
       return run(async () => {
-        try { await api('/auth/logout', {}); } catch {}
-        saveSession(null);
+        let logoutErr = null;
+        try {
+          await api('/auth/logout', {});
+        } catch (err) {
+          logoutErr = err;
+        }
+        clearSensitiveData();
+        if (logoutErr) {
+          return '服务端退出未确认（' + (logoutErr.message || '网络异常') + '），已清除本机登录凭证与敏感数据；请在网络恢复后核查或重新登录再退出。';
+        }
         return '已退出总部登录。';
       });
     }

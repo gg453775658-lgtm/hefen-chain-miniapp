@@ -63,7 +63,11 @@ async function requestBody(req) {
   catch { throw new Fault('请求 JSON 无效', 400); }
   requireThat(data !== null && typeof data === 'object' && !Array.isArray(data), '请求必须是 JSON 对象'); return data;
 }
-function canOperate(who, storeId) { return who.role === 'hq' || (who.role === 'store' && who.storeId === storeId); }
+function canOperate(who, storeId) {
+  if (who.role === 'store') return who.storeId === storeId;
+  if (who.role === 'hq') return Array.isArray(who.storeIds) && who.storeIds.includes(storeId);
+  return false;
+}
 function requireOperator(who, storeId) { requireThat(canOperate(who, storeId), '不能操作此门店的订单', 403); }
 const requireHQ = who => requireThat(who.role === 'hq', '仅供已登录总部账号操作', 403);
 function publicLogistics(order) {
@@ -74,9 +78,9 @@ function publicLogistics(order) {
   };
 }
 
-export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env } = {}) {
+export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts } = {}) {
   let state = load(db, now());
-  const auth = createAuth(env, now);
+  const auth = createAuth(env, now, { storeAccounts });
 
   return createServer(async (req, res) => {
     try {
@@ -124,16 +128,26 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
 
       if (pathname === '/api/orders' && method === 'GET') {
         const clientId = searchParams.get('clientId');
+        const channel = searchParams.get('channel');
         let storeId = searchParams.get('storeId');
         requireThat(who.role !== 'logistics', '配送角色不能查看门店点单记录', 403);
         if (storeId) {
-          requireOperator(who, storeById(storeId).id);
+          requireOperator(who, storeId);
+          storeId = storeById(storeId).id;
         } else if (who.role === 'store') {
           storeId = who.storeId;
-        } else if (who.role !== 'hq') {
+        } else if (who.role === 'customer') {
+          requireThat(channel !== 'pos', '顾客不能查询线下 POS 订单', 403);
           requireThat(typeof clientId === 'string' && /^[\w-]{8,90}$/.test(clientId), '缺少有效客户端编号', 400);
         }
-        const list = state.orders.filter(x => (!storeId || x.storeId === storeId) && (!clientId || x.clientId === clientId));
+        const list = state.orders.filter(x => {
+          if (who.role === 'customer' && x.channel !== 'mini') return false;
+          if (who.role === 'hq' && !canOperate(who, x.storeId)) return false;
+          if (storeId && x.storeId !== storeId) return false;
+          if (clientId && x.clientId !== clientId) return false;
+          if (channel && x.channel !== channel) return false;
+          return true;
+        });
         return json(res, { orders: [...list].reverse().map(order => pendingExpired(order, clock) ? { ...order, status: 'expired' } : order) });
       }
       if (pathname === '/api/procurement' && method === 'GET') {
@@ -160,9 +174,13 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
 
       if (pathname === '/api/orders') {
         requireThat(who.role !== 'logistics', '配送角色不能创建门店订单', 403);
-        if (body.channel === 'pos') {
-          requireThat(who.role === 'hq' || who.role === 'store', '线下开单仅供已登录门店或总部使用', 403);
-          requireOperator(who, storeById(body.storeId).id);
+        if (who.role === 'store') {
+          requireThat(typeof body.storeId === 'string' && body.storeId === who.storeId, '已登录门店账号只能操作本店订单', 403);
+        } else if (who.role === 'hq') {
+          requireThat(typeof body.storeId === 'string' && canOperate(who, body.storeId), '总部账号无权在该门店下单', 403);
+        } else {
+          requireThat(body.channel !== 'pos', '线下开单仅供已登录门店或总部使用', 403);
+          requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
         }
         result = createOrder(next, body, clock);
         reserveRetail(next, result, clock);
@@ -198,17 +216,26 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         const match = pathname.match(/^\/api\/orders\/([a-f0-9-]+)\/(pay|refund|status)$/);
         requireThat(match, '找不到接口', 404);
         const [, orderId, action] = match;
-        if (action !== 'pay') {
-          requireThat(who.role === 'hq' || who.role === 'store', '无权操作门店订单', 403);
-        }
-        const order = next.orders.find(o => o.id === orderId);
-        requireThat(order, '订单不存在', 404);
         if (action === 'pay') {
-          const consumer = order.channel === 'mini' && typeof body.clientId === 'string' && body.clientId === order.clientId;
-          requireThat(consumer || canOperate(who, order.storeId), '不能操作此门店的订单', 403);
+          requireThat(who.role !== 'logistics', '配送角色禁止执行零售订单付款', 403);
+          const order = next.orders.find(o => o.id === orderId);
+          requireThat(order, '订单不存在', 404);
+          if (who.role === 'customer') {
+            const ownMini = order.channel === 'mini' && typeof body.clientId === 'string' && body.clientId === order.clientId;
+            requireThat(ownMini, '顾客仅可支付本人的点单渠道订单', 403);
+          } else if (who.role === 'store') {
+            requireThat(order.storeId === who.storeId, '门店账号仅可操作本店订单付款', 403);
+          } else if (who.role === 'hq') {
+            requireThat(canOperate(who, order.storeId), '总部账号无权操作该门店订单付款', 403);
+          } else {
+            throw new Fault('无权操作订单付款', 403);
+          }
           consumeRetail(next, order, clock);
           result = payOrder(next, order, clock);
         } else {
+          requireThat(who.role === 'hq' || who.role === 'store', '无权操作门店订单', 403);
+          const order = next.orders.find(o => o.id === orderId);
+          requireThat(order, '订单不存在', 404);
           requireOperator(who, order.storeId);
           result = action === 'refund' ? refundOrder(next, order, clock) : changeStatus(order, body.status, clock);
         }

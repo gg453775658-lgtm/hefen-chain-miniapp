@@ -5,37 +5,56 @@
 ## 5 分钟上手
 
 1. 解压源码；安装 **Node.js 20 或以上**。
-2. 在有 `package.json` 的目录，执行：
-   ~~~sh
-   npm start
-   ~~~
-   无 NPM 依赖，无需 `npm install`。Windows 也可双击 `start-demo.cmd`。
+2. 在有 `package.json` 的目录，按需选择以下任一方式启动（无 NPM 依赖，无需 `npm install`）：
+   - **本机演示模式**（显式开启 `DEMO_MODE=1` 才启用演示默认账号；Windows 可直接双击 `start-demo.cmd`）：
+     ~~~sh
+     DEMO_MODE=1 npm start
+     ~~~
+   - **自定义账号模式**（推荐用于试点或团队联调；未开启 `DEMO_MODE=1` 时，缺配置的登录入口一律拒绝启用，不会静默回退默认密码）：
+     ~~~sh
+     STORE_LONGXU_USER=longxu-ops STORE_LONGXU_PASS='<龙圩独立密码>' \
+     STORE_WANXIU_USER=wanxiu-ops STORE_WANXIU_PASS='<万秀独立密码>' \
+     HQ_USER=hq-ops HQ_PASS='<总部独立密码>' \
+     LOGISTICS_USER=logistics-ops LOGISTICS_PASS='<配送独立密码>' \
+     npm start
+     ~~~
 3. 浏览器按业务角色分别访问三个独立入口（入口之间无角色切换按钮，互不可见对方功能）：
-   - **顾客点单端**：`http://127.0.0.1:8787/` — 选门店 → 选河粉、规格与配菜 → 加购物袋 → 模拟付款 → 查看「我的订单」（按 `clientId` 隔离，仅查本人订单）。
-   - **门店工作台**：`http://127.0.0.1:8787/store` — 门店账号登录后锁定本店会话，处理本店后厨订单（已付款 → 制作中 → 待取餐 → 已完成）、线下柜台开单（POS 演示单）及工厂采购商城（模拟余额或模拟扫码付款，B2B 款不混入顾客流水）。
-   - **总部运营端**：`http://127.0.0.1:8787/hq` — 总部账号登录后查看全门店收银账本、模拟退款、修改顾客端首页宣传横幅、执行 T+1 模拟结算，并推进工厂供货备货、发车、分拨与到店。
+   - **顾客点单端**：`http://127.0.0.1:8787/` — 选门店 → 选河粉、规格与配菜 → 加购物袋 → 模拟付款 → 查看「我的订单」。
+     - 说明：当前顾客端 `clientId` 仅为本机浏览器/设备的演示客户端标识，用于本机演示订单分流，**不是**真实身份认证（不可防冒用，亦不作为生产级身份鉴权）；顾客查单接口仅返回 `mini` 渠道订单，禁止查询线下 `pos` 订单。真实微信用户身份认证（基于微信登录态/服务端换取身份）规划在 **v0.6** 接入。
+   - **门店工作台**：`http://127.0.0.1:8787/store` — 每家门店使用独立账号登录并校验授权门店（跨店或篡改 `storeId` 返回 `403` 且不签发令牌），仅可操作本店后厨订单、线下开单（POS 演示单）及工厂采购商城（模拟余额或模拟扫码付款，B2B 款不混入顾客流水）。
+   - **总部运营端**：`http://127.0.0.1:8787/hq` — 总部账号登录后查看收银账本、模拟退款、修改顾客端首页宣传横幅、执行 T+1 模拟结算，并推进工厂供货备货、发车、分拨与到店。
 4. 总部「工厂供货与配送」按备货、发车、分拨站、到店推进；门店实收签字后才入库。用[采购配送五分钟验收](docs/supply-operations.md#五分钟验收路径)测短少冲销和顾客端恢复可售。
 
-## 三端独立登录与演示账号说明（仅限本机演示）
+## 三类账号改密、演示模式门禁与会话安全说明
 
-门店与总部接口强制校验服务端签发的内存会话令牌（`Authorization: Bearer <token>`）；旧 `x-demo-role` 自报请求头不再作为授权依据，未登录、顾客令牌或跨角色/跨店访问受保护接口均返回 `403`。
+门店、总部与配送接口强制校验服务端签发的内存会话令牌（`Authorization: Bearer <token>`）；旧 `x-demo-role` / `x-demo-store` 自报请求头不再作为授权依据，未登录、伪造/失效令牌或跨角色/跨店访问受保护接口均返回 `403`。
 
-- **通过环境变量配置账号密码**（推荐用于本机自定义或团队演示）：
-  - 门店工作台：`STORE_USER`、`STORE_PASS`（登录时同时选择绑定门店，会话仅能操作本店）
-  - 总部运营端：`HQ_USER`、`HQ_PASS`
-  - 示例：
-    ~~~sh
-    STORE_USER=my-store STORE_PASS=my-store-secret HQ_USER=my-hq HQ_PASS=my-hq-secret npm start
-    ~~~
-- **未设置环境变量时的演示默认值（仅演示，切勿用于任何生产环境）**：
+### 1. 环境变量配置与改密要求（门店 / 总部 / 配送三类全覆盖）
 
-| 独立入口 | 路径 | 环境变量 | 演示默认账号（仅演示） | 演示默认密码（仅演示） |
-|---|---|---|---|---|
-| 顾客点单端 | `/` | 无需登录 | — | — |
-| 门店工作台 | `/store` | `STORE_USER` / `STORE_PASS` | `store-demo` | `store-demo-pass` |
-| 总部运营端 | `/hq` | `HQ_USER` / `HQ_PASS` | `hq-demo` | `hq-demo-pass` |
+- **真实密码严禁进入代码仓库**；必须通过启动环境变量或部署密钥注入。
+- **三类账号（门店、总部、配送）以及各门店之间不得共用密码**；服务端检测到共用密码时将拒绝启用冲突账号登录。
+- **非本机演示模式门禁**：只有明确设置 `DEMO_MODE=1`（或 `DEMO_MODE=true`）时才允许使用演示默认账号；未开启 `DEMO_MODE` 时，任何未配置完整用户名与密码的门店/总部/配送登录入口均直接拒绝启用（返回 `503`），**绝不静默回退默认密码**。
+- **自定义覆盖立即令默认密码失效**：即使开启了 `DEMO_MODE=1`，只要配置了对应角色或门店的自定义环境变量，该项对应的演示默认密码立即失效（返回 `401`）；若只配用户名未配密码（或反之）亦不会回退默认密码。
+- **试点禁用配送登录入口**：若试点暂不使用配送员登录，在非 `DEMO_MODE` 下不配置 `LOGISTICS_USER`/`LOGISTICS_PASS` 即默认不启用；也可显式设置 `DISABLE_LOGISTICS_LOGIN=1`（或 `ENABLE_LOGISTICS_LOGIN=0`），使 `/api/auth/logistics/login` 与 `role=logistics` 登录入口一律返回 `403`。
 
-> 说明：演示默认值仅用于本机离线联调；本仓库不记录任何真实账号密码，亦不提供公网或生产级认证能力。
+| 账号类别 | 独立入口 / 接口 | 环境变量（按类/按店独立改密） | 仅在 `DEMO_MODE=1` 时可用的演示默认值（切勿用于生产） |
+|---|---|---|---|
+| 顾客端 | `/` | 无需登录（`clientId` 仅作本机演示标识，**非真实身份认证**；真实微信身份见 **v0.6**） | — |
+| 门店账号（梧州龙圩店） | `/store` / `POST /api/auth/store/login` | `STORE_LONGXU_USER` / `STORE_LONGXU_PASS`（或 `STORE_ACCOUNTS` JSON 映射） | `store-longxu-demo` / `store-longxu-demo-pass` |
+| 门店账号（梧州万秀店） | `/store` / `POST /api/auth/store/login` | `STORE_WANXIU_USER` / `STORE_WANXIU_PASS`（或 `STORE_ACCOUNTS` JSON 映射） | `store-wanxiu-demo` / `store-wanxiu-demo-pass` |
+| 总部账号 | `/hq` / `POST /api/auth/hq/login` | `HQ_USER` / `HQ_PASS`（可选 `HQ_STORES=longxu,wanxiu` 限制总部授权门店） | `hq-demo` / `hq-demo-pass` |
+| 配送账号 | `POST /api/auth/logistics/login` | `LOGISTICS_USER` / `LOGISTICS_PASS`（可设 `DISABLE_LOGISTICS_LOGIN=1` 禁用入口） | `logistics-demo` / `logistics-demo-pass` |
+
+- `STORE_ACCOUNTS` 服务端映射示例（支持按门店对象映射或账号数组映射）：
+  ~~~sh
+  STORE_ACCOUNTS='{"longxu":{"user":"lx-ops","pass":"<龙圩独立密码>"},"wanxiu":{"user":"wx-ops","pass":"<万秀独立密码>"}}'
+  ~~~
+
+### 2. 会话有效期、登出与 403 区分机制
+
+- **令牌有效期**：默认 **12 小时**（`43200` 秒，≤ 24 小时），可通过环境变量 `SESSION_TTL_SECONDS`（或 `SESSION_TTL_MS`）按需缩短或调整；过期后 `/api/auth/me` 返回 `401`，受保护业务接口返回 `403`。
+- **登出处理**：前端调用 `POST /api/auth/logout` 失败时，仍会立即清除本机 `sessionStorage` 令牌及内存敏感数据并返回登录页，同时明确提示“服务端退出未确认”，不做静默成功假象。
+- **403 精确区分**：已登录门店端/总部端收到 `403` 时，会自动校验 `GET /api/auth/me`：若返回 `401`（会话过期或失效），立即清除本地敏感数据并退回登录页提示重新登录；若返回 `200`（会话有效但权限不足），则保持登录态并明确提示权限拒绝。
 
 **微信原生小程序**：保持上面的服务运行；在微信开发者工具导入 `miniprogram` 目录，用测试号/正式 AppID 按工具要求本机预览。详见 [小程序运行说明](miniprogram/README.md)。目前已用模拟微信运行时验证 JavaScript 逻辑，微信开发者工具及真机尚待验收。离线样单仅在设备本地，不进入总部。网页版不需要微信账号。
 
@@ -51,8 +70,8 @@
 |---|---|
 | miniprogram | 微信原生 WXML/WXSS/JS、首页宣传插图和点餐流程（人民币元显示） |
 | web | 三个独立网页入口（`/` 顾客点单、`/store` 门店工作台、`/hq` 总部运营）与共用样式/工具 |
-| server | 本机演示 HTTP 服务、内存会话认证与越权校验、样例菜单、整数分记账、采购和模拟结算 |
-| tests | 越权与三端隔离、交易、原料签收入库、配送时效、余额和退款测试 |
+| server | 本机演示 HTTP 服务、按店绑定会话认证与越权校验、样例菜单、整数分记账、采购和模拟结算 |
+| tests | 越权与三端隔离、交易、原料签收入库、配送时效、余额、退款与会话回归测试 |
 | [验收与迭代](docs/product-draft.md) | P0 验收、上线后的数据与门店职责 |
 | [正式支付设计](docs/payment-production.md) | 微信支付官方能力、总部看账、T+1 合同及验收清单 |
 

@@ -6,7 +6,7 @@ import { DEMO_CREDENTIALS } from '../server/auth.mjs';
 
 async function demo(t, initial) {
   let time = new Date(initial);
-  const server = createDemoServer({ db: null, now: () => time });
+  const server = createDemoServer({ db: null, now: () => time, env: { DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = 'http://127.0.0.1:' + server.address().port;
@@ -16,7 +16,7 @@ async function demo(t, initial) {
     return [result.status, await result.json()];
   };
   const login = async (role, storeId) => {
-    const creds = DEMO_CREDENTIALS[role];
+    const creds = role === 'store' ? DEMO_CREDENTIALS.stores[storeId] : DEMO_CREDENTIALS[role];
     const [status, data] = await call('/api/auth/login', {
       role,
       ...(storeId ? { storeId } : {}),
@@ -30,13 +30,13 @@ async function demo(t, initial) {
   const courier = await login('logistics');
   const store = await login('store', 'longxu');
   const other = await login('store', 'wanxiu');
-  return { at, call, hq, courier, store, other };
+  return { at, call, login, hq, courier, store, other };
 }
 
 const order = (requestId, qty = 1) => ({ storeId: 'longxu', clientId: 'customer-test-01', requestId, items: [{ productId: 'beef-pho', sizeId: 'large', toppingIds: [], qty }] });
 
 test('真实 HTTP：付款锁配送窗口、跨店隔离、采购签收入库联动与短少模拟冲销', async t => {
-  const { at, call, hq, courier, store, other } = await demo(t, '2026-12-16T07:59:00Z');
+  let { at, call, login, hq, courier, store, other } = await demo(t, '2026-12-16T07:59:00Z');
   const cat = async (id = 'longxu') => (await call('/api/catalog?storeId=' + id))[1];
   const po = async () => (await call('/api/procurement', undefined, store))[1];
   const [_, retail] = await call('/api/orders', order('full-retail-basket', 5));
@@ -62,6 +62,10 @@ test('真实 HTTP：付款锁配送窗口、跨店隔离、采购签收入库联
   assert.equal((await call(path + '/dispatch', { action: 'pack' }, courier))[0], 403);
   assert.equal((await call(path + '/dispatch', { action: 'pack' }, hq))[0], 200);
   at('2026-12-18T02:00:00Z');
+  hq = await login('hq');
+  courier = await login('logistics');
+  store = await login('store', 'longxu');
+  other = await login('store', 'wanxiu');
   assert.equal((await call(path + '/dispatch', { action: 'dispatch' }, hq))[0], 200);
   const jobs = (await call('/api/supply/overview', undefined, courier))[1].orders;
   assert.ok(jobs.some(x => x.id === supply.id)); assert.ok(jobs.every(x => x.totalFen === undefined && x.paymentIntentId === undefined));

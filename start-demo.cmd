@@ -7,7 +7,8 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo Local demo: http://127.0.0.1:8787
+echo Local demo (DEMO_MODE=1): http://127.0.0.1:8787
 echo Keep this window open. No actual payments or payouts.
+set DEMO_MODE=1
 node server\index.mjs
 pause

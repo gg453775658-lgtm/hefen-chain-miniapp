@@ -51,7 +51,7 @@ async function waitFor(pred) {
 }
 
 test('三个独立网页入口（顾客/门店/总部）分别渲染、登录后显示采购与配送且使用人民币元显示', async t => {
-  const server = createDemoServer({ db: null, now: () => new Date('2026-12-16T04:00:00Z') });
+  const server = createDemoServer({ db: null, now: () => new Date('2026-12-16T04:00:00Z'), env: { DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = 'http://127.0.0.1:' + server.address().port;
@@ -60,7 +60,7 @@ test('三个独立网页入口（顾客/门店/总部）分别渲染、登录后
   const loginRes = await fetch(origin + '/api/auth/store/login', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ storeId: 'longxu', username: DEMO_CREDENTIALS.store.user, password: DEMO_CREDENTIALS.store.pass }),
+    body: JSON.stringify({ storeId: 'longxu', username: DEMO_CREDENTIALS.stores.longxu.user, password: DEMO_CREDENTIALS.stores.longxu.pass }),
   });
   assert.equal(loginRes.status, 200);
   const { token: storeToken } = await loginRes.json();
@@ -114,7 +114,7 @@ test('三个独立网页入口（顾客/门店/总部）分别渲染、登录后
     target: {
       id: 'store-login',
       matches: () => false,
-      _fields: { storeId: 'longxu', username: DEMO_CREDENTIALS.store.user, password: DEMO_CREDENTIALS.store.pass },
+      _fields: { storeId: 'longxu', username: DEMO_CREDENTIALS.stores.longxu.user, password: DEMO_CREDENTIALS.stores.longxu.pass },
     },
   });
   assert.match(sEnv.screen.innerHTML, /工厂采购商城/);

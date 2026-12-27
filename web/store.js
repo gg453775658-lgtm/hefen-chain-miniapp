@@ -1,7 +1,7 @@
 'use strict';
 (function initStore(root) {
   const {
-    fmt, E, O, rowsOf, uuid, cnTime, createApi, safeStorage, section,
+    fmt, E, O, rowsOf, uuid, cnTime, createApi, diagnoseAuthError, safeStorage, section,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,
     orderCards, inventoryView, supplyOrders
   } = root.HF;
@@ -44,6 +44,18 @@
     else storage.removeItem(SESSION_KEY);
   }
 
+  function clearSensitiveData() {
+    saveSession(null);
+    catalog = null;
+    cart = [];
+    proc = {};
+    procProducts = [];
+    posOpen = false;
+    for (const k of Object.keys(intents)) delete intents[k];
+    if (screen) screen.innerHTML = '';
+    renderSessionBar();
+  }
+
   function renderSessionBar() {
     if (!sessionBar) return;
     if (!session) {
@@ -69,7 +81,7 @@
       + '</label>'
       + '<label>门店账号<input name="username" required autocomplete="username" placeholder="请输入门店账号"></label>'
       + '<label>登录密码<input name="password" type="password" required autocomplete="current-password" placeholder="请输入登录密码"></label>'
-      + '<div class="info-box small">本地未配置环境变量 <code>STORE_USER</code> / <code>STORE_PASS</code> 时使用演示默认账号，详见项目 README。</div>'
+      + '<div class="info-box small">每家门店须使用独立账号凭证（如 <code>STORE_LONGXU_USER</code> / <code>STORE_LONGXU_PASS</code>、<code>STORE_WANXIU_USER</code> / <code>STORE_WANXIU_PASS</code> 或 <code>STORE_ACCOUNTS</code>）；未配置时仅在开启 <code>DEMO_MODE=1</code> 的本机演示模式下启用默认账号，详见项目 README。</div>'
       + '<button type="submit" class="primary">登录门店工作台</button>'
       + '</form>'
       + '</div>';
@@ -180,12 +192,13 @@
       try {
         const me = await api('/auth/me');
         if (me.role !== 'store' || !me.storeId) {
-          saveSession(null);
+          clearSensitiveData();
         } else {
           session = { ...session, ...me };
+          storage.setItem(SESSION_KEY, JSON.stringify(session));
         }
       } catch {
-        saveSession(null);
+        clearSensitiveData();
       }
     }
     renderSessionBar();
@@ -229,12 +242,18 @@
       message.textContent = msg || '';
     } catch (e) {
       if (e.status === 401 || e.status === 403) {
-        if (e.status === 401) saveSession(null);
-        try { await render(); } catch {}
+        const diag = await diagnoseAuthError(api, e, { hasSession: Boolean(session?.token), expectedRole: 'store' });
+        if (diag.kind === 'expired') {
+          clearSensitiveData();
+          try { await render(); } catch {}
+        }
+        message.textContent = diag.message;
       } else if (e.code === 'INSUFFICIENT_STOCK') {
         try { await render(); } catch {}
+        message.textContent = e.message;
+      } else {
+        message.textContent = e.message;
       }
-      message.textContent = e.message;
     } finally {
       busy = false;
     }
@@ -245,10 +264,16 @@
     if (!b || (b.type === 'submit' && b.form && !b.dataset.minus && !b.dataset.plus && !b.dataset.procStep)) return;
     if (b.id === 'logout-btn') {
       return run(async () => {
-        try { await api('/auth/logout', {}); } catch {}
-        saveSession(null);
-        cart = [];
-        proc = {};
+        let logoutErr = null;
+        try {
+          await api('/auth/logout', {});
+        } catch (err) {
+          logoutErr = err;
+        }
+        clearSensitiveData();
+        if (logoutErr) {
+          return '服务端退出未确认（' + (logoutErr.message || '网络异常') + '），已清除本机登录凭证与敏感数据；请在网络恢复后核查或重新登录再退出。';
+        }
         return '已退出门店登录。';
       });
     }
