@@ -18,6 +18,8 @@
 
   let storeId = 'longxu';
   let cart = [];
+  let diningType = 'pickup';
+  let tableNo = '';
   let busy = false;
   let catalog;
   let orders = [];
@@ -45,19 +47,22 @@
     catalog = await api('/catalog?storeId=' + encodeURIComponent(storeId));
     orders = (await api('/orders?clientId=' + encodeURIComponent(clientId))).orders;
     const stockKg = (Number(catalog.stockGrams || 0) / 1000).toFixed(2);
+    const storeClosed = catalog.isOpen === false;
     screen.innerHTML = hero(catalog.banner)
       + '<div class="card store-bar">'
       + '<div class="store-bar-left">'
       + '<b>当前点单门店</b>'
       + storeSelect()
       + '<span class="pill">' + O(catalog.store, 'kind') + '</span>'
+      + (storeClosed ? '<span class="pill pill-accent">已打烊</span>' : '<span class="pill pill-open">营业中</span>')
       + '<span class="soft">' + O(catalog.store, 'address') + '</span>'
       + '</div>'
       + '<span class="pill">河粉可售余量 ' + E(stockKg) + ' kg</span>'
       + '</div>'
+      + (storeClosed ? '<div class="notice" role="alert">当前门店已打烊，暂不接单；请切换其他营业门店或稍后再来。</div>' : '')
       + '<div class="consumer-layout">'
       + '<div>' + menuGrid(catalog) + '</div>'
-      + cartSection(cart, { inSidebar: true, submitLabel: '提交订单并模拟付款' })
+      + cartSection(cart, { inSidebar: true, submitLabel: '提交订单并模拟付款', diningType, tableNo, storeClosed, catalog })
       + '</div>'
       + section('我的订单', orderCards(orders, null, names), '<span class="pill">人民币 RMB</span>');
   }
@@ -71,7 +76,7 @@
       await render();
       message.textContent = msg || '';
     } catch (e) {
-      if (e.code === 'INSUFFICIENT_STOCK') {
+      if (['INSUFFICIENT_STOCK', 'STORE_CLOSED', 'PRODUCT_SOLD_OUT'].includes(e.code)) {
         try { await render(); } catch {}
       }
       message.textContent = e.message;
@@ -98,10 +103,18 @@
     });
   });
 
+  document.addEventListener('input', e => {
+    const t = e.target;
+    if (t?.name === 'tableNo') tableNo = String(t.value || '').slice(0, 20);
+  });
+
   document.addEventListener('change', e => {
     const t = e.target;
     if (!t) return;
-    if (t.id === 'store') { run(() => { storeId = t.value; cart = []; }); return; }
+    if (t.id === 'store') return run(() => { storeId = t.value; cart = []; tableNo = ''; });
+    if (t.name === 'diningType' && (t.value === 'dine_in' || t.value === 'pickup')) {
+      return run(() => { diningType = t.value; });
+    }
     const addForm = t.closest?.('form.add');
     if (addForm) syncProductCardPrice(addForm, catalog);
   });
@@ -115,23 +128,34 @@
     }
     if (f.id === 'checkout') {
       return run(async () => {
+        if (catalog?.isOpen === false) throw Error('当前门店已打烊，暂不接单。');
+        const chosenDiningType = String(fd.get('diningType') || diningType || 'pickup');
+        const chosenTableNo = chosenDiningType === 'dine_in'
+          ? String(fd.get('tableNo') ?? tableNo ?? '').trim()
+          : '';
+        if (chosenDiningType === 'dine_in' && !chosenTableNo) {
+          throw Error('堂食请填写桌号。');
+        }
         const payload = {
           storeId,
           clientId,
           requestId: uuid(),
+          diningType: chosenDiningType,
+          ...(chosenDiningType === 'dine_in' ? { tableNo: chosenTableNo } : {}),
           items: cart.map(({ productId, sizeId, toppingIds, qty }) => ({ productId, sizeId, toppingIds, qty })),
-          note: fd.get('note')
+          note: fd.get('note') ?? ''
         };
         const o = await api('/orders', payload);
         cart = [];
+        tableNo = '';
         if (o.status === 'pending_payment') {
           try {
             await api('/orders/' + encodeURIComponent(o.id) + '/pay', { clientId });
           } catch (err) {
-            return '订单已创建，模拟付款未完成：' + err.message;
+            return '订单已创建（取餐号 ' + (o.pickupNo || '—') + '），模拟付款未完成：' + err.message;
           }
         }
-        return '模拟付款已完成（非真实收款），订单号 ' + (o.number || o.id) + '。';
+        return '模拟付款已完成（非真实收款），取餐号 ' + (o.pickupNo || '—') + '，订单号 ' + (o.number || o.id) + '。';
       });
     }
   });

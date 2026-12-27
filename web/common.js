@@ -188,16 +188,29 @@
   }
 
   function menuGrid(catalog) {
+    const storeClosed = catalog?.isOpen === false;
     return '<div id="menu" class="section-head"><h2>今日现切河粉菜单</h2><span class="soft">全称展示 · 规格与配菜实时计价（人民币 RMB）</span></div>'
       + '<div class="grid">'
       + catalog.products.map(p => {
-        const soldOut = p.available === false || p.sizes.every(s => s.available === false);
+        const manualSoldOut = Boolean(p.manualSoldOut);
+        const soldOut = manualSoldOut || p.available === false || p.sizes.every(s => s.available === false);
+        const disabled = soldOut || storeClosed;
         const defaultSize = p.sizes.find(s => s.available !== false) || p.sizes[0];
         const initPrice = p.priceFen + (defaultSize ? defaultSize.priceFen : 0);
-        return '<form class="card product-card add" data-id="' + O(p, 'id') + '">'
+        const btnLabel = manualSoldOut
+          ? '已售罄（门店下架）'
+          : (soldOut ? '本店售罄' : (storeClosed ? '门店已打烊' : '加入购物袋 · ' + fmt(initPrice)));
+        return '<form class="card product-card add' + (soldOut ? ' is-sold-out' : '') + '" data-id="' + O(p, 'id') + '">'
           + '<div class="product-top">'
           + '<div>'
+          + '<div class="row">'
           + '<span class="pill pill-accent">' + E(p.badge || p.category || '门店菜单') + '</span>'
+          + (manualSoldOut
+            ? '<span class="pill pill-accent">手动售罄</span>'
+            : (p.ingredientSoldOut
+              ? '<span class="pill pill-accent">配菜/原料售罄</span>'
+              : (soldOut ? '<span class="pill pill-accent">已售罄</span>' : '')))
+          + '</div>'
           + '<h3 class="product-name">' + O(p, 'name') + '</h3>'
           + '<p class="soft">' + O(p, 'description') + '</p>'
           + '<div class="price">基础价 ' + fmt(p.priceFen) + '</div>'
@@ -206,7 +219,7 @@
           + '</div>'
           + '<div>'
           + '<label class="field-label">碗型规格</label>'
-          + '<select name="size" aria-label="' + O(p, 'name') + ' 规格">'
+          + '<select name="size" aria-label="' + O(p, 'name') + ' 规格" ' + (disabled ? 'disabled' : '') + '>'
           + p.sizes.map(s => '<option value="' + O(s, 'id') + '" '
             + (s.available === false ? 'disabled' : (defaultSize && s.id === defaultSize.id ? 'selected' : ''))
             + '>' + O(s, 'name') + (s.priceFen > 0 ? '（+' + fmt(s.priceFen) + '）' : '（基础价）')
@@ -217,16 +230,20 @@
           + '<div>'
           + '<span class="field-label">加选配菜</span>'
           + '<div class="toppings-grid">'
-          + p.toppings.map(t => '<label class="topping-opt">'
-            + '<input type="checkbox" name="topping" value="' + O(t, 'id') + '">'
-            + '<span>' + O(t, 'name') + '</span>'
-            + '<span class="topping-price">+' + fmt(t.priceFen) + '</span>'
-            + '</label>').join('')
+          + p.toppings.map(t => {
+            const tSoldOut = t.available === false;
+            const tDisabled = disabled || tSoldOut;
+            return '<label class="topping-opt' + (tSoldOut ? ' is-sold-out' : '') + '">'
+              + '<input type="checkbox" name="topping" value="' + O(t, 'id') + '" ' + (tDisabled ? 'disabled' : '') + '>'
+              + '<span>' + O(t, 'name') + (tSoldOut ? ' · 已售罄' : '') + '</span>'
+              + '<span class="topping-price">+' + fmt(t.priceFen) + '</span>'
+              + '</label>';
+          }).join('')
           + '</div>'
           + '</div>'
           + '<div class="product-foot">'
-          + '<button type="submit" class="primary" data-add-btn ' + (soldOut ? 'disabled' : '') + '>'
-          + (soldOut ? '本店售罄' : '加入购物袋 · ' + fmt(initPrice))
+          + '<button type="submit" class="primary" data-add-btn ' + (disabled ? 'disabled' : '') + '>'
+          + btnLabel
           + '</button>'
           + '</div>'
           + '</form>';
@@ -234,22 +251,41 @@
       + '</div>';
   }
 
-  function cartSection(cart, { inSidebar = false, submitLabel = '提交订单并模拟付款' } = {}) {
+  function cartSection(cart, { inSidebar = false, submitLabel = '提交订单并模拟付款', diningType = 'pickup', tableNo = '', storeClosed = false, catalog = null } = {}) {
     const totalQty = cart.reduce((a, x) => a + x.qty, 0);
     const sumBase = cart.reduce((a, x) => a + (x.baseFen ?? x.unit) * x.qty, 0);
     const sumSize = cart.reduce((a, x) => a + (x.sizeFen || 0) * x.qty, 0);
     const sumToppings = cart.reduce((a, x) => a + (x.toppingsFen || 0) * x.qty, 0);
     const sumTotal = cart.reduce((a, x) => a + x.unit * x.qty, 0);
+    const lineIsBlocked = l => {
+      if (!catalog?.products) return false;
+      const p = catalog.products.find(x => x.id === l.productId);
+      if (!p || p.manualSoldOut || p.available === false) return true;
+      const s = Array.isArray(p.sizes) ? p.sizes.find(sz => sz.id === l.sizeId) : null;
+      if (!s || s.available === false) return true;
+      const topIds = Array.isArray(l.toppingIds) ? l.toppingIds : [];
+      return topIds.some(tid => {
+        const opt = Array.isArray(p.toppings) ? p.toppings.find(t => t.id === tid) : null;
+        return !opt || opt.available === false;
+      });
+    };
+    const hasSoldOut = cart.some(lineIsBlocked);
+    const isDineIn = diningType === 'dine_in';
+    const submitDisabled = storeClosed || hasSoldOut;
+    const submitText = storeClosed
+      ? '门店已打烊，暂不可下单'
+      : (hasSoldOut ? '含已售罄商品或配菜，请先移除' : E(submitLabel) + ' · ' + fmt(sumTotal));
 
     const body = cart.length
       ? '<div class="stack">'
         + cart.map((l, i) => {
+          const lineSoldOut = lineIsBlocked(l);
           const topsText = l.toppings?.length
             ? l.toppings.map(t => E(t.name) + ' +' + fmt(t.priceFen)).join('、')
             : '无配菜';
-          return '<div class="cart-line">'
+          return '<div class="cart-line' + (lineSoldOut ? ' cart-line-blocked' : '') + '">'
             + '<div class="row-between">'
-            + '<strong>' + E(l.name) + '</strong>'
+            + '<strong>' + E(l.name) + (lineSoldOut ? ' <span class="pill pill-accent">已售罄</span>' : '') + '</strong>'
             + '<span class="price">' + fmt(l.unit * l.qty) + '</span>'
             + '</div>'
             + '<div class="breakdown-tags">'
@@ -267,7 +303,7 @@
             + '<div class="qty-box">'
             + '<button type="button" class="step-btn ghost" data-minus="' + i + '" aria-label="减少一份">−</button>'
             + '<span class="qty-val">' + l.qty + '</span>'
-            + '<button type="button" class="step-btn ghost" data-plus="' + i + '" aria-label="增加一份">+</button>'
+            + '<button type="button" class="step-btn ghost" data-plus="' + i + '" aria-label="增加一份" ' + (lineSoldOut ? 'disabled' : '') + '>+</button>'
             + '</div>'
             + '</div>'
             + '</div>';
@@ -279,13 +315,31 @@
         + '<div class="bag-row"><span>配菜加价</span><span class="num">' + (sumToppings > 0 ? '+' : '') + fmt(sumToppings) + '</span></div>'
         + '<div class="bag-row bag-total"><span>购物袋合计（共 ' + totalQty + ' 碗）</span><span class="price">' + fmt(sumTotal) + '</span></div>'
         + '</div>'
+        + (storeClosed ? '<div class="notice" style="margin:0">当前门店已打烊，暂不可下单。</div>' : '')
+        + (hasSoldOut ? '<div class="notice" style="margin:0">购物袋内含已售罄商品或配菜，请先减少移除后再下单。</div>' : '')
         + '<form id="checkout" class="stack field-full">'
+        + '<fieldset class="dining-fieldset">'
+        + '<legend class="field-label">就餐方式</legend>'
+        + '<div class="dining-toggle" role="radiogroup" aria-label="就餐方式">'
+        + '<label class="dining-opt' + (!isDineIn ? ' is-selected' : '') + '">'
+        + '<input type="radio" name="diningType" value="pickup" ' + (!isDineIn ? 'checked' : '') + '>'
+        + '<span>自提（生成取餐号）</span>'
+        + '</label>'
+        + '<label class="dining-opt' + (isDineIn ? ' is-selected' : '') + '">'
+        + '<input type="radio" name="diningType" value="dine_in" ' + (isDineIn ? 'checked' : '') + '>'
+        + '<span>堂食（填桌号）</span>'
+        + '</label>'
+        + '</div>'
+        + '</fieldset>'
+        + (isDineIn
+          ? '<label class="table-no-field">桌号（堂食必填）<input name="tableNo" maxlength="20" required value="' + E(tableNo) + '" placeholder="请输入桌号，如 A08 / 8号桌"></label>'
+          : '')
         + '<label>订单备注<input name="note" maxlength="120" placeholder="如：少辣、不要葱、汤粉分装"></label>'
         + '<div class="sim-banner" style="margin:0">'
         + '<span class="sim-tag">模拟/演示</span>'
         + '<span class="small" style="color:var(--ink)">模拟扫码付款（非真实收款），金额单位为人民币 RMB（元），仅写入本地演示记录。</span>'
         + '</div>'
-        + '<button type="submit" class="primary">' + E(submitLabel) + ' · ' + fmt(sumTotal) + '</button>'
+        + '<button type="submit" class="primary" ' + (submitDisabled ? 'disabled' : '') + '>' + submitText + '</button>'
         + '</form>'
         + '</div>'
       : '<p class="soft">购物袋暂无河粉。选好规格与配菜后即可加入购物袋，系统将自动展示基础价、大碗与配菜的价格构成（人民币 RMB）。</p>';
@@ -300,10 +354,15 @@
   }
 
   function addCartItem(cart, catalog, form, fd) {
+    if (catalog?.isOpen === false) return '当前门店已打烊，暂不接单。';
     const p = catalog.products.find(x => x.id === form.dataset.id);
     if (!p) return '';
+    if (p.manualSoldOut || p.available === false) return '该商品已售罄，暂不可加入购物袋。';
     const s = p.sizes.find(x => x.id === fd.get('size'));
+    if (!s || s.available === false) return '该规格已售罄，请刷新菜单。';
     const tops = p.toppings.filter(x => fd.getAll('topping').includes(x.id));
+    const blockedTop = tops.find(x => x.available === false);
+    if (blockedTop) return '配菜「' + blockedTop.name + '」已售罄，请重新选择。';
     const key = [p.id, s.id, ...tops.map(x => x.id)].join('|');
     const existing = cart.find(x => x.key === key);
     if (existing) {
@@ -342,6 +401,13 @@
     if (btn && !btn.disabled) btn.textContent = '加入购物袋 · ' + fmt(unit);
   }
 
+  function diningLabel(o) {
+    if (o?.diningType === 'dine_in') {
+      return '堂食 · 桌号 ' + (o.tableNo || '未填');
+    }
+    return '自提';
+  }
+
   function orderCards(xs, role, names) {
     const next = {
       paid: ['preparing', '开始制作'],
@@ -349,32 +415,48 @@
       ready: ['completed', '完成订单']
     };
     if (!xs?.length) return blank('暂无订单记录。');
-    return '<div class="grid">' + xs.map(o => '<article class="card stack">'
-      + '<div class="row">'
-      + '<b>' + E(o.number || o.id) + '</b>'
-      + '<span class="pill pill-accent">' + state(o.status) + '</span>'
-      + '<span class="soft">' + E(names(o.storeId)) + ' · ' + (o.channel === 'pos' ? '线下收银' : '顾客点单') + '</span>'
-      + '<span class="price push">' + fmt(o.totalFen) + '</span>'
-      + '</div>'
-      + '<p class="soft">' + (o.items || []).map(i => {
-        const opts = [i.sizeName, ...(i.toppingNames || [])].filter(Boolean);
-        return E(i.name || i.productName || i.productId) + ' × ' + E(i.qty)
-          + (opts.length ? '（' + E(opts.join(' / ')) + '）' : '');
-      }).join('、') + '</p>'
-      + (o.note ? '<p class="small">备注：' + O(o, 'note') + '</p>' : '')
-      + (o.createdAt ? '<p class="small">下单时间：' + E(cnTime(o.createdAt)) + '</p>' : '')
-      + '<div class="row">'
-      + (role === 'store' && next[o.status]
-        ? '<button type="button" class="primary" data-status="' + next[o.status][0] + '" data-id="' + O(o, 'id') + '">' + next[o.status][1] + '</button>'
-        : '')
-      + (role && ['paid', 'preparing', 'ready', 'completed'].includes(o.status)
-        ? '<button type="button" class="danger" data-refund="' + O(o, 'id') + '">模拟退款</button>'
-        : '')
-      + (!role && o.status === 'pending_payment'
-        ? '<button type="button" class="primary" data-pay="' + O(o, 'id') + '">继续模拟付款</button>'
-        : '')
-      + '</div>'
-      + '</article>').join('') + '</div>';
+    return '<div class="grid">' + xs.map(o => {
+      const isDineIn = o.diningType === 'dine_in';
+      const ticketBar = (o.pickupNo || o.diningType)
+        ? '<div class="kitchen-ticket-bar">'
+          + (o.pickupNo ? '<span class="pickup-badge">取餐号 ' + O(o, 'pickupNo') + '</span>' : '')
+          + '<span class="pill' + (isDineIn ? ' pill-accent' : '') + '">' + E(diningLabel(o)) + '</span>'
+          + '</div>'
+        : '';
+      return '<article class="card stack">'
+        + ticketBar
+        + '<div class="row">'
+        + '<b>' + E(o.number || o.id) + '</b>'
+        + '<span class="pill pill-accent">' + state(o.status) + '</span>'
+        + '<span class="soft">' + E(names(o.storeId)) + ' · ' + (o.channel === 'pos' ? '线下收银' : '顾客点单') + '</span>'
+        + '<span class="price push">' + fmt(o.totalFen) + '</span>'
+        + '</div>'
+        + '<p class="soft">' + (o.items || []).map(i => {
+          const opts = [i.sizeName, ...(i.toppingNames || [])].filter(Boolean);
+          return E(i.name || i.productName || i.productId) + ' × ' + E(i.qty)
+            + (opts.length ? '（' + E(opts.join(' / ')) + '）' : '');
+        }).join('、') + '</p>'
+        + (o.note ? '<p class="small">备注：' + O(o, 'note') + '</p>' : '')
+        + (o.createdAt ? '<p class="small">下单时间：' + E(cnTime(o.createdAt)) + '</p>' : '')
+        + '<div class="row">'
+        + (role === 'store' && next[o.status]
+          ? '<button type="button" class="primary" data-status="' + next[o.status][0] + '" data-id="' + O(o, 'id') + '">' + next[o.status][1] + '</button>'
+          : '')
+        + (role && ['paid', 'preparing', 'ready', 'completed'].includes(o.status)
+          ? '<button type="button" class="danger" data-refund="' + O(o, 'id') + '">模拟退款</button>'
+          : '')
+        + (!role && o.status === 'pending_payment'
+          ? '<button type="button" class="primary" data-pay="' + O(o, 'id') + '">继续模拟付款</button>'
+          : '')
+        + '</div>'
+        + '</article>';
+    }).join('') + '</div>';
+  }
+
+  function formatStockQty(qty, unit, itemType) {
+    const n = Number(qty || 0);
+    if (itemType === 'rice') return E((n / 1000).toFixed(2)) + ' kg（' + E(n) + ' ' + E(unit || '克') + '）';
+    return E(n) + ' ' + E(unit || '');
   }
 
   function inventoryView(data, names) {
@@ -386,11 +468,36 @@
         : '<div class="grid-3" style="margin-bottom:12px">'
           + '<div class="card kpi-card"><span class="small">河粉账面库存</span><div class="kpi-value">' + E((Number(stock.riceGrams || 0) / 1000).toFixed(2)) + ' kg</div></div>'
           + '<div class="card kpi-card"><span class="small">待付款占用</span><div class="kpi-value">' + E((Number(stock.heldRiceGrams || 0) / 1000).toFixed(2)) + ' kg</div></div>'
-          + '<div class="card kpi-card"><span class="small">当前可销售河粉</span><div class="kpi-value price">' + E((Number(stock.availableRiceGrams || 0) / 1000).toFixed(2)) + ' kg</div></div>'
+          + '<div class="card kpi-card"><span class="small">当前可销售河粉</span><div class="kpi-value price">' + E((Number(stock.availableRiceGrams || 0) / 1000).toFixed(2)) + ' kg</div>'
+          + (stock.riceLowStockThreshold != null
+            ? '<div class="row" style="margin-top:4px"><span class="small">安全阈值 ' + E((Number(stock.riceLowStockThreshold) / 1000).toFixed(2)) + ' kg</span>'
+              + (stock.riceLowStock ? '<span class="pill pill-accent">' + (Number(stock.availableRiceGrams || 0) <= 0 ? '已售罄' : '低库存') + '</span>' : '')
+              + '</div>'
+            : '')
+          + '</div>'
           + '</div>';
-      return riceHeader + '<div class="grid-4">'
+      const ingredientsBlock = !Array.isArray(stock) && Array.isArray(stock.ingredients) && stock.ingredients.length
+        ? '<div style="margin-bottom:12px">'
+          + '<div class="row-between" style="margin-bottom:8px"><b>配菜/配方原料库存（整数单位）</b><span class="small">下单占用 · 付款实扣 · 退款回补</span></div>'
+          + '<div class="grid-4" data-ingredient-cards="1">'
+          + stock.ingredients.map(ing => '<div class="card' + (ing.lowStock ? ' card-low-stock' : '') + '">'
+            + '<div class="row-between"><b>' + E(ing.name) + '</b>'
+            + (ing.soldOut
+              ? '<span class="pill pill-accent">已售罄</span>'
+              : (ing.lowStock ? '<span class="pill pill-warn">低库存</span>' : '<span class="pill pill-open">充足</span>'))
+            + '</div>'
+            + '<p class="soft" style="margin-top:6px">可用 <b class="num' + (ing.lowStock ? ' price' : '') + '">' + E(ing.availableQty) + ' ' + E(ing.unit) + '</b>'
+            + (ing.heldQty > 0 ? ' · 占用 ' + E(ing.heldQty) + ' ' + E(ing.unit) : '') + '</p>'
+            + '<p class="small">账面 ' + E(ing.stockQty) + ' ' + E(ing.unit) + ' · 安全阈值 ' + E(ing.lowStockThreshold) + ' ' + E(ing.unit) + '</p>'
+            + '</div>').join('')
+          + '</div>'
+          + '</div>'
+        : '';
+      return riceHeader + ingredientsBlock + '<div class="grid-4">'
         + rows.map(x => '<div class="card">'
-          + '<b>' + E(x.name || names(x.storeId) || x.productId) + '</b>'
+          + '<div class="row-between"><b>' + E(x.name || names(x.storeId) || x.productId) + '</b>'
+          + (x.lowStockCount > 0 ? '<span class="pill pill-accent">低库存 ' + E(x.lowStockCount) + ' 项</span>' : '')
+          + '</div>'
           + '<p class="soft" style="margin-top:4px">'
           + E(x.availableRiceGrams != null
             ? (x.availableRiceGrams / 1000).toFixed(2) + ' kg 可售'
@@ -588,6 +695,6 @@
     fmt, E, O, rowsOf, uuid, cDate, cnTime, state, eventState, supplyState,
     createApi, diagnoseAuthError, safeStorage, section, blank, heroArt, dishArt,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,
-    orderCards, inventoryView, supplyOrders
+    diningLabel, orderCards, formatStockQty, inventoryView, supplyOrders
   };
 })(globalThis);

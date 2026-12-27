@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDemoServer } from '../server/index.mjs';
 import { DEMO_CREDENTIALS } from '../server/auth.mjs';
-import { emptyState, createOrder, payOrder, refundOrder, settle, bizDate } from '../server/model.mjs';
+import { emptyState, createOrder, payOrder, refundOrder, settle, hqView, bizDate } from '../server/model.mjs';
 import { once } from 'node:events';
 
 const t1 = new Date('2026-12-16T04:00:00Z');
@@ -45,6 +45,136 @@ test('结算后退款留在新期间，负额不打款且下一批按门店抵�
   payOrder(state, newOrder, t3);
   assert.equal(settle(state, bizDate(t4), t4)[0].netFen, 2300);
   assert.equal(state.batches[0].netFen, 4600);
+});
+test('历史未结流水纳入、当日付款订单数口径与汇总待结算同实际结算批次金额一致', () => {
+  const state = emptyState();
+  // Day 1: 龙圩付 1 笔(4600分) + 创建 1 笔待付(1600分，次日才付)，万秀付 1 笔(3200分)
+  const lxDay1 = createOrder(state, { ...normalOrder, requestId: 'hist-lx-day1-paid' }, t1);
+  payOrder(state, lxDay1, t1);
+  const lxCrossPay = createOrder(state, {
+    storeId: 'longxu', clientId: 'consumer-longxu', requestId: 'hist-lx-cross-pay',
+    items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  }, t1);
+  const wxDay1 = createOrder(state, {
+    storeId: 'wanxiu', clientId: 'consumer-wanxiu', requestId: 'hist-wx-day1-paid',
+    items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 2 }],
+  }, t1);
+  payOrder(state, wxDay1, t1);
+
+  // Day 2: 不运行结算；龙圩完成跨日付款(1600分) + 新付 1 笔(2300分) + 留 1 笔待付款(不计入付款订单数)
+  payOrder(state, lxCrossPay, t2);
+  const lxDay2 = createOrder(state, {
+    ...normalOrder, requestId: 'hist-lx-day2-paid',
+    items: [{ ...normalOrder.items[0], qty: 1 }],
+  }, t2);
+  payOrder(state, lxDay2, t2);
+  createOrder(state, {
+    ...normalOrder, requestId: 'hist-lx-day2-unpaid',
+    items: [{ ...normalOrder.items[0], qty: 1 }],
+  }, t2);
+
+  // 校验当日付款订单数口径与收银金额一致（按 paidBusinessDate，不含未付款订单）
+  const view1 = hqView(state, bizDate(t1));
+  assert.equal(view1.storeSummaries.find(s => s.storeId === 'longxu').paidOrderCount, 1);
+  assert.equal(view1.storeSummaries.find(s => s.storeId === 'wanxiu').paidOrderCount, 1);
+  assert.equal(view1.summary.paidOrderCount, 2);
+
+  const view2 = hqView(state, bizDate(t2));
+  const lxView2 = view2.storeSummaries.find(s => s.storeId === 'longxu');
+  assert.equal(lxView2.paidOrderCount, 2);
+  assert.equal(lxView2.orderCount, 3);
+  assert.equal(lxView2.salesFen, 3900);
+  assert.equal(lxView2.pendingFen, 4600);
+
+  // Day 3: 历史未结流水（Day 1 + Day 2）全部纳入各门店待结算金额
+  const before3 = hqView(state, bizDate(t3));
+  const lxBefore3 = before3.storeSummaries.find(s => s.storeId === 'longxu');
+  const wxBefore3 = before3.storeSummaries.find(s => s.storeId === 'wanxiu');
+  assert.equal(lxBefore3.pendingFen, 8500);
+  assert.equal(wxBefore3.pendingFen, 3200);
+  assert.equal(before3.summary.pendingFen, 11700);
+  assert.ok(Number.isInteger(lxBefore3.pendingFen) && Number.isInteger(wxBefore3.pendingFen));
+
+  // 执行 Day 3 结算：各门店实际批次净额与汇总待结算金额完全一致
+  const batches3 = settle(state, bizDate(t3), t3);
+  assert.equal(batches3.length, 2);
+  for (const storeStat of before3.storeSummaries) {
+    const batch = batches3.find(b => b.storeId === storeStat.storeId);
+    assert.ok(batch);
+    assert.equal(batch.netFen, storeStat.pendingFen);
+  }
+  assert.equal(batches3.reduce((a, b) => a + b.netFen, 0), before3.summary.pendingFen);
+
+  // 结算后当日待结算归零，已结算金额与批次一致
+  const after3 = hqView(state, bizDate(t3));
+  assert.equal(after3.summary.pendingFen, 0);
+  assert.equal(after3.summary.settledFen, 11700);
+  assert.equal(after3.storeSummaries.find(s => s.storeId === 'longxu').settledFen, 8500);
+  assert.equal(after3.storeSummaries.find(s => s.storeId === 'wanxiu').settledFen, 3200);
+});
+test('跨日退款抵扣（结算前冲销与结算后负额结转抵扣）下汇总待结算与实际结算批次一致', () => {
+  const state = emptyState();
+  // Day 1: 龙圩两笔付款 4600 + 2300
+  const o1 = createOrder(state, { ...normalOrder, requestId: 'xref-lx-o1' }, t1);
+  payOrder(state, o1, t1);
+  const o2 = createOrder(state, {
+    ...normalOrder, requestId: 'xref-lx-o2',
+    items: [{ ...normalOrder.items[0], qty: 1 }],
+  }, t1);
+  payOrder(state, o2, t1);
+
+  // Day 2 结算前：跨日退掉 o1(4600)，汇总待结算应自动抵扣为 2300
+  refundOrder(state, o1, t2);
+  const view2 = hqView(state, bizDate(t2));
+  const lxView2 = view2.storeSummaries.find(s => s.storeId === 'longxu');
+  assert.equal(lxView2.pendingFen, 2300);
+  assert.equal(lxView2.carryFen, 0);
+  const b2 = settle(state, bizDate(t2), t2);
+  assert.equal(b2.length, 1);
+  assert.equal(b2[0].netFen, lxView2.pendingFen);
+  assert.equal(b2[0].salesFen, 6900);
+  assert.equal(b2[0].refundsFen, 4600);
+
+  // Day 2 结算后：再退已结算订单 o2(2300)，同日万秀付款 3200
+  refundOrder(state, o2, t2);
+  const wx = createOrder(state, {
+    storeId: 'wanxiu', clientId: 'consumer-wanxiu', requestId: 'xref-wx-o1',
+    items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 2 }],
+  }, t2);
+  payOrder(state, wx, t2);
+
+  // Day 3: 龙圩净额为负(-2300)不打款并结转 carryFen=2300，万秀待结算 3200
+  const view3 = hqView(state, bizDate(t3));
+  const lxView3 = view3.storeSummaries.find(s => s.storeId === 'longxu');
+  const wxView3 = view3.storeSummaries.find(s => s.storeId === 'wanxiu');
+  assert.equal(lxView3.pendingFen, 0);
+  assert.equal(lxView3.carryFen, 2300);
+  assert.equal(wxView3.pendingFen, 3200);
+  assert.equal(view3.summary.pendingFen, 3200);
+  assert.equal(view3.summary.carryFen, 2300);
+
+  const b3 = settle(state, bizDate(t3), t3);
+  assert.deepEqual(b3.map(b => b.storeId), ['wanxiu']);
+  assert.equal(b3[0].netFen, wxView3.pendingFen);
+
+  // Day 3 龙圩新付 6900，Day 4 抵扣结转退款 2300 后待结算与实际批次均为 4600
+  const o3 = createOrder(state, {
+    ...normalOrder, requestId: 'xref-lx-o3',
+    items: [{ ...normalOrder.items[0], qty: 3 }],
+  }, t3);
+  payOrder(state, o3, t3);
+
+  const view4 = hqView(state, bizDate(t4));
+  const lxView4 = view4.storeSummaries.find(s => s.storeId === 'longxu');
+  assert.equal(lxView4.pendingFen, 4600);
+  assert.equal(lxView4.carryFen, 0);
+  const b4 = settle(state, bizDate(t4), t4);
+  assert.equal(b4.length, 1);
+  assert.equal(b4[0].storeId, 'longxu');
+  assert.equal(b4[0].netFen, lxView4.pendingFen);
+  assert.equal(b4[0].salesFen, 6900);
+  assert.equal(b4[0].refundsFen, 2300);
+  assert.equal(b2[0].netFen, 2300);
 });
 test('走真实 HTTP 入口完成点单、POS、后厨、采购、首页配置、次日模拟批次和退款', async () => {
   let now = t1;

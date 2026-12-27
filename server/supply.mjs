@@ -1,31 +1,32 @@
 import {randomUUID} from 'node:crypto';
-import {createProcurement,stores,supplies,bizDate,offsetDate,storeById,requireThat,shortText} from './model.mjs';
+import {catalog as defaultCatalog} from './catalog.mjs';
+import {createProcurement,bizDate,offsetDate,storeById,requireThat,shortText} from './model.mjs';
 
 const cfg={longxu:['龙圩分拨站','龙圩门店'],wanxiu:['万秀分拨站','万秀门店']};
 const access=(s)=> s.supply ??= {wallets:{},paymentEvents:[]};
 const wallet=(s,id)=> access(s).wallets[id] ??= {balanceFen:50000,entries:[]};
 const eid=()=>randomUUID();
-function supplyRoute(id){
-  storeById(id);
-  const [hub,shop]=cfg[id];
+function supplyRoute(id,catalog=defaultCatalog){
+  const store=storeById(id,catalog);
+  const [hub,shop]=cfg[id] || [store.name+'分拨站',store.name];
   return [{id:'factory',name:'河粉工厂分拣仓'},{id:id+'-hub',name:hub},{id:id+'-store',name:shop}];
 }
-export function supplyQuote(storeId,now=new Date()){
+export function supplyQuote(storeId,now=new Date(),catalog=defaultCatalog){
   const hour=Number(new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Shanghai',hour:'2-digit',hourCycle:'h23'}).format(now));
   const deliveryDate=offsetDate(bizDate(now),hour<16?1:2);
-  return {deliveryDate,plannedStart:deliveryDate+'T09:00:00+08:00',plannedEnd:deliveryDate+'T12:00:00+08:00',cutoff:'16:00',timezone:'Asia/Shanghai',nodes:supplyRoute(storeId)};
+  return {deliveryDate,plannedStart:deliveryDate+'T09:00:00+08:00',plannedEnd:deliveryDate+'T12:00:00+08:00',cutoff:'16:00',timezone:'Asia/Shanghai',nodes:supplyRoute(storeId,catalog)};
 }
-function hydrate(o,now){
-  if(!o.deliveryStatus) Object.assign(o,supplyQuote(o.storeId,new Date(o.createdAt||now)),{
-    deliveryAddress:storeById(o.storeId).address,
+function hydrate(o,now,catalog=defaultCatalog){
+  if(!o.deliveryStatus) Object.assign(o,supplyQuote(o.storeId,new Date(o.createdAt||now),catalog),{
+    deliveryAddress:storeById(o.storeId,catalog).address,
     deliveryStatus:'await_pay',paymentStatus:'unpaid',paymentMethod:null,paymentIntentId:null,events:[],receivedAt:null,deliveredAt:null,receipt:null,issue:null,issueResolution:null
   });
   return o;
 }
-function order(s,id,store,now){
+function order(s,id,store,now,catalog=defaultCatalog){
   const row=s.procurement.find(x=>x.id===id && (store==null||x.storeId===store));
   requireThat(row,'采购单不存在',404);
-  return hydrate(row,now);
+  return hydrate(row,now,catalog);
 }
 function event(o,type,now,nodeId=null,note=''){
   o.events.push({type,at:now.toISOString(),nodeId,note});
@@ -41,8 +42,8 @@ function paymentEvent(s,o,kind,now,amountFen=o.totalFen){
   access(s).paymentEvents.push({id,orderId:o.id,storeId:o.storeId,kind,method:o.paymentMethod,amountFen:kind==='refunded'?-amountFen:amountFen,at:now.toISOString()});
   return id;
 }
-function viewOrder(o,now){
-  hydrate(o,now);
+function viewOrder(o,now,catalog=defaultCatalog){
+  hydrate(o,now,catalog);
   const deadline=Date.parse(o.plannedEnd), actual=Date.parse(o.deliveredAt);
   const isFinal=Number.isFinite(actual), reference=isFinal?actual:now.getTime();
   const status=o.deliveryStatus==='cancelled'?'cancelled':o.paymentStatus==='unpaid'?'await_payment':isFinal?(actual>deadline?'late':'on_time'):(reference>deadline?'overdue':'scheduled');
@@ -50,17 +51,17 @@ function viewOrder(o,now){
   const lateMinutes=['late','overdue'].includes(status)?Math.max(1,Math.ceil((reference-deadline)/60000)):0;
   return {...o,sla:{status,transitMinutes,lateMinutes}};
 }
-export function supplyView(s,storeId=null,now=new Date()){
-  const orders=s.procurement.filter(o=>storeId==null||o.storeId===storeId).map(o=>viewOrder(o,now)).reverse();
-  return {orders,products:supplies,stores,quote:storeId==null?null:supplyQuote(storeId,now),wallet:storeId==null?null:wallet(s,storeId)};
+export function supplyView(s,storeId=null,now=new Date(),catalog=defaultCatalog){
+  const orders=s.procurement.filter(o=>storeId==null||o.storeId===storeId).map(o=>viewOrder(o,now,catalog)).reverse();
+  return {orders,products:catalog.supplies,stores:catalog.stores,quote:storeId==null?null:supplyQuote(storeId,now,catalog),wallet:storeId==null?null:wallet(s,storeId)};
 }
-export function placeSupplyOrder(s,storeId,input,now=new Date()){
-  const o=hydrate(createProcurement(s,storeId,input,now),now);
+export function placeSupplyOrder(s,storeId,input,now=new Date(),catalog=defaultCatalog){
+  const o=hydrate(createProcurement(s,storeId,input,now,catalog),now,catalog);
   if(!o.events.length) event(o,'placed',now);
   return o;
 }
-export function supplyPayment(s,storeId,orderId,input,now=new Date()){
-  const o=order(s,orderId,storeId,now), {action,intentId}=input;
+export function supplyPayment(s,storeId,orderId,input,now=new Date(),catalog=defaultCatalog){
+  const o=order(s,orderId,storeId,now,catalog), {action,intentId}=input;
   requireThat(['wallet','qr_intent','qr_confirm'].includes(action),'付款方式不支持');
   const method=action==='wallet'?'wallet':'qr';
   if(o.paymentStatus==='paid'){
@@ -73,7 +74,7 @@ export function supplyPayment(s,storeId,orderId,input,now=new Date()){
     return o;
   }
   if(action==='qr_confirm')requireThat(typeof intentId==='string' && o.paymentIntentId===intentId,'模拟扫码凭证不匹配',409);
-  const currentQuote=supplyQuote(o.storeId,now);
+  const currentQuote=supplyQuote(o.storeId,now,catalog);
   if(currentQuote.deliveryDate!==o.deliveryDate){
     o.previousDeliveryDate=o.deliveryDate;
     Object.assign(o,currentQuote);
@@ -84,8 +85,8 @@ export function supplyPayment(s,storeId,orderId,input,now=new Date()){
   event(o,'paid',now);
   return o;
 }
-export function supplyCancel(s,storeId,orderId,input={},now=new Date()){
-  const o=order(s,orderId,storeId,now), note=shortText(input.note??'',120);
+export function supplyCancel(s,storeId,orderId,input={},now=new Date(),catalog=defaultCatalog){
+  const o=order(s,orderId,storeId,now,catalog), note=shortText(input.note??'',120);
   if(o.deliveryStatus==='cancelled')return o;
   requireThat(['await_pay','await_dispatch'].includes(o.deliveryStatus),'开始备货后请联系工厂处理，不能在门店直接取消',409);
   if(o.paymentStatus==='paid'){
@@ -97,8 +98,8 @@ export function supplyCancel(s,storeId,orderId,input={},now=new Date()){
   o.deliveryStatus='cancelled';event(o,'cancelled',now,null,note);
   return o;
 }
-export function supplyDispatch(s,orderId,input,now=new Date()){
-  const o=order(s,orderId,null,now), {action,nodeId}=input;
+export function supplyDispatch(s,orderId,input,now=new Date(),catalog=defaultCatalog){
+  const o=order(s,orderId,null,now,catalog), {action,nodeId}=input;
   const note=shortText(input.note??'',120);
   if(action==='resolve_issue'){
     requireThat(o.issue && note,'需要有异常记录并填写处理说明',409);
@@ -140,8 +141,8 @@ export function supplyDispatch(s,orderId,input,now=new Date()){
   } else requireThat(false,'未知物流操作',400);
   return o;
 }
-export function supplyReceipt(s,storeId,orderId,input,now=new Date()){
-  const o=order(s,orderId,storeId,now), note=shortText(input.note??'',120);
+export function supplyReceipt(s,storeId,orderId,input,now=new Date(),catalog=defaultCatalog){
+  const o=order(s,orderId,storeId,now,catalog), note=shortText(input.note??'',120);
   requireThat(Array.isArray(input.items)&&input.items.length===o.items.length,'请填写每种商品实收数量');
   const rows=o.items.map(line=>{
     const found=input.items.filter(x=>x?.productId===line.productId);

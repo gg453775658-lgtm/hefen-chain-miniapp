@@ -138,10 +138,14 @@ function normalizeProduct(p) {
       name: t.name,
       priceFen: tFen,
       priceDisplay: fmtFen(tFen),
+      available: t.available !== false,
+      soldOut: t.available === false,
       checked: false,
     };
   });
-  const soldOut = p.available === false || (sizes.length > 0 && sizes.every(s => s.available === false));
+  const manualSoldOut = Boolean(p.manualSoldOut);
+  const ingredientSoldOut = Boolean(p.ingredientSoldOut);
+  const soldOut = manualSoldOut || p.available === false || (sizes.length > 0 && sizes.every(s => s.available === false));
   return {
     id: p.id,
     name: p.name,
@@ -152,9 +156,18 @@ function normalizeProduct(p) {
     display: fmtFen(priceFen),
     sizes,
     toppings,
+    manualSoldOut,
+    ingredientSoldOut,
     available: !soldOut,
     soldOut,
   };
+}
+
+function formatDiningLabel(diningType, tableNo) {
+  if (diningType === 'dine_in') {
+    return '堂食 · 桌号 ' + (tableNo || '未填');
+  }
+  return '自提';
 }
 
 function normalizeBanner(b) {
@@ -179,6 +192,8 @@ function normalizeLocalOrder(o) {
     }))
     : [];
   const totalDisplay = o.total != null ? String(o.total) : fmtFen(o.totalFen);
+  const diningType = o.diningType === 'dine_in' ? 'dine_in' : 'pickup';
+  const tableNo = diningType === 'dine_in' ? (o.tableNo || '') : '';
   return {
     id: o.id,
     rawId: o.id,
@@ -186,6 +201,10 @@ function normalizeLocalOrder(o) {
     shop: o.shop || '',
     status: o.status || 'local',
     statusLabel: o.statusLabel || '本机模拟订单',
+    diningType,
+    tableNo,
+    pickupNo: o.pickupNo || '',
+    diningLabel: formatDiningLabel(diningType, tableNo),
     canPay: false,
     isLocal: true,
     note: o.note || '',
@@ -264,6 +283,7 @@ Page({
     shop: 0,
     currentStore: DEFAULT_STORES[0],
     online: false,
+    storeOpen: true,
     loading: true,
     busy: false,
     stockBlocked: false,
@@ -275,6 +295,8 @@ Page({
     extras: FALLBACK_CATALOG[0].toppings,
     banner: normalizeBanner(DEFAULT_BANNER),
     cart: [],
+    diningType: 'pickup',
+    tableNo: '',
     note: '',
     orders: [],
     baseTotal: '0.00',
@@ -336,6 +358,7 @@ Page({
         shop: nextShopIdx,
         currentStore: r.store || nextStores[nextShopIdx],
         online: true,
+        storeOpen: r.isOpen !== false,
         menuStale: false,
         loading: false,
         stockKg: Number.isFinite(Number(r.stockGrams)) ? fmtKg(r.stockGrams) : '',
@@ -354,6 +377,7 @@ Page({
       this.products = null;
       this.setData({
         online: false,
+        storeOpen: true,
         menuStale: false,
         loading: false,
         stockKg: '',
@@ -368,25 +392,33 @@ Page({
     if (!this.client) return;
     try {
       const r = await request('/api/orders?clientId=' + encodeURIComponent(this.client));
-      const onlineOrders = (Array.isArray(r.orders) ? r.orders : []).map(o => ({
-        id: o.number || o.id,
-        rawId: o.id,
-        time: fmtTime(o.createdAt),
-        status: o.status,
-        statusLabel: ORDER_STATUS_TEXT[o.status] || '处理中',
-        canPay: o.status === 'pending_payment',
-        isLocal: false,
-        note: o.note || '',
-        shop: this.storeName(o.storeId),
-        total: fmtFen(o.totalFen),
-        lines: (Array.isArray(o.items) ? o.items : []).map((i, idx) => ({
-          key: idx,
-          name: i.name || i.productName || i.productId,
-          qty: i.qty,
-          options: [i.sizeName, ...(i.toppingNames || [])].filter(Boolean).join(' · '),
-          subtotalDisplay: i.totalFen != null ? fmtFen(i.totalFen) : '',
-        })),
-      }));
+      const onlineOrders = (Array.isArray(r.orders) ? r.orders : []).map(o => {
+        const diningType = o.diningType === 'dine_in' ? 'dine_in' : 'pickup';
+        const tableNo = diningType === 'dine_in' ? (o.tableNo || '') : '';
+        return {
+          id: o.number || o.id,
+          rawId: o.id,
+          time: fmtTime(o.createdAt),
+          status: o.status,
+          statusLabel: ORDER_STATUS_TEXT[o.status] || '处理中',
+          diningType,
+          tableNo,
+          pickupNo: o.pickupNo || '',
+          diningLabel: formatDiningLabel(diningType, tableNo),
+          canPay: o.status === 'pending_payment',
+          isLocal: false,
+          note: o.note || '',
+          shop: this.storeName(o.storeId),
+          total: fmtFen(o.totalFen),
+          lines: (Array.isArray(o.items) ? o.items : []).map((i, idx) => ({
+            key: idx,
+            name: i.name || i.productName || i.productId,
+            qty: i.qty,
+            options: [i.sizeName, ...(i.toppingNames || [])].filter(Boolean).join(' · '),
+            subtotalDisplay: i.totalFen != null ? fmtFen(i.totalFen) : '',
+          })),
+        };
+      });
       this.setData({ orders: [...onlineOrders, ...this.localOrders] });
     } catch (e) {
       // Keep existing orders when refresh fails
@@ -408,6 +440,7 @@ Page({
       currentStore: nextStore,
       config: null,
       cart: [],
+      tableNo: '',
       note: '',
       count: 0,
       baseTotal: '0.00',
@@ -418,6 +451,7 @@ Page({
       totalFen: 0,
       total: '0.00',
       online: false,
+      storeOpen: true,
       menuStale: false,
       stockBlocked: false,
       stockError: '',
@@ -473,6 +507,10 @@ Page({
 
   open(e) {
     if (this.data.loading || this.data.menuStale) return;
+    if (!this.data.storeOpen) {
+      wx.showToast({ title: '当前门店已打烊', icon: 'none' });
+      return;
+    }
     const list = this.products || FALLBACK_CATALOG;
     const item = list.find(x => x.id === e.currentTarget.dataset.id);
     if (!item || item.soldOut) return;
@@ -534,6 +572,11 @@ Page({
     const c = this.data.config;
     const id = e.currentTarget.dataset.id;
     if (!c || !id) return;
+    const target = this.data.extras.find(t => t.id === id);
+    if (!target || target.available === false) {
+      wx.showToast({ title: '该配菜已售罄', icon: 'none' });
+      return;
+    }
     const current = new Set(c.extraIds || []);
     if (current.has(id)) current.delete(id);
     else current.add(id);
@@ -552,9 +595,12 @@ Page({
       }
       const p = this.products.find(y => y.id === line.id);
       const s = p && p.sizes.find(sz => sz.id === line.sizeId);
-      const toppingsValid = Boolean(p) && (line.toppingIds || []).every(tid => p.toppings.some(t => t.id === tid));
+      const toppingsValid = Boolean(p) && (line.toppingIds || []).every(tid => {
+        const opt = p.toppings.find(t => t.id === tid);
+        return Boolean(opt) && opt.available !== false;
+      });
       const unavailable = !p || p.soldOut || !s || s.available === false || !toppingsValid;
-      if (p && s && toppingsValid) {
+      if (p && s && (line.toppingIds || []).every(tid => p.toppings.some(t => t.id === tid))) {
         const chosenToppings = (line.toppingIds || []).map(tid => p.toppings.find(t => t.id === tid));
         return {
           ...buildCartLine(p, s, chosenToppings, line.qty),
@@ -654,6 +700,16 @@ Page({
     this.editCart(nextCart);
   },
 
+  chooseDiningType(e) {
+    const nextType = e.currentTarget.dataset.type;
+    if (nextType !== 'dine_in' && nextType !== 'pickup') return;
+    this.setData({ diningType: nextType, stockError: '' });
+  },
+
+  onTableNoInput(e) {
+    this.setData({ tableNo: String(e.detail.value || '').slice(0, 20) });
+  },
+
   onNoteInput(e) {
     this.setData({ note: String(e.detail.value || '').slice(0, 120) });
   },
@@ -667,6 +723,22 @@ Page({
       || this.data.stockBlocked
       || this.data.stockError
     ) {
+      return;
+    }
+    if (!this.data.storeOpen) {
+      wx.showModal({
+        title: '门店已打烊',
+        content: '当前门店已打烊，暂不接单，请切换其他营业门店或稍后再来。',
+        showCancel: false,
+        confirmColor: '#C82820',
+      });
+      return;
+    }
+
+    const chosenDiningType = this.data.diningType === 'dine_in' ? 'dine_in' : 'pickup';
+    const tableNoText = chosenDiningType === 'dine_in' ? (this.data.tableNo || '').trim().slice(0, 20) : '';
+    if (chosenDiningType === 'dine_in' && !tableNoText) {
+      wx.showToast({ title: '堂食请填写桌号', icon: 'none' });
       return;
     }
 
@@ -684,6 +756,7 @@ Page({
           || this.data.busy
           || this.data.loading
           || this.data.menuStale
+          || !this.data.storeOpen
           || this.data.stockBlocked
           || this.data.stockError
         ) {
@@ -699,6 +772,8 @@ Page({
             const body = {
               storeId: currentStore.id,
               clientId: this.client,
+              diningType: chosenDiningType,
+              ...(chosenDiningType === 'dine_in' ? { tableNo: tableNoText } : {}),
               note: noteText,
               items: this.data.cart.map(i => ({
                 productId: i.id,
@@ -723,24 +798,36 @@ Page({
             });
             this.pending = null;
             this.editCart([]);
-            this.setData({ tab: 'orders', note: '', stockError: '' });
+            this.setData({ tab: 'orders', tableNo: '', note: '', stockError: '' });
             await this.loadCatalog();
-            wx.showToast({ title: '模拟订单已生成', icon: 'none' });
+            wx.showToast({
+              title: created.pickupNo ? ('取餐号 ' + created.pickupNo) : '模拟订单已生成',
+              icon: 'none',
+            });
           } catch (e) {
-            if (
-              /库存|售罄|余量|insufficient.*stock|sold.out/i.test(e.message || '')
-              || e.code === 'INSUFFICIENT_STOCK'
-            ) {
-              this.setData({ stockError: '门店余量有变，请调整购物袋数量后再试。' });
+            if (e.code === 'STORE_CLOSED') {
               await this.loadCatalog();
               wx.showModal({
-                title: '库存不足',
+                title: '门店已打烊',
+                content: e.message || '当前门店已打烊，暂不接单。',
+                showCancel: false,
+                confirmColor: '#C82820',
+              });
+            } else if (
+              e.code === 'PRODUCT_SOLD_OUT'
+              || e.code === 'INSUFFICIENT_STOCK'
+              || /库存|售罄|余量|insufficient.*stock|sold.out/i.test(e.message || '')
+            ) {
+              this.setData({ stockError: e.code === 'PRODUCT_SOLD_OUT' ? (e.message || '部分商品已售罄，请调整购物袋后再试。') : '门店余量有变，请调整购物袋数量后再试。' });
+              await this.loadCatalog();
+              wx.showModal({
+                title: e.code === 'PRODUCT_SOLD_OUT' ? '商品已售罄' : '库存不足',
                 content: e.message === '请求失败' ? this.data.stockError : e.message,
                 showCancel: false,
                 confirmColor: '#C82820',
               });
             } else {
-              wx.showToast({ title: '未完成，请重试', icon: 'none' });
+              wx.showToast({ title: e.message || '未完成，请重试', icon: 'none' });
             }
           } finally {
             this.setData({ busy: false });
@@ -749,12 +836,17 @@ Page({
         }
 
         const now = new Date();
+        const localSeq = this.localOrders.filter(o => o.shop === currentStore.name).length + 1;
+        const localPickupNo = 'A' + String(localSeq).padStart(3, '0');
         const localOrder = normalizeLocalOrder({
           id: 'D' + now.getTime(),
           time: fmtTime(now.toISOString()),
           shop: currentStore.name,
           status: 'local',
           statusLabel: '本机模拟订单',
+          diningType: chosenDiningType,
+          tableNo: tableNoText,
+          pickupNo: localPickupNo,
           note: noteText,
           totalFen: this.data.totalFen,
           total: this.data.total,
@@ -776,8 +868,8 @@ Page({
         }
         this.localOrders = nextLocalOrders;
         this.editCart([]);
-        this.setData({ orders: nextLocalOrders, note: '', tab: 'orders' });
-        wx.showToast({ title: '模拟订单已生成', icon: 'none' });
+        this.setData({ orders: nextLocalOrders, tableNo: '', note: '', tab: 'orders' });
+        wx.showToast({ title: '取餐号 ' + localPickupNo, icon: 'none' });
       },
     });
   },

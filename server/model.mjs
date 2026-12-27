@@ -1,34 +1,109 @@
 import { randomUUID } from 'node:crypto';
-import { stores, products, supplies, defaultBanner } from './catalog.mjs';
-export {stores,products,supplies};
+import { catalog as defaultCatalog, stores, products, supplies, defaultBanner, catalogVersion } from './catalog.mjs';
+export { stores, products, supplies, defaultBanner, catalogVersion };
 const tz = 'Asia/Shanghai';
 const clone = structuredClone;
 export const bizDate = date => new Intl.DateTimeFormat('en-CA',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit'}).format(date);
 export const offsetDate = (date,n) => new Date(Date.parse(date+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 const sum = list => list.reduce((a,b)=>a+b,0);
 const id = () => randomUUID();
-export class Fault extends Error { constructor(message,status=400){super(message);this.status=status;} }
-export function requireThat(ok,message,status){if(!ok)throw new Fault(message,status);}
+export class Fault extends Error {
+  constructor(message,status=400,code=undefined){
+    super(message);
+    this.status=status;
+    if(code)this.code=code;
+  }
+}
+export function requireThat(ok,message,status,code){if(!ok)throw new Fault(message,status,code);}
 const validId = x => typeof x==='string' && /^[\w-]{8,90}$/.test(x);
 export const shortText = (x,n,empty=true) => {
   requireThat(typeof x==='string' && x.trim().length<=n && (empty || x.trim().length>0),'文字为空或超出长度');
   return x.trim();
 };
-export function storeById(id){
-  const store=stores.find(x=>x.id===id);requireThat(store,'门店不存在',404);return store;
+export function storeById(id, catalog = defaultCatalog){
+  const store=catalog.stores.find(x=>x.id===id);requireThat(store,'门店不存在',404);return store;
 }
 export function checkDate(date){
   requireThat(typeof date==='string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date+'T00:00:00Z')) && offsetDate(date,0)===date,'日期格式应为 YYYY-MM-DD');
   return date;
 }
-export const emptyState = () => ({schema:1,banner:clone(defaultBanner),orders:[],ledger:[],batches:[],procurement:[]});
+export const emptyState = (catalog = defaultCatalog) => ({schema:1,banner:clone(catalog.defaultBanner),orders:[],ledger:[],batches:[],procurement:[],storeOps:{},pickupCounters:{}});
+export function getStoreOps(state,storeId,catalog=defaultCatalog){
+  storeById(storeId,catalog);
+  state.storeOps??={};
+  const raw=state.storeOps[storeId];
+  if(!raw || typeof raw!=='object'){
+    return {storeId,isOpen:true,soldOutProductIds:[],updatedAt:null,updatedBy:null};
+  }
+  const validIds=new Set(catalog.products.map(p=>p.id));
+  const soldOutProductIds=Array.isArray(raw.soldOutProductIds)
+    ? [...new Set(raw.soldOutProductIds.filter(pid=>validIds.has(pid)))]
+    : [];
+  return {
+    storeId,
+    isOpen:raw.isOpen!==false,
+    soldOutProductIds,
+    updatedAt:raw.updatedAt || null,
+    updatedBy:raw.updatedBy || null,
+  };
+}
+export function setStoreBusinessStatus(state,storeId,input,now=new Date(),catalog=defaultCatalog,operator=null){
+  storeById(storeId,catalog);
+  requireThat(input && typeof input.isOpen==='boolean','请选择有效的营业状态（营业中或已打烊）',400);
+  const current=getStoreOps(state,storeId,catalog);
+  const nextOps={
+    isOpen:input.isOpen,
+    soldOutProductIds:current.soldOutProductIds,
+    updatedAt:now.toISOString(),
+    updatedBy:operator || current.updatedBy || null,
+  };
+  state.storeOps??={};
+  state.storeOps[storeId]=nextOps;
+  return {storeId,...nextOps};
+}
+export function setProductSoldOut(state,storeId,input,now=new Date(),catalog=defaultCatalog,operator=null){
+  storeById(storeId,catalog);
+  requireThat(input && typeof input.productId==='string' && input.productId.trim().length>0,'请选择商品',400);
+  requireThat(typeof input.soldOut==='boolean','请指定售罄状态',400);
+  const product=catalog.products.find(p=>p.id===input.productId);
+  requireThat(product,'商品不存在或已下架',404);
+  const current=getStoreOps(state,storeId,catalog);
+  const set=new Set(current.soldOutProductIds);
+  if(input.soldOut)set.add(product.id);
+  else set.delete(product.id);
+  const nextOps={
+    isOpen:current.isOpen,
+    soldOutProductIds:[...set],
+    updatedAt:now.toISOString(),
+    updatedBy:operator || current.updatedBy || null,
+  };
+  state.storeOps??={};
+  state.storeOps[storeId]=nextOps;
+  return {storeId,productId:product.id,soldOut:input.soldOut,...nextOps};
+}
+function nextPickupNo(state,storeId,day){
+  state.pickupCounters??={};
+  const key=storeId+':'+day;
+  if(!Number.isInteger(state.pickupCounters[key]) || state.pickupCounters[key]<0){
+    let maxSeq=0;
+    for(const o of state.orders){
+      if(o.storeId===storeId && o.businessDate===day && typeof o.pickupNo==='string'){
+        const m=o.pickupNo.match(/^A(\d+)$/);
+        if(m)maxSeq=Math.max(maxSeq,Number(m[1]));
+      }
+    }
+    state.pickupCounters[key]=maxSeq;
+  }
+  state.pickupCounters[key]+=1;
+  return 'A'+String(state.pickupCounters[key]).padStart(3,'0');
+}
 const itemQty = (qty,max) => {requireThat(Number.isInteger(qty) && qty>=1 && qty<=max,'数量不在允许范围内');return qty;};
-function orderItems(items) {
+function orderItems(items, catalog = defaultCatalog) {
   requireThat(Array.isArray(items) && items.length>=1 && items.length<=25,'请选择 1–25 个商品规格');
   return items.map(row=>{
     requireThat(row && typeof row==='object','请选择商品');
     const {productId,sizeId,toppingIds=[],qty}=row;
-    const p=products.find(p=>p.id===productId);
+    const p=catalog.products.find(p=>p.id===productId);
     requireThat(p,'商品不存在或已下架');
     const s=p.sizes.find(s=>s.id===sizeId);
     requireThat(s,'请选择正确的份量');
@@ -46,18 +121,43 @@ function addLedger(state,order,type,now){
   state.ledger.push(row);
   return row;
 }
-export function createOrder(state,body,now=new Date()){
-  const {storeId,clientId,requestId,channel='mini',note=''}=body;
-  storeById(storeId);
+export function createOrder(state,body,now=new Date(),catalog=defaultCatalog){
+  const {storeId,clientId,requestId,channel='mini',note='',diningType='pickup',tableNo}=body;
+  storeById(storeId,catalog);
   requireThat(validId(clientId) && validId(requestId),'客户端或请求编号无效');
   requireThat(channel==='mini' || channel==='pos','订单渠道不支持');
-  const items=orderItems(body.items), noteText=shortText(note,120);
+  requireThat(diningType==='dine_in' || diningType==='pickup','就餐方式仅支持堂食或自提');
+  let normalizedTableNo=null;
+  if(diningType==='dine_in'){
+    requireThat(typeof tableNo==='string' && tableNo.trim().length>=1 && tableNo.trim().length<=20,'堂食请填写桌号（1–20 字）');
+    normalizedTableNo=tableNo.trim();
+  }else if(tableNo!==undefined && tableNo!==null && tableNo!==''){
+    requireThat(typeof tableNo==='string' && tableNo.trim().length<=20,'桌号格式无效');
+    normalizedTableNo=null;
+  }
+  const items=orderItems(body.items,catalog), noteText=shortText(note,120);
   const existing=state.orders.find(o=>o.clientId===clientId && o.requestId===requestId);
   if(existing) {
-    requireThat(existing.storeId===storeId && existing.channel===channel && existing.note===noteText && JSON.stringify(existing.items)===JSON.stringify(items),'请求编号已使用，请刷新重试',409);
+    requireThat(
+      existing.storeId===storeId
+      && existing.channel===channel
+      && (existing.diningType || 'pickup')===diningType
+      && (existing.tableNo ?? null)===normalizedTableNo
+      && existing.note===noteText
+      && JSON.stringify(existing.items)===JSON.stringify(items),
+      '请求编号已使用，请刷新重试',
+      409
+    );
     return existing;
   }
-  const order={id:id(),number:orderNumber('HF',bizDate(now),state.orders.length+1),storeId,clientId,requestId,status:'pending_payment',channel,totalFen:sum(items.map(i=>i.totalFen)),items,note:noteText,...stamp(now)};
+  const ops=getStoreOps(state,storeId,catalog);
+  requireThat(ops.isOpen,'当前门店已打烊，暂不接单',409,'STORE_CLOSED');
+  const soldOutSet=new Set(ops.soldOutProductIds);
+  const blockedItem=items.find(i=>soldOutSet.has(i.productId));
+  requireThat(!blockedItem,blockedItem?('商品「'+blockedItem.name+'」已售罄，暂不可下单'):'商品已售罄',409,'PRODUCT_SOLD_OUT');
+  const day=bizDate(now);
+  const pickupNo=nextPickupNo(state,storeId,day);
+  const order={id:id(),number:orderNumber('HF',day,state.orders.length+1),storeId,clientId,requestId,status:'pending_payment',channel,diningType,tableNo:normalizedTableNo,pickupNo,totalFen:sum(items.map(i=>i.totalFen)),items,note:noteText,...stamp(now)};
   state.orders.push(order);
   return order;
 }
@@ -81,13 +181,13 @@ export function changeStatus(order,status,now=new Date()){
   order.status=status;order.updatedAt=now.toISOString();
   return order;
 }
-export function createProcurement(state,storeId,body,now=new Date()){
-  storeById(storeId);
+export function createProcurement(state,storeId,body,now=new Date(),catalog=defaultCatalog){
+  storeById(storeId,catalog);
   requireThat(validId(body.requestId),'请求编号无效');
-  requireThat(Array.isArray(body.items) && body.items.length>=1 && body.items.length<=supplies.length,'请选择采购商品');
+  requireThat(Array.isArray(body.items) && body.items.length>=1 && body.items.length<=catalog.supplies.length,'请选择采购商品');
   requireThat(body.items.every(x=>x && typeof x==='object') && new Set(body.items.map(x=>x.productId)).size===body.items.length,'采购商品重复或无效');
   const items=body.items.map(({productId,qty})=>{
-    const p=supplies.find(x=>x.id===productId);
+    const p=catalog.supplies.find(x=>x.id===productId);
     requireThat(p,'采购商品不存在');
     const quantity=itemQty(qty,99);
     requireThat(quantity>=p.minimum,'未达最低采购量');
@@ -113,23 +213,29 @@ function isEligible(state,row,date){
   // A later refund enters the following eligible batch, never edits settled history.
   return row.businessDate<date;
 }
-export function settle(state,date,now=new Date()){
+function storeSettlementScope(state,storeId,date){
+  const prior=state.batches.find(b=>b.storeId===storeId && b.date===date) || null;
+  if(prior){
+    return {prior,entries:[],salesFen:0,refundsFen:0,netFen:0,pendingFen:0,carryFen:0,settledFen:prior.netFen};
+  }
+  const entries=state.ledger.filter(r=>r.storeId===storeId && isEligible(state,r,date));
+  const salesFen=sum(entries.filter(x=>x.type==='sale').map(x=>x.amountFen));
+  const refundsFen=-sum(entries.filter(x=>x.type==='refund').map(x=>x.amountFen)) || 0;
+  const netFen=salesFen-refundsFen;
+  return {prior:null,entries,salesFen,refundsFen,netFen,pendingFen:Math.max(0,netFen),carryFen:Math.max(0,-netFen),settledFen:0};
+}
+export function settle(state,date,now=new Date(),catalog=defaultCatalog){
   checkDate(date);
   requireThat(date===bizDate(now),'模拟结算只允许执行北京时间今日，历史日期仅供查看',409);
   const batches=[];
-  for(const store of stores) {
-    const prior=state.batches.find(b=>b.storeId===store.id && b.date===date);
-    if(prior){batches.push(prior);continue;}
-    const entries=state.ledger.filter(r=>r.storeId===store.id && isEligible(state,r,date));
-    if(!entries.length)continue;
-    const salesFen=sum(entries.filter(x=>x.type==='sale').map(x=>x.amountFen));
-    const refundsFen=-sum(entries.filter(x=>x.type==='refund').map(x=>x.amountFen)) || 0;
-    const netFen=salesFen-refundsFen;
-    if(netFen<0)continue;
-    const firstDate=entries.map(x=>x.businessDate).sort()[0];
-    const batch={id:id(),storeId:store.id,date,businessDate:firstDate,salesFen,refundsFen,feeFen:0,netFen,status:'simulated',entries:entries.map(e=>e.id),createdAt:now.toISOString()};
+  for(const store of catalog.stores) {
+    const scope=storeSettlementScope(state,store.id,date);
+    if(scope.prior){batches.push(scope.prior);continue;}
+    if(!scope.entries.length || scope.netFen<0)continue;
+    const firstDate=scope.entries.map(x=>x.businessDate).sort()[0];
+    const batch={id:id(),storeId:store.id,date,businessDate:firstDate,salesFen:scope.salesFen,refundsFen:scope.refundsFen,feeFen:0,netFen:scope.netFen,status:'simulated',entries:scope.entries.map(e=>e.id),createdAt:now.toISOString()};
     state.batches.push(batch);
-    for(const e of entries)e.allocatedBatchId=batch.id;
+    for(const e of scope.entries)e.allocatedBatchId=batch.id;
     batches.push(batch);
   }
   return batches;
@@ -139,23 +245,69 @@ export function updateBanner(state,input){
   const banner={kicker:shortText(input.kicker,24),title:shortText(input.title,32,false),subtitle:shortText(input.subtitle,70),cta:shortText(input.cta,16,false),active:input.active};
   state.banner=banner; return banner;
 }
-export function hqView(state,date){
+export function hqView(state,date,catalog=defaultCatalog){
   checkDate(date);
+  const orders=state.orders.filter(x=>x.businessDate===date || x.paidBusinessDate===date);
   const ledger=state.ledger.filter(x=>x.businessDate===date), batches=state.batches.filter(x=>x.date===date);
   const salesFen=sum(ledger.filter(x=>x.type==='sale').map(x=>x.amountFen));
   const refundsFen=-sum(ledger.filter(x=>x.type==='refund').map(x=>x.amountFen)) || 0;
-  const pending=state.ledger.filter(row=>isEligible(state,row,date));
-  const netByStore=stores.map(store=>sum(pending.filter(x=>x.storeId===store.id).map(x=>x.amountFen)));
-  return {date,nextDate:offsetDate(date,1),stores,banner:state.banner,orders:state.orders.filter(x=>x.businessDate===date || x.paidBusinessDate===date),ledger,batches,procurement:state.procurement.filter(x=>x.businessDate===date),summary:{salesFen,refundsFen,netSalesFen:salesFen-refundsFen,pendingFen:sum(netByStore.map(v=>Math.max(0,v))),carryFen:sum(netByStore.map(v=>Math.max(0,-v))),settledFen:sum(batches.map(b=>b.netFen))}};
+  const paidOrderCount=orders.filter(x=>x.paidBusinessDate===date).length;
+  const storeSummaries=catalog.stores.map(store=>{
+    const storeOrders=orders.filter(x=>x.storeId===store.id);
+    const storeLedger=ledger.filter(x=>x.storeId===store.id);
+    const storeSalesFen=sum(storeLedger.filter(x=>x.type==='sale').map(x=>x.amountFen));
+    const storeRefundsFen=-sum(storeLedger.filter(x=>x.type==='refund').map(x=>x.amountFen)) || 0;
+    const scope=storeSettlementScope(state,store.id,date);
+    return {
+      storeId:store.id,
+      paidOrderCount:storeOrders.filter(x=>x.paidBusinessDate===date).length,
+      orderCount:storeOrders.length,
+      salesFen:storeSalesFen,
+      refundsFen:storeRefundsFen,
+      netSalesFen:storeSalesFen-storeRefundsFen,
+      pendingFen:scope.pendingFen,
+      carryFen:scope.carryFen,
+      settledFen:scope.settledFen,
+      eligibleEntryCount:scope.entries.length,
+    };
+  });
+  return {
+    date,
+    nextDate:offsetDate(date,1),
+    configVersion:catalog.version,
+    stores:catalog.stores,
+    banner:state.banner,
+    orders,
+    ledger,
+    batches,
+    procurement:state.procurement.filter(x=>x.businessDate===date),
+    storeSummaries,
+    summary:{
+      paidOrderCount,
+      salesFen,
+      refundsFen,
+      netSalesFen:salesFen-refundsFen,
+      pendingFen:sum(storeSummaries.map(x=>x.pendingFen)),
+      carryFen:sum(storeSummaries.map(x=>x.carryFen)),
+      settledFen:sum(batches.map(b=>b.netFen)),
+    },
+  };
 }
-export function seedState(now=new Date()){
-  const state=emptyState();
+export function seedState(now=new Date(),catalog=defaultCatalog){
+  const state=emptyState(catalog);
   const yesterday=offsetDate(bizDate(now),-1);
   const seedAt=new Date(yesterday+'T04:00:00Z');
-  for(const [i,store] of stores.entries()){
-    const order=createOrder(state,{storeId:store.id,clientId:'demo-seed-'+store.id,requestId:'demo-seed-order-'+store.id,items:[{productId:i?'tomato-pho':'beef-pho',sizeId:'regular',toppingIds:['egg'],qty:i?3:2}]},seedAt);
+  for(const [i,store] of catalog.stores.entries()){
+    const preferredProductId=i?'tomato-pho':'beef-pho';
+    const product=catalog.products.find(p=>p.id===preferredProductId) || catalog.products[i%catalog.products.length];
+    const size=product.sizes.find(s=>s.id==='regular') || product.sizes[0];
+    const toppingIds=product.toppings.some(t=>t.id==='egg')?['egg']:[];
+    const order=createOrder(state,{storeId:store.id,clientId:'demo-seed-'+store.id,requestId:'demo-seed-order-'+store.id,items:[{productId:product.id,sizeId:size.id,toppingIds,qty:i?3:2}]},seedAt,catalog);
     payOrder(state,order,seedAt); order.status='completed';
-    if(i===0)createProcurement(state,store.id,{requestId:'demo-seed-procurement',items:[{productId:'rice-pho',qty:2}]},seedAt);
+    if(i===0){
+      const supply=catalog.supplies.find(s=>s.id==='rice-pho') || catalog.supplies[0];
+      createProcurement(state,store.id,{requestId:'demo-seed-procurement',items:[{productId:supply.id,qty:Math.max(2,supply.minimum)}]},seedAt,catalog);
+    }
   }
   return state;
 }
