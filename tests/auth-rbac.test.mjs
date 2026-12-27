@@ -132,7 +132,7 @@ test('越权校验：无令牌/旧x-demo-role/顾客令牌/门店令牌跨权与
     assert.equal((await call('/api/hq', undefined, h)).status, 403);
   }
 
-  // 6. 顾客只能查自己 clientId 的订单，不能查他人也不能代付他人订单
+  // 6. 顾客端按 clientId 过滤匹配订单（仅验证不同 clientId 的过滤匹配，不代表真实身份隔离）
   const ownList = await call('/api/orders?clientId=client-alpha-001');
   assert.equal(ownList.status, 200);
   assert.equal(ownList.data.orders.length, 1);
@@ -339,7 +339,6 @@ test('P0-01 门店账号绑定：按店独立配置与映射、龙圩登万秀40
 test('P0-02 付款越权与渠道绕过：按角色判权、门店以mini渠道跨店下单403、拒绝后订单/库存/流水不变', async t => {
   const env = {
     DEMO_MODE: '1',
-    HQ_STORES: 'longxu',
   };
   const { call } = await startServer(t, { initial: '2026-12-16T04:00:00Z', env });
 
@@ -420,13 +419,11 @@ test('P0-02 付款越权与渠道绕过：按角色判权、门店以mini渠道�
   assert.equal((await call('/api/orders/' + lxMini.id + '/pay', { clientId: 'cust-a-0001' }, wxAuth)).status, 403);
   // 3) 万秀门店不能代付龙圩 pos 订单
   assert.equal((await call('/api/orders/' + lxPos.id + '/pay', {}, wxAuth)).status, 403);
-  // 4) 仅授权龙圩的总部不能代付未授权的万秀订单（即使携带顾客 B 的 clientId 也 403）
-  assert.equal((await call('/api/orders/' + wxMini.id + '/pay', { clientId: 'cust-b-0002' }, hqAuth)).status, 403);
-  // 5) 顾客 B 不能代付顾客 A 的 mini 订单
+  // 4) 不同 clientId 不能代付他人 mini 订单（仅验证 clientId 匹配，不代表真实身份隔离）
   assert.equal((await call('/api/orders/' + lxMini.id + '/pay', { clientId: 'cust-b-0002' })).status, 403);
-  // 6) 顾客 A 不能支付 POS 订单（即使 clientId 相同也 403）
+  // 5) 顾客端不能支付 POS 订单（即使 clientId 相同也 403）
   assert.equal((await call('/api/orders/' + lxPos.id + '/pay', { clientId: 'cust-a-0001' })).status, 403);
-  // 7) 已认证万秀门店不得改 channel='mini' 或省略 channel 绕过门店归属建龙圩订单（403）
+  // 6) 已认证万秀门店不得改 channel='mini' 或省略 channel 绕过门店归属建龙圩订单（403）
   assert.equal((await call('/api/orders', {
     storeId: 'longxu',
     clientId: 'bypass-attempt-01',
@@ -440,14 +437,7 @@ test('P0-02 付款越权与渠道绕过：按角色判权、门店以mini渠道�
     requestId: 'bypass-default-02',
     items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
   }, wxAuth)).status, 403);
-  // 8) 未授权万秀的总部也不能以 mini 渠道建万秀订单（403）；配送员不能以 mini 渠道建单（403）
-  assert.equal((await call('/api/orders', {
-    storeId: 'wanxiu',
-    clientId: 'hq-unauth-01',
-    requestId: 'hq-unauth-mini-01',
-    channel: 'mini',
-    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
-  }, hqAuth)).status, 403);
+  // 7) 配送员不能以 mini 渠道建单（403）
   assert.equal((await call('/api/orders', {
     storeId: 'longxu',
     clientId: 'courier-attempt-01',
@@ -460,13 +450,100 @@ test('P0-02 付款越权与渠道绕过：按角色判权、门店以mini渠道�
   const after = await snap();
   assert.deepEqual(after, before);
 
-  // 正向验证：龙圩门店付龙圩 POS、授权龙圩的总部付龙圩 mini、顾客 B 付本人万秀 mini 均成功
+  // 正向验证：龙圩门店付龙圩 POS、总部（全门店管理员）付龙圩 mini、顾客携带匹配 clientId 付万秀 mini 均成功
   assert.equal((await call('/api/orders/' + lxPos.id + '/pay', {}, lxAuth)).status, 200);
   assert.equal((await call('/api/orders/' + lxMini.id + '/pay', {}, hqAuth)).status, 200);
   assert.equal((await call('/api/orders/' + wxMini.id + '/pay', { clientId: 'cust-b-0002' })).status, 200);
 });
 
-test('P1-01 顾客查单仅返回mini渠道且禁止查POS，顾客A/B订单与付款完全隔离，README注明v0.6', async t => {
+test('P0-03 总部明确为全门店管理员（已移除HQ_STORES），保留门店严格归属隔离与角色隔离', async t => {
+  // 即便环境仍残留 HQ_STORES=longxu，也不再生效；总部统一为全门店管理员（区域分级授权留待 v0.6 RBAC）
+  const { call } = await startServer(t, {
+    initial: '2026-12-16T04:00:00Z',
+    env: { DEMO_MODE: '1', HQ_STORES: 'longxu' },
+  });
+
+  const loginLx = await call('/api/auth/store/login', {
+    storeId: 'longxu',
+    username: DEMO_CREDENTIALS.stores.longxu.user,
+    password: DEMO_CREDENTIALS.stores.longxu.pass,
+  });
+  const loginWx = await call('/api/auth/store/login', {
+    storeId: 'wanxiu',
+    username: DEMO_CREDENTIALS.stores.wanxiu.user,
+    password: DEMO_CREDENTIALS.stores.wanxiu.pass,
+  });
+  const loginHq = await call('/api/auth/hq/login', {
+    username: DEMO_CREDENTIALS.hq.user,
+    password: DEMO_CREDENTIALS.hq.pass,
+  });
+  const loginLogistics = await call('/api/auth/logistics/login', {
+    username: DEMO_CREDENTIALS.logistics.user,
+    password: DEMO_CREDENTIALS.logistics.pass,
+  });
+  assert.equal(loginLx.status, 200);
+  assert.equal(loginWx.status, 200);
+  assert.equal(loginHq.status, 200);
+  assert.equal(loginLogistics.status, 200);
+  assert.equal(loginHq.data.storeIds, undefined, '总部登录响应不应再暴露 HQ_STORES 范围字段');
+
+  const lxAuth = { authorization: 'Bearer ' + loginLx.data.token };
+  const wxAuth = { authorization: 'Bearer ' + loginWx.data.token };
+  const hqAuth = { authorization: 'Bearer ' + loginHq.data.token };
+  const logisticsAuth = { authorization: 'Bearer ' + loginLogistics.data.token };
+
+  const hqMe = await call('/api/auth/me', undefined, hqAuth);
+  assert.equal(hqMe.status, 200);
+  assert.equal(hqMe.data.role, 'hq');
+  assert.equal(hqMe.data.storeIds, undefined, '总部 /api/auth/me 不应再暴露 storeIds 限制');
+
+  // 总部作为全门店管理员，可在龙圩与万秀两店均完成查询、下单、付款、改态、退款及供货/账本管理
+  const wxOrderByHq = await call('/api/orders', {
+    storeId: 'wanxiu',
+    clientId: 'hq-pos-wanxiu-01',
+    requestId: 'p003-hq-wx-01',
+    channel: 'pos',
+    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  }, hqAuth);
+  assert.equal(wxOrderByHq.status, 200);
+  assert.equal((await call('/api/orders/' + wxOrderByHq.data.id + '/pay', {}, hqAuth)).status, 200);
+  assert.equal((await call('/api/orders/' + wxOrderByHq.data.id + '/status', { status: 'preparing' }, hqAuth)).status, 200);
+  assert.equal((await call('/api/orders/' + wxOrderByHq.data.id + '/refund', {}, hqAuth)).status, 200);
+
+  const hqWxOrders = await call('/api/orders?storeId=wanxiu', undefined, hqAuth);
+  assert.equal(hqWxOrders.status, 200);
+  assert.ok(hqWxOrders.data.orders.some(o => o.id === wxOrderByHq.data.id));
+  assert.equal((await call('/api/hq?date=2026-12-16', undefined, hqAuth)).status, 200);
+  assert.equal((await call('/api/supply/overview', undefined, hqAuth)).status, 200);
+
+  // 角色隔离保留：总部禁止调用门店专属采购/付款/签收/取消接口（403）
+  const lxPo = await call('/api/procurement', {
+    requestId: 'p003-lx-po-01',
+    items: [{ productId: 'rice-pho', qty: 1 }],
+  }, lxAuth);
+  assert.equal(lxPo.status, 200);
+  assert.equal((await call('/api/procurement', undefined, hqAuth)).status, 403);
+  assert.equal((await call('/api/procurement', { requestId: 'p003-hq-po-01', items: [{ productId: 'rice-pho', qty: 1 }] }, hqAuth)).status, 403);
+  assert.equal((await call('/api/supply/orders/' + lxPo.data.id + '/pay', { action: 'wallet' }, hqAuth)).status, 403);
+  assert.equal((await call('/api/supply/orders/' + lxPo.data.id + '/cancel', {}, hqAuth)).status, 403);
+  assert.equal((await call('/api/supply/orders/' + lxPo.data.id + '/receipt', { items: [{ productId: 'rice-pho', acceptedQty: 1 }] }, hqAuth)).status, 403);
+
+  // 门店严格归属隔离与配送角色隔离均完整保留（403）
+  assert.equal((await call('/api/orders?storeId=wanxiu', undefined, lxAuth)).status, 403);
+  assert.equal((await call('/api/orders/' + wxOrderByHq.data.id + '/status', { status: 'ready' }, lxAuth)).status, 403);
+  assert.equal((await call('/api/procurement?storeId=longxu', undefined, wxAuth)).status, 403);
+  assert.equal((await call('/api/hq', undefined, lxAuth)).status, 403);
+  assert.equal((await call('/api/hq', undefined, logisticsAuth)).status, 403);
+  assert.equal((await call('/api/orders', undefined, logisticsAuth)).status, 403);
+
+  // README 已移除 HQ_STORES 说明，并明确总部为全门店管理员、区域分级授权留待 v0.6 RBAC
+  const readme = readFileSync(resolve(root, 'README.md'), 'utf8');
+  assert.doesNotMatch(readme, /HQ_STORES/);
+  assert.match(readme, /全门店管理员/);
+  assert.match(readme, /区域分级授权.*v0\.6\s*RBAC/);
+});
+
+test('P1-01 顾客查单仅返回mini渠道且禁止查POS，仅验证不同clientId过滤匹配（不代表真实身份隔离），README注明v0.6', async t => {
   const { call } = await startServer(t, { initial: '2026-12-16T04:00:00Z', env: { DEMO_MODE: '1' } });
   const lxLogin = await call('/api/auth/store/login', {
     storeId: 'longxu',
@@ -515,7 +592,7 @@ test('P1-01 顾客查单仅返回mini渠道且禁止查POS，顾客A/B订单与�
     items: [{ productId: 'mushroom-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
   })).data;
 
-  // 顾客 A 查单：只能看到自己的 mini 单，绝对看不到 POS 单（哪怕同 clientId），也看不到顾客 B 的单
+  // 传入 clientId A 查单：仅返回匹配 clientId A 的 mini 单，不返回 POS 单（哪怕同 clientId），也不返回 clientId B 的单（仅验证 clientId 过滤匹配，不代表真实身份隔离）
   const listA = await call('/api/orders?clientId=customer-A-real-01');
   assert.equal(listA.status, 200);
   assert.equal(listA.data.orders.length, 1);
@@ -530,19 +607,19 @@ test('P1-01 顾客查单仅返回mini渠道且禁止查POS，顾客A/B订单与�
   // 顾客显式查 channel=pos 返回 403
   assert.equal((await call('/api/orders?clientId=customer-A-real-01&channel=pos')).status, 403);
 
-  // 顾客 B 查单：只看到 B 自己的 mini 单
+  // 传入 clientId B 查单：仅返回匹配 clientId B 的 mini 单
   const listB = await call('/api/orders?clientId=customer-B-real-02');
   assert.equal(listB.status, 200);
   assert.equal(listB.data.orders.length, 1);
   assert.equal(listB.data.orders[0].id, orderB.id);
 
-  // 顾客 A 无法替顾客 B 付款（403），且 B 订单与流水不变
+  // 传入不匹配的 clientId（A）支付 clientId B 的订单返回 403，且订单与流水不变（仅验证 clientId 过滤匹配，不防冒用、不代表真实身份隔离）
   const ledgerBefore = (await call('/api/hq?date=2026-12-16', undefined, hqAuth)).data.ledger.length;
   assert.equal((await call('/api/orders/' + orderB.id + '/pay', { clientId: 'customer-A-real-01' })).status, 403);
   assert.equal((await call('/api/orders?clientId=customer-B-real-02')).data.orders[0].status, 'pending_payment');
   assert.equal((await call('/api/hq?date=2026-12-16', undefined, hqAuth)).data.ledger.length, ledgerBefore);
 
-  // 顾客 A 也无法通过 POS 订单 ID 付款
+  // 顾客端携带与 POS 订单相同的 clientId 也无法支付 POS 订单（403）
   assert.equal((await call('/api/orders/' + posOwnClient.id + '/pay', { clientId: 'pos-counter-001' })).status, 403);
 
   // 校验 README：明确说明 clientId 非真实身份认证、注明微信身份规划 v0.6、包含三类账号改密说明
@@ -753,7 +830,7 @@ test('P1-03 前端会话：登出失败提示未确认并清敏感数据；403�
 
   const srv = await startServer(t, {
     initial: '2026-12-16T04:00:00Z',
-    env: { DEMO_MODE: '1', SESSION_TTL_SECONDS: '60', HQ_STORES: 'longxu' },
+    env: { DEMO_MODE: '1', SESSION_TTL_SECONDS: '60' },
   });
   const [commonJs, storeJs, hqJs] = await Promise.all([
     fetch(srv.origin + '/common.js').then(r => r.text()),
@@ -761,7 +838,7 @@ test('P1-03 前端会话：登出失败提示未确认并清敏感数据；403�
     fetch(srv.origin + '/hq.js').then(r => r.text()),
   ]);
 
-  // 准备一笔万秀店已支付订单，用于触发授权龙圩的总部/门店的真实权限拒绝 403
+  // 准备一笔万秀店已支付订单，用于触发龙圩门店跨店操作的真实权限拒绝 403
   const wxOrder = (await srv.call('/api/orders', {
     storeId: 'wanxiu',
     clientId: 'cust-wx-for-403',
@@ -853,11 +930,15 @@ test('P1-03 前端会话：登出失败提示未确认并清敏感数据；403�
 
   // --- 总部端测试 ---
   let failHqLogout = false;
+  let forceHqForbidden = false;
   const hqFetchLog = [];
   const hEnv = makePortal(srv.origin, async (path, init) => {
     hqFetchLog.push(path);
     if (failHqLogout && path === '/api/auth/logout') {
       return new Response(JSON.stringify({ error: '网关超时' }), { status: 503, headers: { 'content-type': 'application/json' } });
+    }
+    if (forceHqForbidden && path === '/api/hq/settle') {
+      return new Response(JSON.stringify({ error: '当前操作权限不足' }), { status: 403, headers: { 'content-type': 'application/json' } });
     }
     return fetch(srv.origin + path, init);
   });
@@ -865,7 +946,7 @@ test('P1-03 前端会话：登出失败提示未确认并清敏感数据；403�
   vm.runInContext(hqJs, hEnv.ctx);
   await waitFor(() => /总部运营登录/.test(hEnv.screen.innerHTML));
 
-  // 登录总部（仅授权龙圩）
+  // 登录总部（全门店管理员）
   await hEnv.handlers.submit[0]({
     preventDefault() {},
     target: {
@@ -877,13 +958,15 @@ test('P1-03 前端会话：登出失败提示未确认并清敏感数据；403�
   assert.ok(hEnv.sessionStorage.getItem('hfHqSession'));
   assert.match(hEnv.screen.innerHTML, /工厂供货与配送/);
 
-  // 1) 总部端 403 但会话有效（尝试退款未授权的万秀订单）-> 校验 /auth/me(200)，留原页并提示权限拒绝
+  // 1) 总部端收到 403 但会话仍有效 -> 校验真实 /api/auth/me(200)，留原页并提示权限拒绝
+  forceHqForbidden = true;
   hqFetchLog.length = 0;
   await hEnv.handlers.click[0]({
     target: {
-      closest: () => ({ type: 'button', dataset: { refund: wxOrder.id } }),
+      closest: () => ({ id: 'settle', type: 'button', dataset: {} }),
     },
   });
+  forceHqForbidden = false;
   assert.ok(hqFetchLog.includes('/api/auth/me'), '总部端 403 时应调用 /api/auth/me');
   assert.ok(hEnv.sessionStorage.getItem('hfHqSession'), '总部权限拒绝时不得误清有效会话');
   assert.match(hEnv.screen.innerHTML, /工厂供货与配送/);

@@ -22,7 +22,7 @@
    - **顾客点单端**：`http://127.0.0.1:8787/` — 选门店 → 选河粉、规格与配菜 → 加购物袋 → 模拟付款 → 查看「我的订单」。
      - 说明：当前顾客端 `clientId` 仅为本机浏览器/设备的演示客户端标识，用于本机演示订单分流，**不是**真实身份认证（不可防冒用，亦不作为生产级身份鉴权）；顾客查单接口仅返回 `mini` 渠道订单，禁止查询线下 `pos` 订单。真实微信用户身份认证（基于微信登录态/服务端换取身份）规划在 **v0.6** 接入。
    - **门店工作台**：`http://127.0.0.1:8787/store` — 每家门店使用独立账号登录并校验授权门店（跨店或篡改 `storeId` 返回 `403` 且不签发令牌），仅可操作本店后厨订单、线下开单（POS 演示单）及工厂采购商城（模拟余额或模拟扫码付款，B2B 款不混入顾客流水）。
-   - **总部运营端**：`http://127.0.0.1:8787/hq` — 总部账号登录后查看收银账本、模拟退款、修改顾客端首页宣传横幅、执行 T+1 模拟结算，并推进工厂供货备货、发车、分拨与到店。
+   - **总部运营端**：`http://127.0.0.1:8787/hq` — 总部账号明确为**全门店管理员**（区域分级授权留待 **v0.6 RBAC**），登录后可查看全部门店收银账本、模拟退款、修改顾客端首页宣传横幅、执行 T+1 模拟结算，并推进工厂供货备货、发车、分拨与到店。
 4. 总部「工厂供货与配送」按备货、发车、分拨站、到店推进；门店实收签字后才入库。用[采购配送五分钟验收](docs/supply-operations.md#五分钟验收路径)测短少冲销和顾客端恢复可售。
 
 ## 三类账号改密、演示模式门禁与会话安全说明
@@ -42,7 +42,7 @@
 | 顾客端 | `/` | 无需登录（`clientId` 仅作本机演示标识，**非真实身份认证**；真实微信身份见 **v0.6**） | — |
 | 门店账号（梧州龙圩店） | `/store` / `POST /api/auth/store/login` | `STORE_LONGXU_USER` / `STORE_LONGXU_PASS`（或 `STORE_ACCOUNTS` JSON 映射） | `store-longxu-demo` / `store-longxu-demo-pass` |
 | 门店账号（梧州万秀店） | `/store` / `POST /api/auth/store/login` | `STORE_WANXIU_USER` / `STORE_WANXIU_PASS`（或 `STORE_ACCOUNTS` JSON 映射） | `store-wanxiu-demo` / `store-wanxiu-demo-pass` |
-| 总部账号 | `/hq` / `POST /api/auth/hq/login` | `HQ_USER` / `HQ_PASS`（可选 `HQ_STORES=longxu,wanxiu` 限制总部授权门店） | `hq-demo` / `hq-demo-pass` |
+| 总部账号（全门店管理员） | `/hq` / `POST /api/auth/hq/login` | `HQ_USER` / `HQ_PASS`（全门店管理员权限；区域分级授权留待 **v0.6 RBAC**） | `hq-demo` / `hq-demo-pass` |
 | 配送账号 | `POST /api/auth/logistics/login` | `LOGISTICS_USER` / `LOGISTICS_PASS`（可设 `DISABLE_LOGISTICS_LOGIN=1` 禁用入口） | `logistics-demo` / `logistics-demo-pass` |
 
 - `STORE_ACCOUNTS` 服务端映射示例（支持按门店对象映射或账号数组映射）：

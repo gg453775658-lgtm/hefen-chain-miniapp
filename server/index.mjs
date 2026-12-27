@@ -63,9 +63,10 @@ async function requestBody(req) {
   catch { throw new Fault('请求 JSON 无效', 400); }
   requireThat(data !== null && typeof data === 'object' && !Array.isArray(data), '请求必须是 JSON 对象'); return data;
 }
+// 总部当前明确为全门店管理员（区域分级授权留待 v0.6 RBAC）；门店严格限定归属本店。
 function canOperate(who, storeId) {
   if (who.role === 'store') return who.storeId === storeId;
-  if (who.role === 'hq') return Array.isArray(who.storeIds) && who.storeIds.includes(storeId);
+  if (who.role === 'hq') return true;
   return false;
 }
 function requireOperator(who, storeId) { requireThat(canOperate(who, storeId), '不能操作此门店的订单', 403); }
@@ -142,7 +143,6 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         }
         const list = state.orders.filter(x => {
           if (who.role === 'customer' && x.channel !== 'mini') return false;
-          if (who.role === 'hq' && !canOperate(who, x.storeId)) return false;
           if (storeId && x.storeId !== storeId) return false;
           if (clientId && x.clientId !== clientId) return false;
           if (channel && x.channel !== channel) return false;
@@ -176,11 +176,11 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         requireThat(who.role !== 'logistics', '配送角色不能创建门店订单', 403);
         if (who.role === 'store') {
           requireThat(typeof body.storeId === 'string' && body.storeId === who.storeId, '已登录门店账号只能操作本店订单', 403);
-        } else if (who.role === 'hq') {
-          requireThat(typeof body.storeId === 'string' && canOperate(who, body.storeId), '总部账号无权在该门店下单', 403);
-        } else {
+        } else if (who.role === 'customer') {
           requireThat(body.channel !== 'pos', '线下开单仅供已登录门店或总部使用', 403);
           requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
+        } else if (who.role !== 'hq') {
+          throw new Fault('无权创建门店订单', 403);
         }
         result = createOrder(next, body, clock);
         reserveRetail(next, result, clock);
@@ -225,9 +225,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
             requireThat(ownMini, '顾客仅可支付本人的点单渠道订单', 403);
           } else if (who.role === 'store') {
             requireThat(order.storeId === who.storeId, '门店账号仅可操作本店订单付款', 403);
-          } else if (who.role === 'hq') {
-            requireThat(canOperate(who, order.storeId), '总部账号无权操作该门店订单付款', 403);
-          } else {
+          } else if (who.role !== 'hq') {
             throw new Fault('无权操作订单付款', 403);
           }
           consumeRetail(next, order, clock);

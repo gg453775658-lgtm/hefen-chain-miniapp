@@ -70,14 +70,6 @@ export function resolveSessionTtlMs(env = process.env) {
   return DEFAULT_SESSION_TTL_SECONDS * 1000;
 }
 
-function resolveHqStores(env) {
-  const validIds = stores.map(s => s.id);
-  const raw = trimmed(env?.HQ_STORES);
-  if (!raw || raw === '*') return validIds;
-  const parsed = raw.split(',').map(s => s.trim()).filter(Boolean);
-  return [...new Set(parsed.filter(id => validIds.includes(id)))];
-}
-
 function parseStoreAccountsMapping(source) {
   let raw = source;
   if (typeof raw === 'string') {
@@ -147,7 +139,6 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
   const demoMode = isDemoMode(env);
   const ttlMs = resolveSessionTtlMs(env);
   const ttlSeconds = Math.floor(ttlMs / 1000);
-  const hqStoreIds = resolveHqStores(env);
   const logisticsDisabled = isTruthy(env?.DISABLE_LOGISTICS_LOGIN)
     || isFalsy(env?.ENABLE_LOGISTICS_LOGIN)
     || isFalsy(env?.LOGISTICS_LOGIN_ENABLED);
@@ -270,7 +261,6 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       role: session.role,
       storeId: session.storeId,
       storeName: session.storeName,
-      ...(session.role === 'hq' ? { storeIds: [...session.storeIds] } : {}),
       username: session.username,
       expiresAt: new Date(session.expiresAt).toISOString(),
       ttlSeconds,
@@ -284,9 +274,6 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     if (session.role === 'store') {
       return { role: 'store', storeId: session.storeId, username: session.username };
     }
-    if (session.role === 'hq') {
-      return { role: 'hq', storeIds: [...session.storeIds], username: session.username };
-    }
     return { role: session.role, username: session.username };
   }
 
@@ -298,7 +285,6 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       role,
       storeId: store ? store.id : null,
       storeName: store ? store.name : null,
-      storeIds: role === 'hq' ? [...hqStoreIds] : null,
       username,
       createdAt,
       expiresAt,
@@ -309,7 +295,6 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       role: record.role,
       storeId: record.storeId,
       storeName: record.storeName,
-      ...(role === 'hq' ? { storeIds: [...hqStoreIds] } : {}),
       username: record.username,
       expiresAt: new Date(expiresAt).toISOString(),
       ttlSeconds,
