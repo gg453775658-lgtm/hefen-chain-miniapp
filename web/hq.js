@@ -21,6 +21,7 @@
 
   let stores = [];
   let date = '';
+  let selectedStoreId = null;
   let busy = false;
   const intents = Object.create(null);
 
@@ -36,6 +37,7 @@
     saveSession(null);
     stores = [];
     date = '';
+    selectedStoreId = null;
     for (const k of Object.keys(intents)) delete intents[k];
     if (screen) screen.innerHTML = '';
     renderSessionBar();
@@ -67,15 +69,92 @@
       + '</div>';
   }
 
-  function hqView(h, supply) {
-    stores = rowsOf(h.stores || supply?.stores || stores);
+  function summarizeStore(store, h) {
+    const orders = rowsOf(h.orders).filter(x => x.storeId === store.id);
+    const ledger = rowsOf(h.ledger).filter(x => x.storeId === store.id);
+    const salesFen = ledger.filter(x => x.type === 'sale').reduce((a, x) => a + x.amountFen, 0);
+    const refundsFen = -ledger.filter(x => x.type === 'refund').reduce((a, x) => a + x.amountFen, 0) || 0;
+    const netSalesFen = salesFen - refundsFen;
+    const orderStatusById = new Map(orders.map(o => [o.id, o.status]));
+    const refundedIdsInLedger = new Set(ledger.filter(x => x.type === 'refund').map(x => x.orderId));
+    const unallocatedNetFen = ledger.reduce((sumFen, row) => {
+      if (row.allocatedBatchId) return sumFen;
+      if (row.type === 'sale' && orderStatusById.get(row.orderId) === 'refunded' && !refundedIdsInLedger.has(row.orderId)) {
+        return sumFen;
+      }
+      return sumFen + row.amountFen;
+    }, 0);
+    const pendingFen = Math.max(0, unallocatedNetFen);
+    return {
+      store,
+      orders,
+      ledger,
+      orderCount: orders.length,
+      salesFen,
+      refundsFen,
+      netSalesFen,
+      pendingFen
+    };
+  }
+
+  function storeSummaryCard(stat) {
+    const meta = [stat.store.kind, stat.store.address].filter(Boolean).map(E).join(' · ');
+    return '<button type="button" class="card store-summary-card" data-store-detail="' + E(stat.store.id) + '">'
+      + '<div class="store-summary-head">'
+      + '<div>'
+      + '<div class="store-summary-title">' + E(stat.store.name) + '</div>'
+      + (meta ? '<div class="small">' + meta + '</div>' : '')
+      + '</div>'
+      + '<span class="store-summary-link">查看明细 →</span>'
+      + '</div>'
+      + '<div class="store-summary-metrics">'
+      + '<div class="store-metric"><span class="small">当日订单数</span><span class="store-metric-val">' + E(stat.orderCount) + ' 单</span></div>'
+      + '<div class="store-metric"><span class="small">有效收银（元）</span><span class="store-metric-val price">' + fmt(stat.netSalesFen) + '</span></div>'
+      + '<div class="store-metric"><span class="small">模拟退款</span><span class="store-metric-val">' + fmt(stat.refundsFen) + '</span></div>'
+      + '<div class="store-metric"><span class="small">待结算金额</span><span class="store-metric-val price">' + fmt(stat.pendingFen) + '</span></div>'
+      + '</div>'
+      + '</button>';
+  }
+
+  function storeDetailView(h, stat) {
+    const meta = [stat.store.kind, stat.store.address].filter(Boolean).map(E).join(' · ');
+    return '<div class="row-between card">'
+      + '<div class="row">'
+      + '<button type="button" class="ghost" id="back-hq" data-back-hq="1">← 返回总部首页</button>'
+      + '<div>'
+      + '<h1>' + E(stat.store.name) + ' · 门店详情</h1>'
+      + '<span class="soft">' + (meta ? meta + ' · ' : '') + '对账日期 ' + E(h.date || date) + '（结算币种：人民币 RMB）</span>'
+      + '</div>'
+      + '</div>'
+      + '<label class="row" style="margin:0"><span class="soft">对账日期</span><input type="date" id="date" value="' + E(h.date || date) + '"></label>'
+      + '</div>'
+      + '<div class="grid-4 pad">'
+      + '<div class="card kpi-card"><span class="small">当日订单数</span><div class="kpi-value">' + E(stat.orderCount) + ' 单</div></div>'
+      + '<div class="card kpi-card"><span class="small">有效收银（人民币 RMB）</span><div class="kpi-value price">' + fmt(stat.netSalesFen) + '</div></div>'
+      + '<div class="card kpi-card"><span class="small">模拟退款（人民币 RMB）</span><div class="kpi-value">' + fmt(stat.refundsFen) + '</div></div>'
+      + '<div class="card kpi-card"><span class="small">待结算金额（人民币 RMB）</span><div class="kpi-value price">' + fmt(stat.pendingFen) + '</div></div>'
+      + '</div>'
+      + section('该店收银流水（账本）', stat.ledger.length
+        ? '<div class="stack">' + stat.ledger.map(x => '<div class="card row">'
+          + '<b>' + E(names(x.storeId)) + '</b>'
+          + '<span>' + O(x, 'orderNumber') + '</span>'
+          + '<span class="pill' + (x.type === 'refund' ? ' pill-accent' : '') + '">' + (x.type === 'refund' ? '模拟退款' : '模拟收款') + '</span>'
+          + '<span class="pill">' + (x.allocatedBatchId ? '已入模拟批次' : '待模拟结算') + '</span>'
+          + '<span class="soft">' + O(x, 'businessDate') + '</span>'
+          + '<span class="price push">' + fmt(x.amountFen) + '</span>'
+          + '</div>').join('') + '</div>'
+        : blank('该门店所选账期暂无收银流水。'), '<span class="pill">' + E(stat.store.name) + ' · 人民币 RMB</span>')
+      + section('该店订单明细', orderCards(stat.orders, 'hq', names), '<span class="pill">' + E(stat.store.name) + ' · 人民币 RMB</span>');
+  }
+
+  function hqHomeView(h, supply) {
     const b = h.banner || {};
-    const ledger = rowsOf(h.ledger);
     const batches = rowsOf(h.batches);
     const total = h.orders?.filter(x => ['paid', 'preparing', 'ready', 'completed'].includes(x.status)).reduce((a, x) => a + x.totalFen, 0) || 0;
+    const storeStats = stores.map(st => summarizeStore(st, h));
 
     return '<div class="row-between card">'
-      + '<div><h1>总部运营</h1><span class="soft">门店收银流水、T+1 模拟结算与工厂供货调度（结算币种：人民币 RMB）</span></div>'
+      + '<div><h1>总部运营</h1><span class="soft">按门店汇总收银对账、T+1 模拟结算与工厂供货调度（结算币种：人民币 RMB）</span></div>'
       + '<label class="row" style="margin:0"><span class="soft">对账日期</span><input type="date" id="date" value="' + E(h.date || date) + '"></label>'
       + '</div>'
       + '<div class="grid-4 pad">'
@@ -84,18 +163,14 @@
       + '<div class="card kpi-card"><span class="small">当日模拟退款（人民币 RMB）</span><div class="kpi-value">' + fmt(h.summary?.refundsFen || 0) + '</div></div>'
       + '<div class="card kpi-card"><span class="small">预计次日结算日（模拟）</span><div class="kpi-value">' + O(h, 'nextDate') + '</div></div>'
       + '</div>'
-      + section('各门店收银流水（账本）', ledger.length
-        ? '<div class="stack">' + ledger.map(x => '<div class="card row">'
-          + '<b>' + E(names(x.storeId)) + '</b>'
-          + '<span>' + O(x, 'orderNumber') + '</span>'
-          + '<span class="pill' + (x.type === 'refund' ? ' pill-accent' : '') + '">' + (x.type === 'refund' ? '模拟退款' : '模拟收款') + '</span>'
-          + '<span class="soft">' + O(x, 'businessDate') + '</span>'
-          + '<span class="price push">' + fmt(x.amountFen) + '</span>'
-          + '</div>').join('') + '</div>'
-        : blank('所选账期暂无收银流水。'), '<span class="pill">人民币 RMB</span>')
-      + section('订单明细', orderCards(h.orders, 'hq', names), '<span class="pill">全部门店 · 人民币 RMB</span>')
+      + section('门店汇总', storeStats.length
+        ? '<div class="grid">' + storeStats.map(storeSummaryCard).join('') + '</div>'
+        : blank('暂无门店汇总数据。'), '<span class="pill">共 ' + E(storeStats.length) + ' 家门店 · 点击查看流水与订单 · 人民币 RMB</span>')
       + section('T+1 结算演示',
-        '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>结算币种：人民币 RMB（元）。以账期处理前序营业日的模拟交易，总部流水可见不代表真实资金划拨。</span></div>'
+        '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>结算币种：人民币 RMB（元）。结算对象为对账日已付款未退款订单，模拟生成结算批次，次日（预计结算日：' + O(h, 'nextDate') + '）为预计结算日，非真实到账。</span></div>'
+        + '<div class="info-box small t1-explain"><strong>T+1 结算说明：</strong>结算对象为对账日已付款未退款订单，运行后按门店模拟生成结算批次，次日为预计结算日，非真实到账；总部流水与模拟批次可见不代表真实资金划拨。'
+        + (h.summary?.pendingFen > 0 ? ' 当前前序未结营业日待模拟结算合计：<b>' + fmt(h.summary.pendingFen) + '</b>。' : '')
+        + '</div>'
         + '<button type="button" class="primary" id="settle">运行今日模拟结算</button>'
         + '<div class="stack pad">'
         + (batches.length
@@ -118,6 +193,16 @@
         + '<label class="check-line"><input type="checkbox" name="active" ' + (b.active ? 'checked' : '') + '> <span>展示顾客端首页品牌横幅</span></label>'
         + '<div><button type="submit" class="primary">保存宣传设置</button></div>'
         + '</form>');
+  }
+
+  function hqView(h, supply) {
+    stores = rowsOf(h.stores || supply?.stores || stores);
+    if (selectedStoreId) {
+      const activeStore = stores.find(s => s.id === selectedStoreId);
+      if (activeStore) return storeDetailView(h, summarizeStore(activeStore, h));
+      selectedStoreId = null;
+    }
+    return hqHomeView(h, supply);
   }
 
   async function render() {
@@ -189,6 +274,12 @@
       });
     }
     const d = b.dataset || {};
+    if (d.storeDetail) {
+      return run(() => { selectedStoreId = d.storeDetail; });
+    }
+    if (b.id === 'back-hq' || d.backHq) {
+      return run(() => { selectedStoreId = null; });
+    }
     if (d.refund && confirm('确认执行模拟退款？本操作不产生真实资金变动。')) return run(async () => {
       await api('/orders/' + encodeURIComponent(d.refund) + '/refund', {});
       return '已完成模拟退款。';
@@ -228,7 +319,7 @@
 
   document.addEventListener('change', e => {
     const t = e.target;
-    if (t?.id === 'date' && t.value) { run(() => { date = t.value; }); }
+    if (t?.id === 'date' && t.value) return run(() => { date = t.value; });
   });
 
   document.addEventListener('submit', e => {
