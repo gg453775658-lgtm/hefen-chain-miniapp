@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {emptyState} from '../server/model.mjs';
-import {placeSupplyOrder,supplyQuote,supplyView,supplyPayment,supplyCancel,supplyDispatch,supplyReceipt} from '../server/supply.mjs';
+import {placeSupplyOrder,supplyQuote,supplyView,supplyApproval,supplyPayment,supplyCancel,supplyDispatch,supplyReceipt} from '../server/supply.mjs';
 
 const n=new Date('2026-12-16T07:00:00Z');
 const gen=(state,requestId='raw-order-001',qty=2)=>placeSupplyOrder(state,'longxu',{requestId,items:[{productId:'rice-pho',qty}]},n);
@@ -12,10 +12,13 @@ test('截单时间使用北京时间，跨日顺延且节点按店',()=>{
 });
 test('余额不可超扣、退款只返一次、另一家不可读或付',()=>{
   const s=emptyState(),too=gen(s,'raw-order-high',20);
+  assert.throws(()=>supplyPayment(s,'longxu',too.id,{action:'wallet'},n),/批准/);
+  supplyApproval(s,too.id,{action:'approve'},n);
   assert.throws(()=>supplyPayment(s,'longxu',too.id,{action:'wallet'},n),/余额不足/);
   assert.deepEqual(supplyView(s,'wanxiu',n).orders,[]);
   assert.throws(()=>supplyPayment(s,'wanxiu',too.id,{action:'wallet'},n),/不存在/);
   const o=gen(s);
+  supplyApproval(s,o.id,{action:'approve'},n);
   supplyPayment(s,'longxu',o.id,{action:'wallet'},n);
   supplyPayment(s,'longxu',o.id,{action:'wallet'},n);
   assert.equal(supplyView(s,'longxu',n).wallet.balanceFen,40400);
@@ -28,7 +31,10 @@ test('余额不可超扣、退款只返一次、另一家不可读或付',()=>{
 });
 test('扫描凭证、配送顺序、差异签收和申请重放',()=>{
   const s=emptyState(),o=gen(s);
-  assert.equal(o.status,'submitted');assert.equal(o.deliveryStatus,'await_pay');
+  assert.equal(o.status,'submitted');assert.equal(o.deliveryStatus,'await_pay');assert.equal(o.approvalStatus,'pending');
+  assert.throws(()=>supplyDispatch(s,o.id,{action:'pack'},n),/批准/);
+  assert.throws(()=>supplyPayment(s,'longxu',o.id,{action:'qr_intent'},n),/批准/);
+  supplyApproval(s,o.id,{action:'approve'},n);
   assert.throws(()=>supplyDispatch(s,o.id,{action:'pack'},n),/付款/);
   const {paymentIntentId}=supplyPayment(s,'longxu',o.id,{action:'qr_intent'},n);
   assert.throws(()=>supplyPayment(s,'longxu',o.id,{action:'qr_confirm',intentId:'wrong'},n),/凭证/);

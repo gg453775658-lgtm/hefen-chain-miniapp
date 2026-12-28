@@ -713,3 +713,59 @@
 .sheet-cta {
   min-height: 96rpx;
 }
+
+/* Store Open & Dining / Pickup Ticket */
+.pill-open {
+  background: #EAF5EE;
+  border-color: #2F7D4A;
+  color: #1F5E36;
+}
+
+.dining-field {
+  margin-bottom: 20rpx;
+}
+
+.dining-grid {
+  display: flex;
+  gap: 14rpx;
+}
+
+.dining-btn {
+  flex: 1;
+  min-height: 88rpx;
+  padding: 0 18rpx;
+  border-radius: 18rpx;
+  background: #FAF8F4;
+  border: 2rpx solid #D5CEC0;
+  color: #141414;
+  font-size: 26rpx;
+  font-weight: 700;
+}
+
+.dining-btn.selected {
+  background: #FDECEC;
+  border-color: #C82820;
+  color: #C82820;
+}
+
+.ticket-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14rpx;
+  padding: 14rpx 18rpx;
+  border-radius: 18rpx;
+  background: #F7F5F0;
+  border: 2rpx solid #E6E1D6;
+  margin-bottom: 14rpx;
+}
+
+.pickup-badge {
+  padding: 6rpx 16rpx;
+  border-radius: 12rpx;
+  background: #141414;
+  color: #FFFFFF;
+  font-size: 28rpx;
+  font-weight: 900;
+  letter-spacing: 2rpx;
+}

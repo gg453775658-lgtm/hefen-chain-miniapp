@@ -2,13 +2,23 @@ import { createServer } from 'node:http';
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadCatalog } from './catalog.mjs';
 import {
-  Fault, requireThat, stores, products, bizDate, storeById, seedState,
+  Fault, requireThat, bizDate, storeById, seedState,
   createOrder, payOrder, refundOrder, changeStatus, settle,
   hqView, updateBanner,
+  getStoreOps, setStoreBusinessStatus, setProductSoldOut,
 } from './model.mjs';
-import { supplyView, placeSupplyOrder, supplyPayment, supplyDispatch, supplyReceipt, supplyCancel } from './supply.mjs';
-import { visibleCatalog, inventoryView, reserveRetail, consumeRetail, pendingExpired, acceptProcurementStock } from './inventory.mjs';
+import {
+  supplyView, supplyPayables, placeSupplyOrder, supplyApproval,
+  supplyPayment, supplyDispatch, supplyReceipt, supplyResolveDiscrepancy, supplyCancel,
+} from './supply.mjs';
+import {
+  visibleCatalog, inventoryView, hqLowStockSummary,
+  reserveRetail, consumeRetail, restoreRetail, canRestoreRetailOnRefund,
+  migrateLegacyHolds, pendingExpired, acceptProcurementStock,
+} from './inventory.mjs';
+import { buildReportsView, exportReportCsv } from './reports.mjs';
 import { createAuth } from './auth.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,13 +42,15 @@ const staticRoutes = new Map([
 const isLoopbackIP = x => x === '127.0.0.1' || x === '::1' || x === '::ffff:127.0.0.1';
 const statusText = { 500: '演示服务发生错误' };
 
-function load(db, now) {
-  if (!db) return seedState(now);
+function load(db, now, catalog) {
+  if (!db) return seedState(now, catalog);
   let raw;
   try { raw = readFileSync(db, 'utf8'); }
-  catch (error) { if (error.code === 'ENOENT') return seedState(now); throw error; }
+  catch (error) { if (error.code === 'ENOENT') return seedState(now, catalog); throw error; }
   const state = JSON.parse(raw);
   if (state.schema !== 1) throw Error('Unsupported demo file schema');
+  // 升级兼容：将旧版未含配方字段的待付款占用迁移为完整占用，无法满足配方库存时直接失效以便重下单。
+  migrateLegacyHolds(state, now, catalog);
   return state;
 }
 function persist(db, state) {
@@ -79,9 +91,11 @@ function publicLogistics(order) {
   };
 }
 
-export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts } = {}) {
-  let state = load(db, now());
-  const auth = createAuth(env, now, { storeAccounts });
+export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog } = {}) {
+  const activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
+  const { stores, products } = activeCatalog;
+  let state = load(db, now(), activeCatalog);
+  const auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
 
   return createServer(async (req, res) => {
     try {
@@ -102,8 +116,8 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       if (pathname === '/api/health' && method === 'GET') return json(res, { mode: 'simulation', businessDate: day });
       if (pathname === '/api/stores' && method === 'GET') return json(res, { stores });
       if (pathname === '/api/catalog' && method === 'GET') {
-        const store = storeById(searchParams.get('storeId') || stores[0].id);
-        return json(res, { store, stores, banner: state.banner, ...visibleCatalog(state, store.id, products, clock) });
+        const store = storeById(searchParams.get('storeId') || stores[0].id, activeCatalog);
+        return json(res, { store, stores, banner: state.banner, ...visibleCatalog(state, store.id, products, clock, activeCatalog) });
       }
       if (pathname === '/api/auth/me' && method === 'GET') {
         const session = auth.resolveSession(req);
@@ -134,7 +148,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         requireThat(who.role !== 'logistics', '配送角色不能查看门店点单记录', 403);
         if (storeId) {
           requireOperator(who, storeId);
-          storeId = storeById(storeId).id;
+          storeId = storeById(storeId, activeCatalog).id;
         } else if (who.role === 'store') {
           storeId = who.storeId;
         } else if (who.role === 'customer') {
@@ -154,17 +168,64 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         requireThat(who.role === 'store', '采购仅供已登录门店使用', 403);
         const qStore = searchParams.get('storeId');
         if (qStore) requireThat(qStore === who.storeId, '不能查看其他门店的采购信息', 403);
-        return json(res, { ...supplyView(state, who.storeId, clock), inventory: inventoryView(state, who.storeId, clock) });
+        return json(res, { ...supplyView(state, who.storeId, clock, activeCatalog), inventory: inventoryView(state, who.storeId, clock, activeCatalog) });
+      }
+      if (pathname === '/api/store/operations' && method === 'GET') {
+        requireThat(who.role === 'store', '门店营业状态与售罄设置仅供已登录本店账号操作', 403);
+        const qStore = searchParams.get('storeId');
+        if (qStore) requireThat(qStore === who.storeId, '不能查看其他门店的营业状态或售罄设置', 403);
+        const ops = getStoreOps(state, who.storeId, activeCatalog);
+        const view = visibleCatalog(state, who.storeId, products, clock, activeCatalog);
+        const inv = inventoryView(state, who.storeId, clock, activeCatalog);
+        return json(res, { ...ops, stockGrams: view.stockGrams, products: view.products, lowStockItems: inv.lowStockItems, lowStockCount: inv.lowStockCount, ingredients: inv.ingredients });
+      }
+      if (pathname === '/api/supply/payables' && method === 'GET') {
+        requireHQ(who);
+        return json(res, supplyPayables(state, null, clock, activeCatalog));
       }
       if (pathname === '/api/supply/overview' && method === 'GET') {
         requireThat(who.role === 'hq' || who.role === 'logistics', '采购配送仅供已登录总部或配送员查看', 403);
-        const v = supplyView(state, null, clock);
+        const v = supplyView(state, null, clock, activeCatalog);
         if (who.role === 'logistics') return json(res, { stores, orders: v.orders.filter(x => ['in_transit', 'delivered'].includes(x.deliveryStatus)).map(publicLogistics) });
-        return json(res, { orders: v.orders, products: v.products, stores, inventory: stores.map(x => inventoryView(state, x.id, clock)) });
+        return json(res, {
+          orders: v.orders,
+          products: v.products,
+          stores,
+          inventory: stores.map(x => inventoryView(state, x.id, clock, activeCatalog)),
+          lowStockAlerts: hqLowStockSummary(state, clock, activeCatalog),
+          accountsPayable: v.accountsPayable,
+          discrepancies: v.discrepancies,
+        });
       }
       if (pathname === '/api/hq' && method === 'GET') {
         requireHQ(who);
-        return json(res, hqView(state, searchParams.get('date') || day));
+        return json(res, hqView(state, searchParams.get('date') || day, activeCatalog));
+      }
+      if (pathname === '/api/hq/reports' && method === 'GET') {
+        requireHQ(who);
+        const options = {
+          startDate: searchParams.get('startDate') || undefined,
+          endDate: searchParams.get('endDate') || undefined,
+          storeId: searchParams.get('storeId') || undefined,
+        };
+        return json(res, buildReportsView(state, options, clock, activeCatalog));
+      }
+      if (pathname === '/api/hq/reports/export' && method === 'GET') {
+        requireHQ(who);
+        const type = searchParams.get('type') || '';
+        const options = {
+          startDate: searchParams.get('startDate') || undefined,
+          endDate: searchParams.get('endDate') || undefined,
+          storeId: searchParams.get('storeId') || undefined,
+        };
+        const exported = exportReportCsv(state, type, options, clock, activeCatalog);
+        res.writeHead(200, {
+          'content-type': exported.contentType,
+          'content-disposition': 'attachment; filename="' + exported.filename + '"',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+        return res.end(exported.csv);
       }
 
       if (method !== 'POST') throw new Fault('找不到接口', 404);
@@ -182,33 +243,54 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         } else if (who.role !== 'hq') {
           throw new Fault('无权创建门店订单', 403);
         }
-        result = createOrder(next, body, clock);
-        reserveRetail(next, result, clock);
+        result = createOrder(next, body, clock, activeCatalog);
+        reserveRetail(next, result, clock, activeCatalog);
       } else if (pathname === '/api/procurement') {
         requireThat(who.role === 'store', '采购仅供已登录门店使用', 403);
         if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能跨店提交采购单', 403);
-        result = placeSupplyOrder(next, who.storeId, body, clock);
+        result = placeSupplyOrder(next, who.storeId, body, clock, activeCatalog);
+      } else if (pathname === '/api/store/status') {
+        requireThat(who.role === 'store', '营业状态开关仅供已登录本店账号操作', 403);
+        if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的营业状态', 403);
+        result = setStoreBusinessStatus(next, who.storeId, body, clock, activeCatalog, who.username);
+      } else if (pathname === '/api/store/sold-out') {
+        requireThat(who.role === 'store', '商品手动售罄仅供已登录本店账号操作', 403);
+        if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的商品售罄状态', 403);
+        result = setProductSoldOut(next, who.storeId, body, clock, activeCatalog, who.username);
       } else if (pathname.startsWith('/api/supply/orders/')) {
-        const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel)$/);
+        const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel|approval|discrepancy)$/);
         requireThat(match, '找不到采购接口', 404);
         const [, orderId, action] = match;
-        if (action === 'dispatch') {
+        if (action === 'approval') {
+          requireHQ(who);
+          result = supplyApproval(next, orderId, body, clock, activeCatalog, who.username);
+        } else if (action === 'discrepancy') {
+          requireHQ(who);
+          result = supplyResolveDiscrepancy(next, orderId, body, clock, activeCatalog, who.username);
+        } else if (action === 'dispatch') {
           const routeActions = ['arrive', 'deliver', 'exception'];
           requireThat(who.role === 'hq' || (who.role === 'logistics' && routeActions.includes(body.action)), '没有相应的配送操作权限', 403);
-          result = supplyDispatch(next, orderId, body, clock);
+          result = supplyDispatch(next, orderId, body, clock, activeCatalog, who.username);
           if (who.role === 'logistics') result = publicLogistics(result);
         } else {
           requireThat(who.role === 'store', '仅已登录门店可支付、取消或签收自己的采购单', 403);
-          if (action === 'pay') result = supplyPayment(next, who.storeId, orderId, body, clock);
-          else if (action === 'cancel') result = supplyCancel(next, who.storeId, orderId, body, clock);
+          if (action === 'pay') result = supplyPayment(next, who.storeId, orderId, body, clock, activeCatalog);
+          else if (action === 'cancel') result = supplyCancel(next, who.storeId, orderId, body, clock, activeCatalog);
           else {
-            result = supplyReceipt(next, who.storeId, orderId, body, clock);
-            if (result.applied) acceptProcurementStock(next, result.order, result.accepted, clock);
+            result = supplyReceipt(next, who.storeId, orderId, body, clock, activeCatalog, who.username);
+            if (result.applied) {
+              const stage = result.receiptStage || result.phase || 'initial';
+              acceptProcurementStock(next, result.order, result.accepted, clock, activeCatalog, {
+                receiptKey: result.receiptKey,
+                receiptStage: stage,
+                movementKind: stage === 'reship' ? 'supply_reship_receipt' : 'supply_receipt',
+              });
+            }
           }
         }
       } else if (pathname === '/api/hq/settle') {
         requireHQ(who);
-        result = { batches: settle(next, body.date ?? day, clock) };
+        result = { batches: settle(next, body.date ?? day, clock, activeCatalog) };
       } else if (pathname === '/api/hq/banner') {
         requireHQ(who);
         result = updateBanner(next, body);
@@ -228,14 +310,28 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           } else if (who.role !== 'hq') {
             throw new Fault('无权操作订单付款', 403);
           }
-          consumeRetail(next, order, clock);
+          // 预留规则：待付款单若已在下单时成功占用库存且未超时，即使门店后续手动售罄该商品，仍允许完成付款。
+          consumeRetail(next, order, clock, activeCatalog);
           result = payOrder(next, order, clock);
         } else {
           requireThat(who.role === 'hq' || who.role === 'store', '无权操作门店订单', 403);
           const order = next.orders.find(o => o.id === orderId);
           requireThat(order, '订单不存在', 404);
           requireOperator(who, order.storeId);
-          result = action === 'refund' ? refundOrder(next, order, clock) : changeStatus(order, body.status, clock);
+          if (action === 'refund') {
+            const wasAlreadyRefunded = order.status === 'refunded';
+            const priorStatus = wasAlreadyRefunded ? order.refundedFromStatus : order.status;
+            result = refundOrder(next, order, clock);
+            const restoredNow = restoreRetail(next, result, clock, activeCatalog, { previousStatus: priorStatus });
+            if (!wasAlreadyRefunded) {
+              result.inventoryRestored = restoredNow;
+              result.inventoryReturnReason = restoredNow
+                ? 'unmade_auto_restored'
+                : (canRestoreRetailOnRefund(result, priorStatus) ? 'no_inventory_debit' : 'prepared_no_auto_restore');
+            }
+          } else {
+            result = changeStatus(order, body.status, clock);
+          }
         }
       }
 

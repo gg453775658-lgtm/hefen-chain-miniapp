@@ -136,6 +136,8 @@ export function extractToken(req) {
 }
 
 export function createAuth(env = process.env, now = () => new Date(), options = {}) {
+  const activeCatalog = options.catalog;
+  const catalogStores = activeCatalog?.stores ?? stores;
   const demoMode = isDemoMode(env);
   const ttlMs = resolveSessionTtlMs(env);
   const ttlSeconds = Math.floor(ttlMs / 1000);
@@ -173,7 +175,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     }
   }
 
-  for (const s of stores) {
+  for (const s of catalogStores) {
     const prefix = 'STORE_' + s.id.toUpperCase();
     const user = trimmed(env?.[prefix + '_USER']);
     const pass = rawPassword(env?.[prefix + '_PASS']);
@@ -202,7 +204,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
   }
 
   if (!globalStoreConfigError && demoMode) {
-    for (const s of stores) {
+    for (const s of catalogStores) {
       if (configuredStoreIds.has(s.id)) continue;
       const demo = DEMO_CREDENTIALS.stores[s.id];
       if (demo) {
@@ -343,7 +345,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         if (!matched.storeIds.includes(requestedStoreId)) {
           throw fault('该账号无权登录所选门店', 403, 'STORE_ACCESS_DENIED');
         }
-        const store = storeById(requestedStoreId);
+        const store = storeById(requestedStoreId, activeCatalog);
         return issueToken({ role: 'store', store, username });
       }
 
@@ -352,7 +354,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       }
       const targetAccounts = storeAccounts.filter(acc => acc.storeIds.includes(requestedStoreId));
       if (targetAccounts.length === 0) {
-        const knownStore = stores.some(s => s.id === requestedStoreId);
+        const knownStore = catalogStores.some(s => s.id === requestedStoreId);
         if (knownStore) {
           throw fault('该门店未配置登录凭证且未开启演示模式（DEMO_MODE=1），登录未启用', 503, 'AUTH_NOT_CONFIGURED');
         }

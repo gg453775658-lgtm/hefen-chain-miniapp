@@ -25,6 +25,8 @@
         <view class="row-wrap">
           <text class="store-label">当前点餐门店</text>
           <text class="pill" wx:if="{{currentStore.kind}}">{{currentStore.kind}}</text>
+          <text class="pill pill-open" wx:if="{{online &amp;&amp; storeOpen}}">营业中</text>
+          <text class="sold-out-pill" wx:if="{{online &amp;&amp; !storeOpen}}">已打烊</text>
         </view>
         <text class="pill pill-accent" wx:if="{{online &amp;&amp; stockKg}}">河粉余量 {{stockKg}} kg</text>
         <text class="pill" wx:elif="{{!online &amp;&amp; !loading}}">离线演示</text>
@@ -42,6 +44,10 @@
           </view>
         </picker>
       </view>
+    </view>
+
+    <view class="stale-box" wx:if="{{!storeOpen}}">
+      <text class="stale-text">当前门店已打烊，暂不接单；请切换其他营业门店或稍后再来。</text>
     </view>
 
     <!-- 品牌横幅（来自目录接口） -->
@@ -89,7 +95,11 @@
     <view class="card compact-store-bar">
       <view class="row-between">
         <view class="grow">
-          <text class="compact-store-name">{{currentStore.name}}</text>
+          <view class="row-wrap">
+            <text class="compact-store-name">{{currentStore.name}}</text>
+            <text class="pill pill-open" wx:if="{{online &amp;&amp; storeOpen}}">营业中</text>
+            <text class="sold-out-pill" wx:if="{{online &amp;&amp; !storeOpen}}">已打烊</text>
+          </view>
           <text class="muted compact-store-meta" wx:if="{{online &amp;&amp; stockKg}}">在线库存同步 · 可售河粉 {{stockKg}} kg</text>
           <text class="muted compact-store-meta" wx:elif="{{loading}}">正在同步门店菜单与库存…</text>
           <text class="muted compact-store-meta" wx:else>离线演示降级 · 不同步收银流水</text>
@@ -100,6 +110,10 @@
           </view>
         </picker>
       </view>
+    </view>
+
+    <view class="stale-box" wx:if="{{!storeOpen}}">
+      <text class="stale-text">当前门店已打烊，暂不接单；请切换其他营业门店或稍后再来。</text>
     </view>
 
     <view class="section-head">
@@ -116,7 +130,8 @@
           <text class="pill pill-accent">{{item.badge}}</text>
           <text class="pill">{{item.category}}</text>
         </view>
-        <text class="sold-out-pill" wx:if="{{item.soldOut}}">今日售罄</text>
+        <text class="sold-out-pill" wx:if="{{item.manualSoldOut}}">手动售罄</text>
+        <text class="sold-out-pill" wx:elif="{{item.soldOut}}">今日售罄</text>
       </view>
 
       <text class="product-name">{{item.name}}</text>
@@ -128,11 +143,11 @@
           <text class="price product-price">{{item.display}}元</text>
         </view>
         <button
-          class="{{item.soldOut ? 'btn-secondary' : 'btn-primary'}} product-action"
-          disabled="{{loading || menuStale || item.soldOut}}"
+          class="{{item.soldOut || !storeOpen ? 'btn-secondary' : 'btn-primary'}} product-action"
+          disabled="{{loading || menuStale || !storeOpen || item.soldOut}}"
           data-id="{{item.id}}"
           bindtap="open"
-        >{{item.soldOut ? '今日售罄' : '选规格配菜'}}</button>
+        >{{item.manualSoldOut ? '已售罄' : (item.soldOut ? '今日售罄' : (!storeOpen ? '门店已打烊' : '选规格配菜'))}}</button>
       </view>
     </view>
 
@@ -160,8 +175,12 @@
       <button class="btn-primary empty-btn" bindtap="goMenu">去点餐</button>
     </view>
 
+    <view class="stale-box" wx:if="{{!storeOpen}}">
+      <text class="stale-text">当前门店已打烊，暂不可提交订单。</text>
+    </view>
+
     <view class="stale-box" wx:if="{{stockBlocked}}">
-      <text class="stale-text">购物袋内存在已售罄的商品或碗型，请先移除后再提交订单。</text>
+      <text class="stale-text">购物袋内存在已售罄的商品、碗型或配菜，请先移除后再提交订单。</text>
     </view>
 
     <view class="stale-box" wx:if="{{stockError}}">
@@ -221,6 +240,33 @@
         </view>
       </view>
 
+      <view class="dining-field">
+        <text class="note-label">就餐方式</text>
+        <view class="dining-grid">
+          <button
+            class="dining-btn {{diningType === 'pickup' ? 'selected' : ''}}"
+            data-type="pickup"
+            bindtap="chooseDiningType"
+          >自提（取餐号）</button>
+          <button
+            class="dining-btn {{diningType === 'dine_in' ? 'selected' : ''}}"
+            data-type="dine_in"
+            bindtap="chooseDiningType"
+          >堂食（填桌号）</button>
+        </view>
+      </view>
+
+      <view class="note-field" wx:if="{{diningType === 'dine_in'}}">
+        <text class="note-label">桌号（堂食必填）</text>
+        <input
+          class="note-input"
+          value="{{tableNo}}"
+          maxlength="20"
+          placeholder="请输入桌号，如 A08 / 8号桌"
+          bindinput="onTableNoInput"
+        />
+      </view>
+
       <view class="note-field">
         <text class="note-label">订单备注（选填）</text>
         <input
@@ -244,8 +290,8 @@
         class="btn-primary btn-full checkout-btn"
         bindtap="order"
         loading="{{busy}}"
-        disabled="{{busy || loading || menuStale || stockBlocked || stockError}}"
-      >模拟扫码付款（非真实收款） · {{total}}元</button>
+        disabled="{{busy || loading || menuStale || !storeOpen || stockBlocked || stockError}}"
+      >{{!storeOpen ? '门店已打烊，暂不可下单' : ('模拟扫码付款（非真实收款） · ' + total + '元')}}</button>
     </view>
   </view>
 
@@ -265,6 +311,11 @@
     </view>
 
     <view class="card order-card" wx:for="{{orders}}" wx:key="id" wx:for-item="order">
+      <view class="ticket-bar" wx:if="{{order.pickupNo || order.diningLabel}}">
+        <text class="pickup-badge" wx:if="{{order.pickupNo}}">取餐号 {{order.pickupNo}}</text>
+        <text class="pill {{order.diningType === 'dine_in' ? 'pill-accent' : ''}}">{{order.diningLabel}}</text>
+      </view>
+
       <view class="row-between order-head">
         <text class="order-shop">{{order.shop}}</text>
         <view class="row-wrap">
@@ -353,10 +404,11 @@
           wx:key="id"
           data-id="{{item.id}}"
           bindtap="toggleExtra"
+          disabled="{{item.available === false}}"
           class="topping-btn {{item.checked ? 'selected' : ''}}"
         >
           <view class="topping-check {{item.checked ? 'checked' : ''}}">{{item.checked ? '✓' : ''}}</view>
-          <text class="topping-name grow">{{item.name}}</text>
+          <text class="topping-name grow">{{item.name}}{{item.available === false ? ' · 已售罄' : ''}}</text>
           <text class="topping-price">+{{item.priceDisplay}}元</text>
         </button>
       </view>

@@ -3,7 +3,7 @@
   const {
     fmt, E, O, rowsOf, uuid, cnTime, createApi, diagnoseAuthError, safeStorage, section,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,
-    orderCards, inventoryView, supplyOrders
+    orderCards, formatStockQty, inventoryView, supplyOrders
   } = root.HF;
 
   const screen = document.querySelector('#screen');
@@ -30,6 +30,8 @@
   let stores = [];
   let catalog = null;
   let cart = [];
+  let diningType = 'pickup';
+  let tableNo = '';
   let proc = {};
   let procProducts = [];
   let busy = false;
@@ -48,6 +50,8 @@
     saveSession(null);
     catalog = null;
     cart = [];
+    diningType = 'pickup';
+    tableNo = '';
     proc = {};
     procProducts = [];
     posOpen = false;
@@ -131,11 +135,26 @@
     return { count, totalFen };
   }
 
+  function storePayablesCard(ap) {
+    if (!ap) return '';
+    return '<div class="card stack" data-store-ap="1">'
+      + '<div class="row-between"><b>本店采购应付概览（人民币 RMB）</b><span class="sim-tag">模拟/演示 · 仅限本店</span></div>'
+      + '<div class="grid-4">'
+      + '<div><span class="small">已批准采购总额</span><div class="kpi-value price">' + fmt(ap.totalPurchaseFen || 0) + '</div></div>'
+      + '<div><span class="small">已付（净）</span><div class="kpi-value">' + fmt(ap.paidFen || 0) + '</div></div>'
+      + '<div><span class="small">待付</span><div class="kpi-value price">' + fmt(ap.unpaidFen || 0) + '</div></div>'
+      + '<div><span class="small">签收差异金额</span><div class="kpi-value">' + fmt(ap.discrepancyFen || 0) + '</div></div>'
+      + '</div>'
+      + '<p class="small">仅计入总部已批准且未取消的采购单；待总部审批 ' + E(ap.pendingApprovalCount || 0) + ' 单（' + fmt(ap.pendingApprovalFen || 0) + '）暂不计入应付。</p>'
+      + '</div>';
+  }
+
   function procurement(p) {
     procProducts = rowsOf(p.products);
     const { count, totalFen } = calcProcTotals();
     return '<div class="stack">'
       + '<div class="grid">' + walletView(p.wallet) + quoteView(p.quote) + '</div>'
+      + storePayablesCard(p.accountsPayable)
       + inventoryView(p.inventory, names)
       + '<form id="purchase" class="stack">'
       + '<div class="grid">'
@@ -162,12 +181,12 @@
       + '<div class="proc-summary">'
       + '<div>'
       + '<div>已选采购数量：<b class="num" data-proc-count>' + count + '</b> 件 · 本次采购合计（人民币 RMB）：<b class="price" data-proc-total>' + fmt(totalFen) + '</b></div>'
-      + '<div class="small" style="margin-top:4px">提交后可选模拟余额/模拟扫码付款（非真实收款）。</div>'
+      + '<div class="small" style="margin-top:4px">提交后须经总部审批通过，方可进行模拟余额或模拟扫码付款（非真实收款）。</div>'
       + '</div>'
       + '<button type="submit" class="primary" data-proc-submit>提交门店采购单 · ' + fmt(totalFen) + '</button>'
       + '</div>'
       + '</form>'
-      + '<div class="section-head pad"><h3>本店采购记录</h3><span class="soft">点击「采购订单详情」查看配送 5 节点 · 人民币 RMB</span></div>'
+      + '<div class="section-head pad"><h3>本店采购记录</h3><span class="soft">实时展示总部审批状态、驳回原因、差异处理进度与配送 5 节点 · 人民币 RMB</span></div>'
       + supplyOrders(p.orders, 'store', names, intents)
       + '</div>';
   }
@@ -181,6 +200,103 @@
       const qty = Math.max(0, Math.min(99, Math.floor(Number(proc[x.id] || 0))));
       document.querySelectorAll('[data-proc-sub="' + x.id + '"]').forEach(el => { el.textContent = fmt(qty * x.priceFen); });
     }
+  }
+
+  function batchPanel(inv) {
+    const batches = rowsOf(inv?.batches);
+    const alerts = Array.isArray(inv?.expiringBatches)
+      ? inv.expiringBatches
+      : batches.filter(b => b.expiringSoon || b.expired);
+    if (!batches.length && !alerts.length) {
+      return '<div class="card"><span class="soft">暂无入库批次记录（模拟）。采购签收后自动生成批次号、生产日期与保质期（仅记录入库批次，暂不追踪批次消耗剩余量）。</span></div>';
+    }
+    const renderBatchRow = b => '<div class="card row-between"><div><b>' + E(b.name) + '</b> <span class="small">批次 ' + E(b.batchNo)
+      + ' · 入库记录 ' + E(b.receivedQty ?? b.qty) + ' ' + E(b.unit || '')
+      + ' · 生产 ' + E(b.productionDate) + ' · 保质期 ' + E(b.shelfLifeDays) + '天 · 到期 ' + E(b.expiryDate) + '（模拟）</span></div>'
+      + '<span class="pill ' + (b.expired ? 'pill-accent' : b.expiringSoon ? 'pill-warn' : 'pill-open') + '">'
+      + (b.expired ? '已过期' : b.expiringSoon ? '临期 ' + E(b.daysLeft) + '天' : '距到期 ' + E(b.daysLeft) + '天')
+      + '</span></div>';
+    return '<div class="stack" data-store-batches="1">'
+      + '<div class="info-box small">以下为本店采购签收的<b>入库批次记录</b>（模拟，按北京时间计算）。预警基于全部有效入库批次统计，不受最近 50 条列表截断影响；所列数量为历史入库量，不代表批次实际剩余库存。</div>'
+      + (alerts.length
+        ? '<div class="low-stock-alert stack" data-store-expiring-alerts="1" role="alert">'
+          + '<div class="row-between"><strong>临期/过期入库批次记录提醒 ' + E(alerts.length) + ' 批</strong><span class="pill pill-accent">基于全部入库批次</span></div>'
+          + alerts.map(renderBatchRow).join('')
+          + '</div>'
+        : '')
+      + (batches.length
+        ? '<div class="small">最近入库批次记录（最多展示最近 50 条）</div>' + batches.map(renderBatchRow).join('')
+        : '')
+      + '</div>';
+  }
+  function lowStockPanel(inv) {
+    const items = rowsOf(inv?.lowStockItems);
+    if (!items.length) {
+      return '<div class="card" data-store-low-stock="0">'
+        + '<span class="pill pill-open">库存正常</span> '
+        + '<span class="soft">本店鲜切河粉与配菜原料库存均高于安全阈值，暂无低库存提醒。</span>'
+        + '</div>';
+    }
+    return '<div class="low-stock-alert stack" data-store-low-stock="1" role="alert">'
+      + '<div class="row-between">'
+      + '<strong>本店共有 ' + E(items.length) + ' 项低库存预警（已低于或等于安全库存阈值）</strong>'
+      + '<span class="pill pill-accent">配菜不足时自动售罄联动</span>'
+      + '</div>'
+      + '<div class="grid">'
+      + items.map(item => '<div class="card card-low-stock row-between">'
+        + '<div>'
+        + '<b>' + E(item.name) + '</b>'
+        + '<div class="small" style="margin-top:4px">当前可用：<b>' + formatStockQty(item.availableQty, item.unit, item.itemType) + '</b>'
+        + (item.heldQty > 0 ? ' · 待付款占用 ' + formatStockQty(item.heldQty, item.unit, item.itemType) : '')
+        + ' · 安全阈值 ' + formatStockQty(item.lowStockThreshold, item.unit, item.itemType) + '</div>'
+        + '</div>'
+        + '<span class="pill ' + (item.soldOut ? 'pill-accent' : 'pill-warn') + '">' + (item.soldOut ? '已售罄' : '低库存提醒') + '</span>'
+        + '</div>').join('')
+      + '</div>'
+      + '</div>';
+  }
+
+  function storeOpsPanel(cat) {
+    const isOpen = cat?.isOpen !== false;
+    const items = rowsOf(cat?.products);
+    return '<div class="stack">'
+      + '<div class="card row-between ops-bar">'
+      + '<div class="stack" style="gap:4px">'
+      + '<div class="row">'
+      + '<strong>门店营业状态</strong>'
+      + (isOpen ? '<span class="pill pill-open">营业中</span>' : '<span class="pill pill-accent">已打烊</span>')
+      + '</div>'
+      + '<span class="small">打烊后顾客端显示已打烊并由服务端强制拦截下单；仅当前已登录本店账号可切换。</span>'
+      + '</div>'
+      + '<button type="button" class="' + (isOpen ? 'danger' : 'primary') + '" data-store-open="' + (isOpen ? 'false' : 'true') + '">'
+      + (isOpen ? '暂停营业（打烊）' : '恢复营业')
+      + '</button>'
+      + '</div>'
+      + '<div class="grid">'
+      + items.map(p => {
+        const manual = Boolean(p.manualSoldOut);
+        const stockEmpty = !manual && p.available === false;
+        const soldOutToppings = rowsOf(p.toppings).filter(t => t.available === false).map(t => t.name);
+        return '<div class="card row-between ops-product-row">'
+          + '<div>'
+          + '<b>' + O(p, 'name') + '</b>'
+          + '<div class="row" style="margin-top:4px">'
+          + '<span class="small">' + fmt(p.priceFen) + '</span>'
+          + (manual
+            ? '<span class="pill pill-accent">手动售罄</span>'
+            : (p.ingredientSoldOut
+              ? '<span class="pill pill-accent">配菜/原料不足</span>'
+              : (stockEmpty ? '<span class="pill">原料不足</span>' : '<span class="pill pill-open">在售</span>')))
+          + (soldOutToppings.length ? '<span class="small">售罄配菜：' + E(soldOutToppings.join('、')) + '</span>' : '')
+          + '</div>'
+          + '</div>'
+          + '<button type="button" class="' + (manual ? 'primary' : 'danger') + '" data-soldout-product="' + O(p, 'id') + '" data-soldout-next="' + (manual ? 'false' : 'true') + '">'
+          + (manual ? '恢复售卖' : '标记售罄')
+          + '</button>'
+          + '</div>';
+      }).join('')
+      + '</div>'
+      + '</div>';
   }
 
   async function render() {
@@ -213,10 +329,12 @@
       api('/orders?storeId=' + encodeURIComponent(storeId)),
       api('/procurement')
     ]);
+    const storeClosed = catalog.isOpen === false;
     screen.innerHTML = '<div class="card store-bar">'
       + '<div class="store-bar-left">'
       + '<h1>' + O(catalog.store, 'name') + ' · 工作台</h1>'
       + '<span class="pill">' + O(catalog.store, 'kind') + '</span>'
+      + (storeClosed ? '<span class="pill pill-accent">已打烊</span>' : '<span class="pill pill-open">营业中</span>')
       + '<span class="soft">' + O(catalog.store, 'address') + '</span>'
       + '</div>'
       + '<div class="row">'
@@ -224,11 +342,14 @@
       + '<span class="sim-tag">模拟/演示 · 人民币 RMB</span>'
       + '</div>'
       + '</div>'
-      + section('后厨订单 · 本店接单', orderCards(k.orders, 'store', names), '<span class="pill">人民币 RMB</span>')
+      + section('本店低库存提醒', lowStockPanel(p.inventory), '<span class="pill">仅限本店 · 安全阈值联动</span>')
+      + section('入库批次记录与保质期预警（模拟）', batchPanel(p.inventory), '<span class="pill">全量批次临期3天提醒 · 入库记录</span>')
+      + section('营业状态与菜品售罄（仅本店操作）', storeOpsPanel(catalog), '<span class="pill">服务端强制拦截</span>')
+      + section('后厨订单 · 本店接单', orderCards(k.orders, 'store', names), '<span class="pill">含取餐号与堂食桌号/自提 · 人民币 RMB</span>')
       + section('工厂采购商城', procurement(p), '<span class="sim-tag">模拟余额/模拟扫码付款（非真实收款） · 人民币 RMB</span>')
       + '<details id="pos" class="pad" ' + (posOpen ? 'open' : '') + '>'
       + '<summary>线下柜台开单 · 模拟收银（非真实收款 · 人民币 RMB）</summary>'
-      + '<div class="pad">' + menuGrid(catalog) + cartSection(cart, { inSidebar: false, submitLabel: '线下模拟收银（非真实收款）' }) + '</div>'
+      + '<div class="pad">' + menuGrid(catalog) + cartSection(cart, { inSidebar: false, submitLabel: '线下模拟收银（非真实收款）', diningType, tableNo, storeClosed, catalog }) + '</div>'
       + '</details>';
   }
 
@@ -248,7 +369,7 @@
           try { await render(); } catch {}
         }
         message.textContent = diag.message;
-      } else if (e.code === 'INSUFFICIENT_STOCK') {
+      } else if (['INSUFFICIENT_STOCK', 'STORE_CLOSED', 'PRODUCT_SOLD_OUT'].includes(e.code)) {
         try { await render(); } catch {}
         message.textContent = e.message;
       } else {
@@ -294,13 +415,25 @@
       syncProcurementSummary();
       return;
     }
+    if (d.storeOpen !== undefined) return run(async () => {
+      const isOpen = d.storeOpen === 'true';
+      await api('/store/status', { storeId: session.storeId, isOpen });
+      return isOpen ? '已恢复本店营业，顾客端可正常下单。' : '本店已设为打烊，顾客端已拦截下单。';
+    });
+    if (d.soldoutProduct) return run(async () => {
+      const soldOut = d.soldoutNext === 'true';
+      await api('/store/sold-out', { storeId: session.storeId, productId: d.soldoutProduct, soldOut });
+      return soldOut ? '已将该菜品标记为手动售罄，顾客端已拦截下单。' : '已恢复该菜品售卖。';
+    });
     if (d.status) return run(async () => {
       await api('/orders/' + encodeURIComponent(d.id) + '/status', { status: d.status });
       return '订单状态已更新。';
     });
     if (d.refund && confirm('确认执行模拟退款？本操作不产生真实资金变动。')) return run(async () => {
-      await api('/orders/' + encodeURIComponent(d.refund) + '/refund', {});
-      return '已完成模拟退款。';
+      const refunded = await api('/orders/' + encodeURIComponent(d.refund) + '/refund', {});
+      return refunded.inventoryRestored
+        ? '已完成模拟退款（未制作订单，原料库存已自动回补）。'
+        : '已完成模拟退款（已制作/已完成订单仅记财务退款，原料库存不自动回补）。';
     });
   });
 
@@ -332,6 +465,10 @@
 
   document.addEventListener('input', e => {
     const t = e.target;
+    if (t?.name === 'tableNo') {
+      tableNo = String(t.value || '').slice(0, 20);
+      return;
+    }
     if (t?.dataset?.proc) {
       const val = Math.max(0, Math.min(99, Math.floor(Number(t.value || 0))));
       proc[t.dataset.proc] = Number.isFinite(val) ? val : 0;
@@ -342,6 +479,9 @@
   document.addEventListener('change', e => {
     const t = e.target;
     if (!t) return;
+    if (t.name === 'diningType' && (t.value === 'dine_in' || t.value === 'pickup')) {
+      return run(() => { diningType = t.value; });
+    }
     if (t.dataset?.proc) {
       const val = Math.max(0, Math.min(99, Math.floor(Number(t.value || 0))));
       proc[t.dataset.proc] = Number.isFinite(val) ? val : 0;
@@ -375,20 +515,30 @@
     }
     if (f.id === 'checkout') {
       return run(async () => {
+        const chosenDiningType = String(fd.get('diningType') || diningType || 'pickup');
+        const chosenTableNo = chosenDiningType === 'dine_in'
+          ? String(fd.get('tableNo') ?? tableNo ?? '').trim()
+          : '';
+        if (chosenDiningType === 'dine_in' && !chosenTableNo) {
+          throw Error('堂食请填写桌号。');
+        }
         const payload = {
           storeId: session.storeId,
           clientId,
           requestId: uuid(),
           channel: 'pos',
+          diningType: chosenDiningType,
+          ...(chosenDiningType === 'dine_in' ? { tableNo: chosenTableNo } : {}),
           items: cart.map(({ productId, sizeId, toppingIds, qty }) => ({ productId, sizeId, toppingIds, qty })),
-          note: fd.get('note')
+          note: fd.get('note') ?? ''
         };
         const o = await api('/orders', payload);
         cart = [];
+        tableNo = '';
         if (o.status === 'pending_payment') {
           await api('/orders/' + encodeURIComponent(o.id) + '/pay', {});
         }
-        return '线下模拟收银已完成（非真实收款），订单号 ' + (o.number || o.id) + '。';
+        return '线下模拟收银已完成（非真实收款），取餐号 ' + (o.pickupNo || '—') + '，订单号 ' + (o.number || o.id) + '。';
       });
     }
     if (f.id === 'purchase') {
@@ -397,15 +547,22 @@
         if (!items.length) throw Error('请先填写采购数量。');
         await api('/procurement', { items, requestId: uuid() });
         proc = {};
-        return '本店采购单已提交，请选择模拟余额或模拟扫码付款（非真实收款）。';
+        return '本店采购单已提交，请等待总部审批通过后再模拟付款。';
       });
     }
     if (f.matches('.receipt')) {
+      const isReship = f.dataset?.reship === '1';
       const note = String(fd.get('note') || '');
-      const items = [...fd.entries()].filter(([k]) => k !== 'note').map(([productId, n]) => ({ productId, acceptedQty: Number(n) }));
+      const issueType = String(fd.get('issueType') || '').trim();
+      const items = [...fd.entries()]
+        .filter(([k]) => k !== 'note' && k !== 'issueType')
+        .map(([productId, n]) => ({ productId, acceptedQty: Number(n) }));
       return run(async () => {
-        await api('/supply/orders/' + encodeURIComponent(f.dataset.id) + '/receipt', { items, note });
-        return '门店签收已登记，实收数量已入库。';
+        const payload = isReship
+          ? { items, note, receiptStage: 'reship' }
+          : { items, note, receiptStage: 'initial', ...(issueType ? { issueType } : {}) };
+        await api('/supply/orders/' + encodeURIComponent(f.dataset.id) + '/receipt', payload);
+        return isReship ? '补发商品已签收入库，差异单已闭环。' : '门店签收已登记，实收数量已入库。';
       });
     }
   });
