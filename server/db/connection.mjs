@@ -1,0 +1,347 @@
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+export const DEFAULT_SQLITE_DB_PATH = resolve(root, '.data/xunwei.sqlite');
+export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+export const MIN_BUSY_TIMEOUT_MS = 100;
+export const MAX_BUSY_TIMEOUT_MS = 30000;
+export const REQUIRED_NODE_VERSION_NOTE =
+  'Node.js >= 22.13.0（推荐 CI 验证的 Node 22 最新维护版或 Node 24+；Node 22.5–22.12 需启用 --experimental-sqlite）';
+
+let cachedBuiltinSqlite = null;
+let cachedBuiltinSqliteError = null;
+try {
+  cachedBuiltinSqlite = await import('node:sqlite');
+} catch (err) {
+  cachedBuiltinSqliteError = err;
+}
+
+export class SqliteUnavailableError extends Error {
+  constructor(message, cause) {
+    super(message, cause ? { cause } : undefined);
+    this.name = 'SqliteUnavailableError';
+    this.code = 'ERR_SQLITE_UNAVAILABLE';
+  }
+}
+
+export function assertSqliteAvailable({
+  sqliteModule = cachedBuiltinSqlite,
+  loadError = cachedBuiltinSqliteError,
+  nodeVersion = process.version,
+} = {}) {
+  if (!sqliteModule || typeof sqliteModule.DatabaseSync !== 'function') {
+    const detail = loadError && loadError.message ? `（底层错误：${loadError.message}）` : '';
+    throw new SqliteUnavailableError(
+      `内置模块 node:sqlite 不可用，拒绝静默降级。当前 Node.js 版本：${nodeVersion}；所需版本：${REQUIRED_NODE_VERSION_NOTE}${detail}`,
+      loadError || undefined
+    );
+  }
+  return sqliteModule;
+}
+
+export function resolveDatabasePath(dbPath, env = process.env) {
+  const candidate =
+    dbPath !== undefined && dbPath !== null && String(dbPath).trim() !== ''
+      ? String(dbPath).trim()
+      : (env.XUNWEI_DB_PATH && env.XUNWEI_DB_PATH.trim()) ||
+        (env.SQLITE_DB_PATH && env.SQLITE_DB_PATH.trim()) ||
+        DEFAULT_SQLITE_DB_PATH;
+  if (candidate === ':memory:') return ':memory:';
+  return resolve(candidate);
+}
+
+export function normalizeBusyTimeoutMs(value) {
+  const raw = value === undefined || value === null ? DEFAULT_BUSY_TIMEOUT_MS : Number(value);
+  if (
+    !Number.isSafeInteger(raw) ||
+    raw < MIN_BUSY_TIMEOUT_MS ||
+    raw > MAX_BUSY_TIMEOUT_MS
+  ) {
+    throw new RangeError(
+      `busyTimeoutMs 必须为 ${MIN_BUSY_TIMEOUT_MS}..${MAX_BUSY_TIMEOUT_MS} 之间的整数毫秒值，当前收到：${value}`
+    );
+  }
+  return raw;
+}
+
+function toPlainObject(row) {
+  if (!row || typeof row !== 'object') return row;
+  return { ...row };
+}
+
+function invokeStatement(stmt, method, params) {
+  if (params === undefined || params === null) {
+    return stmt[method]();
+  }
+  if (Array.isArray(params)) {
+    return stmt[method](...params);
+  }
+  if (typeof params === 'object') {
+    return stmt[method](params);
+  }
+  throw new TypeError('SQL 参数绑定必须为数组或具名参数对象');
+}
+
+function tryChmod(targetPath, mode) {
+  if (process.platform === 'win32') return;
+  try {
+    chmodSync(targetPath, mode);
+  } catch {
+    // 部分只读或非 POSIX 文件系统不支持 chmod，忽略即可
+  }
+}
+
+/**
+ * 仅对程序本次新建的专用数据目录设置 0700；
+ * 已存在的目录（特别是 /tmp 等公共目录或既有业务目录）一律不改动其权限。
+ */
+function ensurePrivateParentDir(filePath) {
+  const parentDir = dirname(filePath);
+  if (existsSync(parentDir)) {
+    return [];
+  }
+  const missingDirs = [];
+  let cursor = parentDir;
+  while (cursor && !existsSync(cursor)) {
+    missingDirs.push(cursor);
+    const next = dirname(cursor);
+    if (next === cursor) break;
+    cursor = next;
+  }
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  for (let i = missingDirs.length - 1; i >= 0; i--) {
+    tryChmod(missingDirs[i], 0o700);
+  }
+  return missingDirs;
+}
+
+function restrictDbFilePermissions(dbPath) {
+  for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    if (existsSync(target)) {
+      tryChmod(target, 0o600);
+    }
+  }
+}
+
+export function isRawDbInTransaction(rawDb) {
+  if (!rawDb || typeof rawDb !== 'object') return false;
+  if (typeof rawDb.isTransaction === 'boolean') {
+    return rawDb.isTransaction;
+  }
+  // 兼容 Node 22.13–22.15（尚未引入 DatabaseSync.prototype.isTransaction）：
+  // 使用无锁 BEGIN DEFERRED 探测；若已在事务中 SQLite 直接报错且不破坏当前事务，
+  // 若不在事务中则立即 ROLLBACK 回到自动提交模式。
+  try {
+    rawDb.exec('BEGIN DEFERRED;');
+  } catch (err) {
+    if (err && typeof err.message === 'string' && /cannot start a transaction within a transaction/i.test(err.message)) {
+      return true;
+    }
+    throw err;
+  }
+  rawDb.exec('ROLLBACK;');
+  return false;
+}
+
+export function readDatabasePragmas(rawDb) {
+  const journalModeRow = rawDb.prepare('PRAGMA journal_mode').get();
+  const foreignKeysRow = rawDb.prepare('PRAGMA foreign_keys').get();
+  const recursiveTriggersRow = rawDb.prepare('PRAGMA recursive_triggers').get();
+  const synchronousRow = rawDb.prepare('PRAGMA synchronous').get();
+  const busyTimeoutRow = rawDb.prepare('PRAGMA busy_timeout').get();
+  const versionRow = rawDb.prepare('SELECT sqlite_version() AS version').get();
+
+  const synchronousCode = Number(synchronousRow?.synchronous ?? -1);
+  const synchronousNames = { 0: 'OFF', 1: 'NORMAL', 2: 'FULL', 3: 'EXTRA' };
+
+  return {
+    sqliteVersion: String(versionRow?.version || ''),
+    journalMode: String(journalModeRow?.journal_mode || '').toLowerCase(),
+    foreignKeys: Number(foreignKeysRow?.foreign_keys ?? 0) === 1,
+    recursiveTriggers: Number(recursiveTriggersRow?.recursive_triggers ?? 0) === 1,
+    synchronous: synchronousNames[synchronousCode] || String(synchronousCode),
+    synchronousCode,
+    busyTimeoutMs: Number(busyTimeoutRow?.timeout ?? busyTimeoutRow?.busy_timeout ?? 0),
+  };
+}
+
+export function openDatabase(options = {}) {
+  const {
+    path: dbPath,
+    busyTimeoutMs: rawBusyTimeoutMs = process.env.SQLITE_BUSY_TIMEOUT_MS
+      ? Number(process.env.SQLITE_BUSY_TIMEOUT_MS)
+      : DEFAULT_BUSY_TIMEOUT_MS,
+    sqliteModule = cachedBuiltinSqlite,
+    loadError = cachedBuiltinSqliteError,
+    env = process.env,
+  } = options;
+
+  const sqlite = assertSqliteAvailable({ sqliteModule, loadError });
+  const resolvedPath = resolveDatabasePath(dbPath, env);
+  const inMemory = resolvedPath === ':memory:';
+  const busyTimeoutMs = normalizeBusyTimeoutMs(rawBusyTimeoutMs);
+
+  if (!inMemory) {
+    ensurePrivateParentDir(resolvedPath);
+  }
+
+  const rawDb = new sqlite.DatabaseSync(resolvedPath);
+  let closed = false;
+  let walSecured = false;
+  let shmSecured = false;
+
+  const ensureSidecarPermissions = () => {
+    if (inMemory) return;
+    if (!walSecured && existsSync(`${resolvedPath}-wal`)) {
+      tryChmod(`${resolvedPath}-wal`, 0o600);
+      walSecured = true;
+    }
+    if (!shmSecured && existsSync(`${resolvedPath}-shm`)) {
+      tryChmod(`${resolvedPath}-shm`, 0o600);
+      shmSecured = true;
+    }
+  };
+
+  try {
+    rawDb.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+    rawDb.exec('PRAGMA foreign_keys = ON;');
+    rawDb.exec('PRAGMA recursive_triggers = ON;');
+    rawDb.exec('PRAGMA synchronous = FULL;');
+    rawDb.exec('PRAGMA journal_mode = WAL;');
+
+    const pragmas = readDatabasePragmas(rawDb);
+
+    if (!pragmas.foreignKeys) {
+      throw new Error('SQLite PRAGMA foreign_keys 未成功开启');
+    }
+    if (!pragmas.recursiveTriggers) {
+      throw new Error('SQLite PRAGMA recursive_triggers 未成功开启');
+    }
+    if (pragmas.synchronousCode !== 2) {
+      throw new Error(`SQLite PRAGMA synchronous 未成功设为 FULL（当前：${pragmas.synchronous}）`);
+    }
+    if (!inMemory && pragmas.journalMode !== 'wal') {
+      throw new Error(`SQLite PRAGMA journal_mode 未成功开启 WAL（当前：${pragmas.journalMode}）`);
+    }
+    if (pragmas.busyTimeoutMs !== busyTimeoutMs) {
+      throw new Error(
+        `SQLite PRAGMA busy_timeout 设置不符（期望：${busyTimeoutMs}，实际：${pragmas.busyTimeoutMs}）`
+      );
+    }
+
+    if (!inMemory) {
+      restrictDbFilePermissions(resolvedPath);
+      walSecured = existsSync(`${resolvedPath}-wal`);
+      shmSecured = existsSync(`${resolvedPath}-shm`);
+    }
+
+    const ensureOpen = () => {
+      if (closed) {
+        const err = new Error('数据库连接已关闭，无法执行操作');
+        err.code = 'ERR_DB_CLOSED';
+        throw err;
+      }
+    };
+
+    const connection = {
+      dialect: 'sqlite',
+      path: resolvedPath,
+      inMemory,
+      sqliteVersion: pragmas.sqliteVersion,
+      nodeVersion: process.version,
+      pragmas,
+
+      get(sql, params) {
+        ensureOpen();
+        const row = invokeStatement(rawDb.prepare(sql), 'get', params);
+        return row === undefined ? null : toPlainObject(row);
+      },
+
+      all(sql, params) {
+        ensureOpen();
+        const rows = invokeStatement(rawDb.prepare(sql), 'all', params);
+        return rows.map(toPlainObject);
+      },
+
+      run(sql, params) {
+        ensureOpen();
+        const res = invokeStatement(rawDb.prepare(sql), 'run', params);
+        ensureSidecarPermissions();
+        return {
+          changes: Number(res?.changes ?? 0),
+          lastInsertRowid: res?.lastInsertRowid ?? null,
+        };
+      },
+
+      exec(sql) {
+        ensureOpen();
+        rawDb.exec(sql);
+        ensureSidecarPermissions();
+      },
+
+      getInfo() {
+        ensureOpen();
+        const current = readDatabasePragmas(rawDb);
+        return {
+          dialect: 'sqlite',
+          path: resolvedPath,
+          inMemory,
+          sqliteVersion: current.sqliteVersion,
+          nodeVersion: process.version,
+          pragmas: {
+            journalMode: current.journalMode,
+            foreignKeys: current.foreignKeys,
+            recursiveTriggers: current.recursiveTriggers,
+            synchronous: current.synchronous,
+            synchronousCode: current.synchronousCode,
+            busyTimeoutMs: current.busyTimeoutMs,
+          },
+        };
+      },
+
+      isClosed() {
+        return closed;
+      },
+
+      get isTransaction() {
+        if (closed) return false;
+        return isRawDbInTransaction(rawDb);
+      },
+
+      close() {
+        if (closed) return;
+        if (!inMemory) {
+          restrictDbFilePermissions(resolvedPath);
+        }
+        closed = true;
+        rawDb.close();
+      },
+    };
+
+    return connection;
+  } catch (err) {
+    closed = true;
+    try {
+      rawDb.close();
+    } catch {
+      // ignore close error on failed init
+    }
+    throw err;
+  }
+}
+
+export function closeDatabase(connection) {
+  if (connection && typeof connection.close === 'function') {
+    connection.close();
+  }
+}
+
+export function getSqliteEngineVersion(connection) {
+  if (!connection || typeof connection.get !== 'function') {
+    throw new TypeError('需要有效的数据库连接对象');
+  }
+  const row = connection.get('SELECT sqlite_version() AS version');
+  return String(row?.version || '');
+}
