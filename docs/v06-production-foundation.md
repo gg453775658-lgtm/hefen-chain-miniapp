@@ -11,9 +11,9 @@
 | 编号 | 模块 | 交付文件 | 核心能力 |
 |---|---|---|---|
 | XW-503 | 持续集成 CI | `.github/workflows/ci.yml` | push 到 `XCXxunwei` 及 PR 触发，Node 22 环境下运行 `npm run check` 与 `npm test`，无 secrets、无部署步骤 |
-| XW-504 | 备份与恢复 | `scripts/backup.mjs`、`scripts/restore.mjs`、`package.json` | JSON 与 schema 校验、北京时间时间戳命名备份、保留最近 N 份自动清理最旧、恢复前自动备份当前文件、同目录临时文件原子替换 |
-| XW-505 | 审计日志地基 | `server/audit.mjs`、`server/index.mjs` | append-only JSON Lines 审计日志（`.data/audit.log`），记录 7 类敏感操作，自动脱敏且写入失败不阻断业务 |
-| 测试与文档 | 回归与说明 | `tests/ci-workflow.test.mjs`、`tests/backup-restore.test.mjs`、`tests/audit-log.test.mjs`、`docs/v06-production-foundation.md` | 覆盖 CI 配置校验、备份恢复闭环与损坏拦截、审计日志全链路与容错 |
+| XW-504 | 备份与恢复 | `scripts/backup.mjs`、`scripts/restore.mjs`、`server/index.mjs`、`package.json` | 严格 `schema=1` 与业务字段校验、文件名内嵌 SHA-256 完整性校验、独占 `wx` 创建 + `fsync` 落盘、安全轮转（保护源文件与新备份）、服务运行锁防在线恢复覆盖、恢复前自动快照与原子替换 |
+| XW-505 | 审计日志地基 | `server/audit.mjs`、`server/index.mjs` | append-only JSON Lines 审计日志（`.data/audit.log`），记录 8 类敏感操作事件，按事件字段白名单过滤、敏感键/正则兜底脱敏、目录 `0700`/文件 `0600` 权限、写入失败不阻断业务并通过 `/api/health` 暴露失败计数与状态 |
+| 测试与文档 | 回归与说明 | `tests/ci-workflow.test.mjs`、`tests/backup-restore.test.mjs`、`tests/audit-log.test.mjs`、`docs/v06-production-foundation.md` | 覆盖 CI 配置校验、备份恢复闭环/校验/锁/轮转边界、审计日志全链路/脱敏/权限/失败可观测 |
 
 ---
 
@@ -34,7 +34,7 @@
 
 ### 3.1 备份数据（`scripts/backup.mjs`）
 
-默认将 `.data/demo.json` 备份到 `backups/demo-YYYYMMDD-HHmmss-SSS-NN.json`（北京时间时间戳），并在写入前严格校验 JSON 可解析、根节点为对象且包含合法的 `schema` 字段（正整数）。
+默认将 `.data/demo.json` 备份到 `backups/demo-YYYYMMDD-HHmmss-SSS-NN-sha256-<64位小写SHA256>.json`（北京时间时间戳 + 文件名内嵌 SHA-256 校验值）。
 
 ```bash
 # 默认用法：备份 .data/demo.json 到 backups/，默认保留最近 30 份
@@ -47,40 +47,60 @@ npm run backup -- --source .data/demo.json --dir backups --keep 30
 DEMO_DB_PATH=.data/demo.json BACKUP_DIR=backups BACKUP_KEEP=14 npm run backup
 ```
 
-- **输出信息**：打印备份文件绝对路径、文件大小（bytes）、schema 版本、当前保留份数及本次清理的旧备份数量。
-- **保留策略**：仅管理 `demo-YYYYMMDD-HHmmss-SSS-NN.json` 命名的备份文件，超出 `keep`（默认 30）时按时间顺序删除最旧文件；恢复前生成的 `pre-restore-*.json` 快照不会被常规备份轮转误删。
+- **严格结构校验**：
+  - 仅允许服务端实际支持的 `schema === 1`（见 `server/index.mjs`），任何非 `1` 版本（如 `schema=2`）均拒绝。
+  - 强制校验核心业务字段存在且类型正确：必要数组字段 `orders`、`ledger`、`batches`、`procurement`；必要对象字段 `banner`（含合法 `kicker`/`title`/`subtitle`/`cta`/`active`）、`storeOps`、`pickupCounters`；可选对象字段 `supply`、`inventory` 存在时亦校验结构类型。
+- **SHA-256 校验方式（文件名内嵌）**：
+  - 备份时对原始字节流计算 SHA-256 并内嵌至备份文件名尾部（`-sha256-<64位十六进制>.json`），单文件自包含、无需维护额外 sidecar 文件。
+- **并发安全与落盘顺序**：
+  - 使用独占创建标志（`wx`，权限 `0600`）创建备份文件，遇到并发同名冲突自动递增序号或随机后缀重试，绝不覆盖已有备份。
+  - 写入完成后执行 `fsync` 落盘，确认新备份已真实存在且保留份数 `keep >= 1` 有效后，再执行旧备份轮转。
+- **轮转保护规则**：
+  - 仅管理 `demo-*.json` 受管备份文件；恢复前生成的 `pre-restore-*.json` 不会被常规轮转误删。
+  - **永不删除源文件本身**（即使源文件恰好位于备份目录内也强制保护）。
+  - **本次新生成的备份不参与本轮删除**（即使系统时钟倒退导致新备份时间戳早于旧备份，新备份仍强制保留且返回路径真实存在）。
+- **输出信息**：打印备份文件绝对路径、文件大小（bytes）、schema 版本、SHA-256 摘要、当前保留份数及本次清理的旧备份数量。
 - **Git 忽略**：`backups/` 已加入 `.gitignore`，避免将本地数据快照误提交至代码仓库。
 
 ### 3.2 恢复数据（`scripts/restore.mjs`）
 
-从指定备份文件恢复目标数据文件，采用“**先校验 → 自动备份当前文件 → 原子替换**”三步安全流程：
+从指定备份文件恢复目标数据文件，采用“**强检服务锁 → 校验 SHA-256 与数据结构 → 清理残留死锁 → 自动备份当前文件 → 原子落盘替换**”五步安全流程：
 
 ```bash
-# 指定备份文件恢复到默认 .data/demo.json
-npm run restore -- --from backups/demo-20261228-100000-123-00.json
+# 必须先停止正在运行的演示服务，再执行恢复
+npm run restore -- --from backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json
 
-# 指定目标路径与恢复前快照目录
-npm run restore -- --from backups/demo-20261228-100000-123-00.json --target .data/demo.json --backup-dir backups
+# 指定目标路径、恢复前快照目录与锁文件路径
+npm run restore -- --from backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json --target .data/demo.json --backup-dir backups --lock .data/server.lock
 
 # 或通过环境变量指定
-RESTORE_FROM=backups/demo-20261228-100000-123-00.json DEMO_DB_PATH=.data/demo.json npm run restore
+RESTORE_FROM=backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json DEMO_DB_PATH=.data/demo.json SERVER_LOCK_PATH=.data/server.lock npm run restore
 ```
 
-- **损坏拦截**：若待恢复文件不存在、JSON 语法损坏、缺少 `schema` 字段或核心数组字段结构异常，脚本立即报错退出（非零退出码），**原目标文件保持原样不动**，也不会写入冗余的恢复前快照。
-- **恢复前保护**：当目标文件已存在时，自动将其原样备份至 `backups/pre-restore-YYYYMMDD-HHmmss-SSS-NN.json`，确保误恢复可回退。
-- **原子替换**：先在目标文件同目录写入临时文件（权限 `0600`），再通过 `renameSync` 原子替换目标文件，防止进程中断导致半写损坏。
-- **运维提醒**：执行恢复前建议先停止正在运行的 `node server/index.mjs` 服务，避免服务内存中的旧状态在下次写请求时覆盖刚恢复的磁盘文件。
+- **强制要求先停止服务（在线恢复锁保护）**：
+  - `node server/index.mjs` 启动监听时自动在数据文件同目录写入运行锁 `.data/server.lock`（记录当前 `pid`、数据文件路径、启动时间与锁令牌），正常关闭（`SIGINT` / `SIGTERM` / `server.close`）时自动删除。
+  - **执行恢复前必须先停止正在运行的演示服务**。`scripts/restore.mjs` 启动时强制检查锁文件：
+    - 若锁文件存在且对应 PID 进程存活，**立即拒绝恢复**（非零退出码，绝不触碰目标文件），并提示先停服务，防止服务内存中的旧状态在下次写请求时覆盖刚恢复的磁盘文件。
+    - 若锁文件残留但对应 PID 进程已不存在（例如服务异常崩溃残留），允许恢复并在校验通过后自动清理该残留锁文件。
+- **SHA-256 校验与旧备份策略**：
+  - 恢复时从文件名提取内嵌 SHA-256 并与文件内容实际摘要比对；任何篡改或损坏均立即拒绝恢复，**原目标文件保持原样不动**。
+  - **无校验值的旧备份策略：明确拒绝**。若待恢复文件缺少 `-sha256-<64位十六进制>.json` 内嵌校验值，脚本在基础结构检查后明确拒绝恢复并提示使用新版带校验备份，避免未经完整性校验的文件覆盖业务数据。
+- **损坏与不兼容拦截**：若待恢复文件不存在、JSON 语法损坏、`schema !== 1` 或缺失必要业务字段/字段类型异常，脚本立即报错退出，**原目标文件保持原样不动**，也不会写入冗余的恢复前快照。
+- **恢复前保护**：当目标文件已存在时，自动以独占 `wx` + `fsync` 方式将其原样备份至 `backups/pre-restore-YYYYMMDD-HHmmss-SSS-NN-sha256-<64位摘要>.json`，确保误恢复可回退。
+- **原子替换**：先在目标文件同目录独占写入临时文件（权限 `0600`）并执行 `fsync`，再通过 `renameSync` 原子替换目标文件，防止进程中断导致半写损坏。
 
 ---
 
 ## 4. XW-505 审计日志格式与保留建议
 
-### 4.1 日志位置与写入特性
+### 4.1 日志位置、权限与容错观测
 
 - **默认路径**：`.data/audit.log`（可通过环境变量 `AUDIT_LOG_PATH` 或 `createDemoServer({ auditLogPath })` 覆盖）。
-- **目录自建**：首次写入时若父目录不存在，自动递归创建（`mkdirSync(..., { recursive: true })`）。
-- **追加只写**：采用 append-only 模式（`appendFileSync`，权限 `0600`），每行一条独立 JSON 对象（JSON Lines / `.jsonl` 风格）。
-- **容错降级**：任何磁盘满、权限不足或路径异常均在 `server/audit.mjs` 内捕获并通过 `console.error` 输出，**绝不阻断正常业务请求**。
+- **目录自建与最小权限**：首次写入时自动递归创建父目录，并在支持 POSIX 权限的平台上将审计目录权限设为 `0700`、审计日志文件权限设为 `0600`。
+- **追加只写**：采用 append-only 模式（`appendFileSync`），每行一条独立 JSON 对象（JSON Lines / `.jsonl` 风格）。
+- **容错降级与可观测状态**：
+  - 任何磁盘满、权限不足或路径异常均在 `server/audit.mjs` 内捕获并通过 `console.error` 输出，**绝不阻断正常业务请求**。
+  - 审计记录器在内存中维护写入与失败计数（`writeCount`、`failCount`、`consecutiveFailures`、`healthy`、`lastError`、`lastErrorCode`、`lastFailureAt`、`lastSuccessAt`），并在现有 `GET /api/health` 接口中通过新增 `audit` 字段对外暴露（完整保留原有 `mode` 与 `businessDate` 字段兼容性）。
 
 ### 4.2 记录字段格式
 
@@ -89,40 +109,45 @@ RESTORE_FROM=backups/demo-20261228-100000-123-00.json DEMO_DB_PATH=.data/demo.js
 | `ts` | string | 北京时间 ISO 8601 时间戳（固定 `+08:00` 偏移，如 `2026-12-28T17:30:45.678+08:00`） |
 | `actor` | string | 从当前有效会话提取的 `角色/账号`（如 `hq/hq-demo`、`store/store-longxu-demo`）；取不到会话时记录 `anonymous` |
 | `action` | string | 标准操作标识（见下表） |
-| `target` | string | 作用对象标识（如 `store:longxu`、`order:<id>`、`supply_order:<id>`、`settlement:2026-12-28`） |
-| `detail` | object | 结构化摘要（经脱敏与长度截断，金额保留整数分字段） |
+| `target` | string | 作用对象标识（如 `store:longxu`、`order:<id>`、`supply_order:<id>`、`settlement:2026-12-28`；未知自由文本做脱敏处理） |
+| `detail` | object | 严格按事件白名单过滤后的结构化摘要（自由文本不原样入日志，金额保留整数分字段） |
 
-### 4.3 已接入敏感操作清单
+### 4.3 已接入敏感操作与 `detail` 字段白名单
 
-| 业务操作 | 接口 | `action` | `actor` 来源 |
+| 业务操作 | 接口 | `action` | `detail` 白名单字段 |
 |---|---|---|---|
-| 登录成功 | `POST /api/auth/*login` | `auth.login.success` | 新签发会话的 `role/username` |
-| 登录失败 | `POST /api/auth/*login` | `auth.login.failure` | 当前请求会话（未登录记 `anonymous`） |
-| 登出 | `POST /api/auth/logout` | `auth.logout` | 销毁前解析的当前会话（无会话记 `anonymous`） |
-| 总部结算批次生成 | `POST /api/hq/settle` | `hq.settle` | 当前总部会话 |
-| 采购审批通过 | `POST /api/supply/orders/:id/approval` (`approve`) | `supply.approval.approve` | 当前总部会话 |
-| 采购审批驳回 | `POST /api/supply/orders/:id/approval` (`reject`) | `supply.approval.reject` | 当前总部会话 |
-| 订单退款 | `POST /api/orders/:id/refund` | `order.refund` | 当前门店或总部会话 |
-| 门店营业开关变更 | `POST /api/store/status` | `store.status.change` | 当前门店会话 |
+| 登录成功 | `POST /api/auth/*login` | `auth.login.success` | `role`、`storeId`、`outcome` |
+| 登录失败 | `POST /api/auth/*login` | `auth.login.failure` | `role`、`usernameDigest`、`storeId`、`status`、`code`、`reason`、`outcome` |
+| 登出 | `POST /api/auth/logout` | `auth.logout` | `hadSession`、`role`、`storeId` |
+| 总部结算批次生成 | `POST /api/hq/settle` | `hq.settle` | `date`、`batchCount`、`batchIds`、`totalNetFen`、`simulated` |
+| 采购审批通过 | `POST /api/supply/orders/:id/approval` (`approve`) | `supply.approval.approve` | `orderId`、`orderNumber`、`storeId`、`decision`、`approvalStatus`、`hasReason`、`reasonLength`、`totalFen` |
+| 采购审批驳回 | `POST /api/supply/orders/:id/approval` (`reject`) | `supply.approval.reject` | `orderId`、`orderNumber`、`storeId`、`decision`、`approvalStatus`、`hasReason`、`reasonLength`、`totalFen` |
+| 订单退款 | `POST /api/orders/:id/refund` | `order.refund` | `orderId`、`orderNumber`、`storeId`、`totalFen`、`priorStatus`、`alreadyRefunded`、`inventoryRestored`、`inventoryReturnReason` |
+| 门店营业开关变更 | `POST /api/store/status` | `store.status.change` | `storeId`、`previousIsOpen`、`isOpen` |
 
 示例记录（JSON Lines）：
 
 ```json
-{"ts":"2026-12-28T10:00:00.000+08:00","actor":"anonymous","action":"auth.login.failure","target":"role:hq","detail":{"role":"hq","username":"hq-demo","storeId":null,"status":401,"code":null,"reason":"账号或密码错误","outcome":"failure"}}
-{"ts":"2026-12-28T10:00:05.000+08:00","actor":"hq/hq-demo","action":"supply.approval.reject","target":"supply_order:9f1a...","detail":{"orderNumber":"CG261228-0002","storeId":"longxu","decision":"reject","approvalStatus":"rejected","reason":"库存尚足暂缓","totalFen":12000}}
+{"ts":"2026-12-28T10:00:00.000+08:00","actor":"anonymous","action":"auth.login.failure","target":"role:hq","detail":{"role":"hq","usernameDigest":"hq***#a1b2c3d4","storeId":null,"status":401,"code":null,"reason":"账号或密码错误","outcome":"failure"}}
+{"ts":"2026-12-28T10:00:05.000+08:00","actor":"hq/hq-demo","action":"supply.approval.reject","target":"supply_order:9f1a...","detail":{"orderId":"9f1a...","orderNumber":"CG261228-0002","storeId":"longxu","decision":"reject","approvalStatus":"rejected","hasReason":true,"reasonLength":6,"totalFen":12000}}
 {"ts":"2026-12-28T11:00:00.000+08:00","actor":"hq/hq-demo","action":"hq.settle","target":"settlement:2026-12-28","detail":{"date":"2026-12-28","batchCount":2,"batchIds":["..."],"totalNetFen":11200,"simulated":true}}
 ```
 
 ### 4.4 敏感信息脱敏规则
 
-- 调用方仅传入必要摘要字段，不传递密码、会话令牌或原始请求体。
-- `server/audit.mjs` 内置深度脱敏过滤器，自动剔除所有键名匹配 `password`、`pass`、`pwd`、`secret`、`token`、`authorization`、`cookie`、`credential`、`rawBody`、`requestBody`（不区分大小写）的字段，并限制嵌套深度、键数量与单字段字符串长度。
+1. **按事件字段白名单过滤**：`server/audit.mjs` 内置 `AUDIT_DETAIL_WHITELIST`，所有已注册审计事件仅保留白名单字段，其余字段自动丢弃。
+2. **自由文本隔离**：
+   - 登录失败不落盘用户输入用户名原文，统一转为截断/SHA-256 摘要（`usernameDigest`，含敏感模式或短串直接记 `redacted#<8位摘要>`）；未知 `storeId` 亦做摘要脱敏。
+   - 采购审批备注不落盘原文，仅记录业务记录 `orderId`、`hasReason` 与字符长度 `reasonLength`。
+3. **敏感键剔除 + 正则值兜底**：
+   - 深度遍历对象与数组，自动剔除键名匹配 `session_key`、`AppSecret`、`password`/`pass`/`pwd`、`secret`、`token`、`authorization`、`bearer`、`cookie`、`credential`、`private_key`、`access_key`、`api_key`、`rawBody`、`requestBody`、`idCard`/`identity`、`phone`/`mobile`（不区分大小写）的字段。
+   - 对所有字符串值（含 `actor`、`target`、`detail` 及嵌套字段）执行正则兜底脱敏，自动替换 `session_key`、`AppSecret`、`token`、`password`、`Bearer`/JWT、15/18 位身份证号与 11 位中国大陆手机号样式内容，并限制嵌套深度、键数量与字符串长度。
 
 ### 4.5 保留与轮转建议
 
 1. **轮转策略**：生产化部署时建议使用系统 `logrotate`（`copytruncate` 或按月切分，单文件上限如 50 MB）对 `.data/audit.log` 进行归档压缩。
 2. **保留周期**：财务结算、退款与采购审批相关审计日志建议本地热存至少 90 天、只读归档保留不少于 180 天（正式接入财务合规要求后按审计制度延长至 1–3 年）。
-3. **防篡改与权限**：日志目录与文件保持 `0600` 最小权限，归档后同步只读备份至异地存储或集中日志服务，避免与业务数据同盘单点丢失。
+3. **防篡改与权限**：日志目录保持 `0700`、文件保持 `0600` 最小权限，归档后同步只读备份至异地存储或集中日志服务，避免与业务数据同盘单点丢失。
 
 ---
 

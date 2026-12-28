@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCatalog } from './catalog.mjs';
@@ -20,7 +21,7 @@ import {
 } from './inventory.mjs';
 import { buildReportsView, exportReportCsv } from './reports.mjs';
 import { createAuth } from './auth.mjs';
-import { createAuditLogger } from './audit.mjs';
+import { createAuditLogger, maskIdentifier } from './audit.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const defaultDb = resolve(root, '.data/demo.json');
@@ -92,7 +93,7 @@ function publicLogistics(order) {
   };
 }
 
-export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog, auditLogPath } = {}) {
+export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog, auditLogPath, lockPath } = {}) {
   const activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
   const { stores, products } = activeCatalog;
   let state = load(db, now(), activeCatalog);
@@ -101,8 +102,43 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
     ? auditLogPath
     : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : (typeof db === 'string' ? resolve(dirname(db), 'audit.log') : null));
   const audit = createAuditLogger({ filePath: resolvedAuditPath, now });
+  const resolvedLockPath = lockPath !== undefined
+    ? (lockPath ? resolve(lockPath) : null)
+    : (env?.SERVER_LOCK_PATH ? resolve(env.SERVER_LOCK_PATH) : (typeof db === 'string' ? resolve(dirname(db), 'server.lock') : null));
+  const lockToken = randomBytes(8).toString('hex');
+  let lockOwned = false;
 
-  return createServer(async (req, res) => {
+  function acquireServerLock() {
+    if (!resolvedLockPath) return;
+    mkdirSync(dirname(resolvedLockPath), { recursive: true });
+    const payload = JSON.stringify({
+      pid: process.pid,
+      dbPath: typeof db === 'string' ? resolve(db) : null,
+      startedAt: now().toISOString(),
+      token: lockToken,
+    }, null, 2);
+    const tmpLock = `${resolvedLockPath}.${process.pid}.${lockToken}.tmp`;
+    writeFileSync(tmpLock, payload, { mode: 0o600 });
+    renameSync(tmpLock, resolvedLockPath);
+    lockOwned = true;
+    process.on('exit', releaseServerLock);
+  }
+
+  function releaseServerLock() {
+    process.off('exit', releaseServerLock);
+    if (!resolvedLockPath || !lockOwned) return;
+    lockOwned = false;
+    try {
+      const current = JSON.parse(readFileSync(resolvedLockPath, 'utf8'));
+      if (current && current.token === lockToken) {
+        unlinkSync(resolvedLockPath);
+      }
+    } catch {
+      // 锁文件已被外部清理或不存在，忽略即可
+    }
+  }
+
+  const server = createServer(async (req, res) => {
     try {
       requireThat(isLoopbackIP(req.socket.remoteAddress), '仅允许在本机使用演示服务', 403);
       requireThat(/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host || ''), '仅接受本机地址', 403);
@@ -118,7 +154,13 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
 
       const clock = now(), day = bizDate(clock), method = req.method;
 
-      if (pathname === '/api/health' && method === 'GET') return json(res, { mode: 'simulation', businessDate: day });
+      if (pathname === '/api/health' && method === 'GET') {
+        return json(res, {
+          mode: 'simulation',
+          businessDate: day,
+          audit: audit.getHealth(),
+        });
+      }
       if (pathname === '/api/stores' && method === 'GET') return json(res, { stores });
       if (pathname === '/api/catalog' && method === 'GET') {
         const store = storeById(searchParams.get('storeId') || stores[0].id, activeCatalog);
@@ -174,14 +216,18 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           });
           return json(res, issued);
         } catch (err) {
+          const safeRole = ['store', 'hq', 'logistics'].includes(role) ? role : 'unknown';
+          const safeStoreId = attemptedStoreId
+            ? (stores.some(s => s.id === attemptedStoreId) ? attemptedStoreId : maskIdentifier(attemptedStoreId))
+            : null;
           audit.log({
             session: existingSession,
             action: 'auth.login.failure',
-            target: attemptedStoreId ? `store:${attemptedStoreId}` : `role:${role || 'unknown'}`,
+            target: safeStoreId ? `store:${safeStoreId}` : `role:${safeRole}`,
             detail: {
-              role: role || null,
-              username: attemptedUsername,
-              storeId: attemptedStoreId,
+              role: safeRole === 'unknown' ? null : safeRole,
+              usernameDigest: maskIdentifier(attemptedUsername),
+              storeId: safeStoreId,
               status: err instanceof Fault ? err.status : 500,
               code: err instanceof Fault && err.code ? err.code : null,
               reason: err instanceof Fault ? err.message : '登录异常',
@@ -335,11 +381,13 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
             action: body.action === 'approve' ? 'supply.approval.approve' : 'supply.approval.reject',
             target: `supply_order:${result.id}`,
             detail: {
+              orderId: result.id,
               orderNumber: result.number,
               storeId: result.storeId,
               decision: body.action,
               approvalStatus: result.approvalStatus,
-              reason: result.approvalReason || null,
+              hasReason: Boolean(result.approvalReason),
+              reasonLength: typeof result.approvalReason === 'string' ? result.approvalReason.length : 0,
               totalFen: result.totalFen,
             },
           };
@@ -426,6 +474,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
               action: 'order.refund',
               target: `order:${result.id}`,
               detail: {
+                orderId: result.id,
                 orderNumber: result.number,
                 storeId: result.storeId,
                 totalFen: result.totalFen,
@@ -452,11 +501,20 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       }
     }
   });
+
+  server.on('listening', acquireServerLock);
+  server.on('close', releaseServerLock);
+  return server;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT || 8787);
   const server = createDemoServer();
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
   server.listen(port, '127.0.0.1', () => {
     console.log('河粉工厂｜本地模拟已启动：');
     console.log('  顾客点单：http://127.0.0.1:' + port + '/');
