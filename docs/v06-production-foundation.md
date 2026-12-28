@@ -187,7 +187,7 @@ tests/
 
 ### 5.2 连接与 PRAGMA 规范（`server/db/connection.mjs`）
 
-- **路径解析**：优先级为调用参数 `path` > `XUNWEI_DB_PATH` > `SQLITE_DB_PATH` > 默认 `.data/xunwei.sqlite`（支持 `:memory:` 用于单元测试）。文件目录自动创建并设置 `0700`（数据文件 `0600`）。
+- **路径解析与最小权限边界**：优先级为调用参数 `path` > `XUNWEI_DB_PATH` > `SQLITE_DB_PATH` > 默认 `.data/xunwei.sqlite`（支持 `:memory:` 用于单元测试）。**仅对程序本次新建的专用数据目录设置 `0700`**，对已存在的目录（尤其是 `/tmp` 等公共目录或既有业务目录）一律不修改其权限；数据库主文件及其 `-wal`/`-shm` 伴生文件统一设为 `0600`。
 - **强制 PRAGMA**（打开后立即执行并回读验证，任一未生效即报错退出）：
   - `PRAGMA journal_mode = WAL`（文件库强制验证为 `wal`，内存库为 `memory`）
   - `PRAGMA foreign_keys = ON`（强制外键与组合防串店外键生效）
@@ -200,8 +200,10 @@ tests/
 ### 5.3 迁移规范（`server/db/migrate.mjs` 与 `001~008`）
 
 - **元数据表 `schema_migrations`**：记录 `version`（主键）、`filename`（唯一）、`checksum`（64 位小写 SHA-256）、`applied_at`（UTC ISO-8601 时间戳）。
+- **连续性与非空校验**：迁移目录非空且版本号必须从 `1` 起严格连续（`001..NNN`），缺号或空目录直接拒绝启动（`ERR_MIGRATION_VERSION_GAP` / `ERR_MIGRATIONS_DIR_EMPTY`）。
+- **禁止迁移文件自带事务控制语句**：扫描器剥离注释与字符串字面量后检查语句起始关键字，允许 `CREATE TRIGGER ... BEGIN ... END;` 语法，但严格拒绝 `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` 事务控制语句（`ERR_MIGRATION_FORBIDDEN_TX_SQL`），防止提前提交外层事务留下半建表。
 - **已执行迁移禁止修改**：启动迁移前逐条核对已执行记录与磁盘文件；若文件缺失、文件名变更或 SHA-256 校验值不符，立即抛出 `ERR_MIGRATION_CHECKSUM_MISMATCH` / `ERR_MIGRATION_MISSING_FILE` 并拒绝启动。
-- **失败停启动不回退**：每个待执行迁移独立运行在 `BEGIN IMMEDIATE` 事务内；执行失败时仅原子回滚该迁移本身（不遗留半建表），已应用的历史版本保持不变，直接抛出错误中止启动。
+- **并发安全与原子提交**：每个待执行迁移独立在 `BEGIN IMMEDIATE` 写锁事务内**重新查询 `schema_migrations`**（防止多进程并发读取过期快照），确认未应用后在同一事务内原子执行迁移 SQL 并写入版本记录；失败时原子回滚当前迁移并中止启动；若回滚本身也失败则绝不静默吞错，显式抛出 `ERR_MIGRATION_ROLLBACK_FAILED` 报告真实状态与原始/回滚双异常。
 - **幂等执行**：重复运行 `runMigrations` 或 `npm run db:init` 时，已应用迁移仅校验校验值并跳过，不重复建表或报错。
 - **CLI 用法**：
 
@@ -221,44 +223,72 @@ XUNWEI_DB_PATH=.data/xunwei.sqlite npm run db:init
 
 全部 39 张核心业务表 + 1 张 `schema_migrations` 表均采用 SQLite `STRICT` 模式，并按 PostgreSQL 兼容规范设计：
 
-- **主键与类型**：UUID 文本主键（`TEXT PRIMARY KEY`），全库零 `REAL` 浮点列；金额统一整数分（`*_fen INTEGER`），库存与配方统一整数单位（`*_qty INTEGER`）；时间统一 UTC ISO-8601 文本，营业日统一 `Asia/Shanghai` 北京时间 `YYYY-MM-DD`。
-- **作用域与组合外键防串店**：业务表统一携带 `organization_id` / `store_id`；通过组合唯一键 + 组合外键（如 `orders(id, store_id)` → `order_items(order_id, store_id)`、`inventory_batches(id, store_id)` → `batch_movements(batch_id, store_id)`、`purchase_orders(id, store_id)` → `purchase_receipts`/`purchase_discrepancies`、`settlement_batches(id, store_id, organization_id)` + `ledger_entries(id, store_id, organization_id)` → `settlement_items`）从数据库约束层杜绝跨店数据串写。
+- **主键、类型与安全整数边界**：UUID 文本主键（`TEXT PRIMARY KEY`），全库零 `REAL` 浮点列；金额统一整数分（`*_fen INTEGER`），库存与配方统一整数单位（`*_qty INTEGER`），全部金额与库存数量列均通过 `CHECK` 强制限制在 JS 安全整数范围（`<= 9007199254740991`，有符号差值列 `>= -9007199254740991`）与合理业务下限内；时间统一 UTC ISO-8601 文本，营业日统一 `Asia/Shanghai` 北京时间 `YYYY-MM-DD`。
+- **作用域、防串店组合外键与多态来源完整性**：
+  - 业务表统一携带 `organization_id` / `store_id`；通过组合唯一键 + 组合外键（如 `orders(id, store_id)` → `order_items`/`order_events`、`inventory_batches(id, store_id, ingredient_id)` → `batch_movements`、`shipments(id, purchase_order_id, store_id, stage)` → `purchase_receipts`、`settlement_batches(id, store_id, organization_id)` + `ledger_entries(id, store_id, organization_id, amount_fen)` → `settlement_items`）从数据库约束层杜绝跨店串写、错原料与发运/签收阶段错配。
+  - `ledger_entries`、`inventory_movements`、`inventory_batches`、`batch_movements` 均配备多态来源存在性与组织/门店/原料一致性触发器，并禁止删除已被账本或库存引用的来源单据；`ledger_entries` 在数据库触发器与仓储层双重禁止普通 `DELETE`/`UPDATE`，冲销一律追加红字新流水。
+- **资金与单据金额勾稽约束**：
+  - `payment_intents` 强约束 `biz_type` 与 `order_id`/`purchase_order_id` 严格匹配，且金额不超过对应单据总额；`payment_transactions` 与 `payment_intents` 金额与渠道一致。
+  - `refunds` 触发器校验原交易必须 `succeeded`、零售退款必须关联精确原订单、单笔与累计非失败退款均不得超过原支付金额。
+  - `orders`/`order_items` 校验 `total_fen = subtotal_fen - discount_fen`、`paid_fen <= total_fen`、`refunded_fen <= paid_fen`、`line_total_fen = unit_price_fen * qty` 及明细汇总与小计勾稽。
+  - `settlement_items` 通过组合外键保证每条明细金额严格等于对应账本流水金额且每流水仅归集一次；`settlement_batches` 校验 `net_fen = gross_fen - refund_fen - fee_fen`、正式状态更新与仓储事务内校验 `net_fen = SUM(settlement_items.amount_fen)`，并通过部分唯一索引保证同门店同结算日仅允许一条正式批次。
 - **关键唯一约束**：
   - 身份：`user_identities(provider, app_id, subject)`
   - 门店商品：`store_products(store_id, product_id)`
   - 取餐号：`orders(store_id, business_date, pickup_no)`
-  - 采购分阶段签收：`purchase_receipts(purchase_order_id, stage)`
+  - 采购分阶段发运与签收：`shipments(purchase_order_id, stage)`、`purchase_receipts(purchase_order_id, stage)`
   - 原料批次：`inventory_batches(store_id, batch_no)`
   - 账本流水：`ledger_entries(source_type, source_id, entry_type, line_no)`
-  - 结算归集每流水仅一次：`settlement_items(ledger_entry_id)`
-  - 统一幂等键：`idempotency_keys(scope, idempotency_key)`（配合 `repositories/idempotency.mjs` 实现同键同参返原结果、同键异参/进行中返 `409`）
+  - 结算归集每流水仅一次：`settlement_items(ledger_entry_id)`；同门店同结算日正式批次唯一：`settlement_batches(store_id, settlement_date) WHERE status IN ('pending_payout','transferred','settled','carry_forward')`
+  - 统一幂等键：`idempotency_keys(namespace, idempotency_key)` 与 `(organization_id, COALESCE(store_id, ''), COALESCE(actor_user_id, ''), scope, idempotency_key)`；命名空间由服务端可信 `(organizationId, storeId, actorUserId, scope)` 构造，查询/重放/`complete`/`fail` 全程校验归属，已完成结果受状态机与触发器双重保护不可覆盖，请求哈希采用带类型标记的防原型污染规范化（`__proto__` 等特殊键互不碰撞），且资金类幂等记录强制 `retention_policy = 'permanent'` 永久保留、不参与过期清理（`purgeExpired` 仅清理 `ephemeral` 记录）。
 - **JSON 字段边界**：`snapshot_json` 仅作不可变成交快照，`metadata_json`/`ext_json`/`payload_json` 仅作非核心扩展，禁止把整份业务状态塞回单张 JSON 表。
 - **领域层隔离**：`server/db/repositories/` 下各仓储仅依赖抽象接口（`get`/`all`/`run`）与 `?` 参数绑定，严禁拼接 SQL、严禁直接引入 `node:sqlite`。
-- **事务纪律**：`server/db/transaction.mjs` 最外层使用 `BEGIN IMMEDIATE`，嵌套调用使用 `SAVEPOINT`，并在运行时拒绝返回 Promise 的异步回调（`ERR_ASYNC_TRANSACTION_FORBIDDEN`），强制保证事务短小同步、事务内零网络等待。
+- **事务纪律**：`server/db/transaction.mjs` 最外层使用 `BEGIN IMMEDIATE`，嵌套调用使用 `SAVEPOINT`；执行前即拒绝 `async` 回调，普通函数返回 Promise/thenable 立即回滚并失效事务句柄（`ERR_ASYNC_TRANSACTION_FORBIDDEN`）；事务提交或回滚结束后句柄立即失效，延迟微任务/定时器再次写入直接抛 `ERR_TRANSACTION_EXPIRED` 且绝不落库；`idempotency.executeInTransaction` 同步执行同套检查，确保异步 handler 绝不会提前标记 `completed`。
 
-### 5.5 PostgreSQL 迁移差异说明与强制切换触发条件
+### 5.5 PostgreSQL 类型映射、同步接口迁 PG 适配说明与强制切换条件
 
-1. **PG 迁移平滑映射**：
-   - `STRICT` 移除；`INTEGER` 布尔标志（`0/1`）映射为 `BOOLEAN` 或保持 `SMALLINT CHECK (IN (0, 1))`；UTC 时间文本映射为 `TIMESTAMPTZ`；`business_date GLOB '[0-9]...'` 映射为 `DATE` 或 `CHECK (business_date ~ '^\d{4}-\d{2}-\d{2}$')`；JSON 文本列映射为 `JSONB`；参数占位符由 `?` 转换为 `$1, $2, ...`（通过仓储层统一连接适配器封装）。
-2. **强制迁 PG 触发条件（任一满足即强制切换，不得继续以 SQLite 承压）**：
+1. **SQLite → PostgreSQL 类型与语法映射清单**：
+
+   | 语义类别 | SQLite (`001~008`) | PostgreSQL 目标类型 / 写法 | 注意事项 |
+   |---|---|---|---|
+   | 金额整数分（`*_fen`） | `INTEGER`（64 位有符号） | **`BIGINT`** | **严禁映射为 32 位 `INTEGER`**（超 2147 万元分即溢出）；保留 `CHECK (<= 9007199254740991)` 防止 JS 精度丢失 |
+   | 库存/配方整数数量（`*_qty`, `qty`, `low_stock_threshold`） | `INTEGER`（64 位有符号） | **`BIGINT`** | 与金额同口径，保留 `<= 9007199254740991` 上限约束 |
+   | 普通计数/行号/状态码（`line_no`, `version`, `response_status`） | `INTEGER` | `INTEGER` / `SMALLINT` | 保留原下限与范围 `CHECK` |
+   | 主键与外键 ID | `TEXT`（UUID） | `TEXT` 或 `UUID` | 过渡期可直接用 `TEXT` 保持零改造成本，或迁移脚本显式转换 `UUID` |
+   | 布尔标志（`0/1`） | `INTEGER CHECK (IN (0, 1))` | `BOOLEAN`（或过渡期 `SMALLINT CHECK (IN (0, 1))`） | 仓储层统一映射为 JS `boolean` |
+   | UTC 时间戳（`created_at`, `paid_at` 等） | `TEXT`（ISO-8601） | `TIMESTAMPTZ` | 始终存储 UTC，展示层按 `Asia/Shanghai` 格式化 |
+   | 营业日/结算日/效期日（`*_date`） | `TEXT CHECK (GLOB '[0-9]...')` | `DATE`（或 `TEXT CHECK (~ '^\d{4}-\d{2}-\d{2}$')`） | 北京时间日历日 `YYYY-MM-DD` |
+   | 快照与扩展 JSON（`*_json`） | `TEXT` | `JSONB` | 仅作快照与非核心扩展，不替代关系列 |
+   | 表级约束与索引 | `STRICT`、部分唯一索引、表达式唯一索引 | 移除 `STRICT`；部分/表达式唯一索引语法 PG 原生兼容 | `COALESCE(...)` 与 `WHERE status IN (...)` 索引可直接复用 |
+   | 触发器 | SQLite `CREATE TRIGGER ... BEGIN ... END` | `CREATE FUNCTION ... RETURNS TRIGGER` + `CREATE TRIGGER ... EXECUTE FUNCTION` | 迁移脚本逐条等价翻译；账本/退款/多态来源约束逻辑不变 |
+   | 参数占位符与并发参数 | `?`、`PRAGMA busy_timeout/synchronous/foreign_keys` | `$1, $2, ...`、连接池 + `lock_timeout` / `statement_timeout` / `synchronous_commit = on` | 外键在 PG 默认开启 |
+
+2. **同步接口迁 PG 的适配路径（Sync → Async 演进说明）**：
+   - **为何 SQLite 阶段必须保持同步事务**：Node.js 内置 `node:sqlite`（`DatabaseSync`）是同步单连接驱动，若在同步连接上允许 `async` 回调会导致事件循环交错读写同一连接、写锁被长异步等待占用且微任务在事务结束后穿透落库；因此 v0.6 阶段在 `withTransaction` 与 `idempotency.executeInTransaction` 中强制同步回调与作用域句柄失效机制。
+   - **v0.7 切换 PostgreSQL 时的分层适配方案**：
+     1. **领域服务与 HTTP 路由边界（已天然异步）**：上层 HTTP Handler 与用例服务本身均为 `async` 函数；v0.7 迁移至 `pg` / `postgres.js` 驱动时，将仓储契约与 `withTransaction` 统一升级为异步签名（`await repo.xxx(...)`、`await withTransaction(pool, async tx => ...)`），由 PG 适配器从连接池借出独占 `PoolClient` 执行 `BEGIN` / `SAVEPOINT` / `COMMIT` / `ROLLBACK`，并在结束后立即归还连接且使 `tx` 封装句柄失效。
+     2. **双驱动过渡期适配器**：切换期内如需继续在单测中保留 `:memory:` SQLite 跑核心业务测试，可提供一个极薄的异步包装层（`createAsyncSqliteAdapter(syncDb)`）对外暴露统一的 `async get/all/run/withTransaction` 契约，但底层执行 SQLite 事务时仍要求业务回调不得在事务内等待外部网络/磁盘 I/O，确保双引擎下事务语义等价。
+     3. **跨引擎不变式**：无论 SQLite（同步）还是 PG（异步），外部网络调用（如微信支付下单/查单/退款 HTTP 请求）一律置于数据库事务之外，通过 `idempotency_keys`（归属命名空间 + 资金永久保留）与状态机衔接，严禁持锁等外部 I/O。
+
+3. **强制迁 PG 触发条件（任一满足即强制切换，不得继续以 SQLite 承压）**：
    - 上线第二家正式门店、或首家加盟店独立主体结算；
    - 接入微信支付真实交易；
    - 部署多服务实例，或拆分独立支付回调/结算服务；
    - 正式云服务器落实上线；
    - 出现频繁写锁等待或备份恢复演练不达标。
-3. **运行期预警红线**：写冲突率 `> 0.1%`、写接口 `P95 > 500ms`、磁盘占用 `> 70%`、完整恢复耗时 `> 30min`。
+4. **运行期预警红线**：写冲突率 `> 0.1%`、写接口 `P95 > 500ms`、磁盘占用 `> 70%`、完整恢复耗时 `> 30min`。
 
 ### 5.6 运行时版本与 Altare Node v22.14 可用性验证方法
 
 - **CI 与本地基线**：GitHub Actions CI 使用 `actions/setup-node@v4` 的 Node 22 最新维护版，本地开发环境为 Node 24；自 Node.js `v22.13.0` 起 `node:sqlite` 已无需 `--experimental-sqlite` 标志即可直接 `import('node:sqlite')`，所有数据库测试均在 CI 中全量实跑，**严禁跳过测试充数**。
-- **Altare（Node v22.14）现场验证命令**：在部署内测前于 Altare 终端执行以下命令核验 `node:sqlite`、SQLite 引擎版本、WAL 与 `STRICT` 支持，以及完整建库迁移：
+- **Altare（Node v22.14）现场验证命令**：在部署内测前于 Altare 终端执行以下命令核验 `node:sqlite`、SQLite 引擎版本、WAL 与 `STRICT` 支持，以及完整建库迁移（使用独立临时子目录，禁止直接将数据库放在 `/tmp` 根目录）：
 
 ```bash
 # 1. 核验 Node 版本、node:sqlite 直接导入与 SQLite 引擎版本
 node -e "import('node:sqlite').then(m => { const db = new m.DatabaseSync(':memory:'); console.log({ node: process.version, sqlite: db.prepare('SELECT sqlite_version() AS v').get().v }); db.close(); })"
 
-# 2. 在临时文件上验证 WAL + STRICT + 001~008 全量迁移
-npm run db:init -- --db /tmp/xunwei-altare-check.sqlite --json && rm -f /tmp/xunwei-altare-check.sqlite*
+# 2. 在独立临时子目录上验证 WAL + STRICT + 001~008 全量迁移
+TMP_CHECK_DIR=$(mktemp -d /tmp/xunwei-altare-check-XXXXXX) && npm run db:init -- --db "$TMP_CHECK_DIR/data/xunwei.sqlite" --json && rm -rf "$TMP_CHECK_DIR"
 
 # 3. 执行数据库全量测试（确保零跳过、全通过）
 node --test tests/database.test.mjs

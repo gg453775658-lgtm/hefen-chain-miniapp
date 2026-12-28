@@ -15,6 +15,10 @@ export {
 
 export {
   AsyncTransactionError,
+  TransactionExpiredError,
+  TransactionRollbackError,
+  isThenable,
+  assertSyncCallback,
   withTransaction,
   isInTransaction,
   getTransactionDepth,
@@ -24,6 +28,7 @@ export {
   DEFAULT_MIGRATIONS_DIR,
   MigrationError,
   computeMigrationChecksum,
+  assertNoTransactionControlStatements,
   ensureSchemaMigrationsTable,
   loadMigrationFiles,
   listAppliedMigrations,
@@ -38,6 +43,9 @@ export { createLedgerRepository } from './repositories/ledger.mjs';
 export {
   DEFAULT_IDEMPOTENCY_TTL_MS,
   IdempotencyConflictError,
+  buildIdempotencyNamespace,
+  isFinancialScope,
+  resolveRetentionPolicy,
   computeRequestHash,
   createIdempotencyRepository,
 } from './repositories/idempotency.mjs';

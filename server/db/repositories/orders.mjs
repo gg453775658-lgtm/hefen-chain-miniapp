@@ -12,6 +12,13 @@ function assertNonNegInt(value, field) {
   return value;
 }
 
+function assertPosInt(value, field) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(`${field} 必须为正安全整数`);
+  }
+  return value;
+}
+
 function parseJsonSafe(raw, fallback) {
   if (typeof raw !== 'string') return fallback;
   try {
@@ -90,6 +97,30 @@ export function createOrdersRepository(db) {
     throw new TypeError('createOrdersRepository 需要抽象数据库连接接口（get/all/run）');
   }
 
+  function fetchOrderOnHandle(handle, orderId, storeId = null) {
+    const orderRow = storeId
+      ? handle.get('SELECT * FROM orders WHERE id = ? AND store_id = ?', [orderId, storeId])
+      : handle.get('SELECT * FROM orders WHERE id = ?', [orderId]);
+    if (!orderRow) return null;
+    const items = (
+      storeId
+        ? handle.all('SELECT * FROM order_items WHERE order_id = ? AND store_id = ? ORDER BY line_no ASC', [
+            orderId,
+            storeId,
+          ])
+        : handle.all('SELECT * FROM order_items WHERE order_id = ? ORDER BY line_no ASC', [orderId])
+    ).map(mapOrderItem);
+    const events = (
+      storeId
+        ? handle.all(
+            'SELECT * FROM order_events WHERE order_id = ? AND store_id = ? ORDER BY created_at ASC, id ASC',
+            [orderId, storeId]
+          )
+        : handle.all('SELECT * FROM order_events WHERE order_id = ? ORDER BY created_at ASC, id ASC', [orderId])
+    ).map(mapOrderEvent);
+    return { ...mapOrder(orderRow), items, events };
+  }
+
   return {
     createOrderWithItems(input, now = new Date()) {
       const orderId = input.id || randomUUID();
@@ -100,6 +131,41 @@ export function createOrdersRepository(db) {
       const paidFen = assertNonNegInt(input.paidFen ?? 0, 'paidFen');
       const refundedFen = assertNonNegInt(input.refundedFen ?? 0, 'refundedFen');
       const items = Array.isArray(input.items) ? input.items : [];
+
+      if (discountFen > subtotalFen) {
+        throw new RangeError(`discountFen(${discountFen}) 不得大于 subtotalFen(${subtotalFen})`);
+      }
+      if (subtotalFen - discountFen !== totalFen) {
+        throw new RangeError(
+          `订单金额勾稽失败：subtotalFen(${subtotalFen}) - discountFen(${discountFen}) !== totalFen(${totalFen})`
+        );
+      }
+      if (paidFen > totalFen) {
+        throw new RangeError(`paidFen(${paidFen}) 不得大于 totalFen(${totalFen})`);
+      }
+      if (refundedFen > paidFen) {
+        throw new RangeError(`refundedFen(${refundedFen}) 不得大于 paidFen(${paidFen})`);
+      }
+
+      let itemsSum = 0;
+      for (const item of items) {
+        const unitPriceFen = assertNonNegInt(item.unitPriceFen, 'unitPriceFen');
+        const qty = assertPosInt(item.qty, 'qty');
+        const lineTotalFen = assertNonNegInt(item.lineTotalFen, 'lineTotalFen');
+        const expectedLine = unitPriceFen * qty;
+        if (!Number.isSafeInteger(expectedLine) || lineTotalFen !== expectedLine) {
+          throw new RangeError(
+            `订单明细金额勾稽失败：unitPriceFen(${unitPriceFen}) * qty(${qty}) !== lineTotalFen(${lineTotalFen})`
+          );
+        }
+        itemsSum += lineTotalFen;
+        if (!Number.isSafeInteger(itemsSum)) {
+          throw new RangeError('订单明细汇总超出安全整数范围');
+        }
+      }
+      if (itemsSum !== subtotalFen) {
+        throw new RangeError(`订单明细合计(${itemsSum})与订单小计(${subtotalFen})不一致`);
+      }
 
       return withTransaction(db, tx => {
         tx.run(
@@ -156,7 +222,7 @@ export function createOrdersRepository(db) {
               item.productNameSnapshot,
               item.variantNameSnapshot || '',
               assertNonNegInt(item.unitPriceFen, 'unitPriceFen'),
-              item.qty,
+              assertPosInt(item.qty, 'qty'),
               assertNonNegInt(item.lineTotalFen, 'lineTotalFen'),
               JSON.stringify(item.optionsSnapshot || {}),
               ts,
@@ -183,35 +249,16 @@ export function createOrdersRepository(db) {
           ]
         );
 
-        return this.getOrderById(orderId);
+        return fetchOrderOnHandle(tx, orderId);
       });
     },
 
     getOrderById(orderId) {
-      const orderRow = db.get('SELECT * FROM orders WHERE id = ?', [orderId]);
-      if (!orderRow) return null;
-      const items = db
-        .all('SELECT * FROM order_items WHERE order_id = ? ORDER BY line_no ASC', [orderId])
-        .map(mapOrderItem);
-      const events = db
-        .all('SELECT * FROM order_events WHERE order_id = ? ORDER BY created_at ASC, id ASC', [orderId])
-        .map(mapOrderEvent);
-      return { ...mapOrder(orderRow), items, events };
+      return fetchOrderOnHandle(db, orderId);
     },
 
     getOrderByIdForStore(orderId, storeId) {
-      const orderRow = db.get('SELECT * FROM orders WHERE id = ? AND store_id = ?', [orderId, storeId]);
-      if (!orderRow) return null;
-      const items = db
-        .all('SELECT * FROM order_items WHERE order_id = ? AND store_id = ? ORDER BY line_no ASC', [orderId, storeId])
-        .map(mapOrderItem);
-      const events = db
-        .all(
-          'SELECT * FROM order_events WHERE order_id = ? AND store_id = ? ORDER BY created_at ASC, id ASC',
-          [orderId, storeId]
-        )
-        .map(mapOrderEvent);
-      return { ...mapOrder(orderRow), items, events };
+      return fetchOrderOnHandle(db, orderId, storeId);
     },
 
     listOrdersByStoreAndDate(storeId, businessDate) {
@@ -258,7 +305,7 @@ export function createOrdersRepository(db) {
           ]
         );
 
-        return this.getOrderByIdForStore(orderId, storeId);
+        return fetchOrderOnHandle(tx, orderId, storeId);
       });
     },
 

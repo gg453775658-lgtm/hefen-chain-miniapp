@@ -93,6 +93,38 @@ function tryChmod(targetPath, mode) {
   }
 }
 
+/**
+ * 仅对程序本次新建的专用数据目录设置 0700；
+ * 已存在的目录（特别是 /tmp 等公共目录或既有业务目录）一律不改动其权限。
+ */
+function ensurePrivateParentDir(filePath) {
+  const parentDir = dirname(filePath);
+  if (existsSync(parentDir)) {
+    return [];
+  }
+  const missingDirs = [];
+  let cursor = parentDir;
+  while (cursor && !existsSync(cursor)) {
+    missingDirs.push(cursor);
+    const next = dirname(cursor);
+    if (next === cursor) break;
+    cursor = next;
+  }
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  for (let i = missingDirs.length - 1; i >= 0; i--) {
+    tryChmod(missingDirs[i], 0o700);
+  }
+  return missingDirs;
+}
+
+function restrictDbFilePermissions(dbPath) {
+  for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+    if (existsSync(target)) {
+      tryChmod(target, 0o600);
+    }
+  }
+}
+
 export function readDatabasePragmas(rawDb) {
   const journalModeRow = rawDb.prepare('PRAGMA journal_mode').get();
   const foreignKeysRow = rawDb.prepare('PRAGMA foreign_keys').get();
@@ -130,15 +162,25 @@ export function openDatabase(options = {}) {
   const busyTimeoutMs = normalizeBusyTimeoutMs(rawBusyTimeoutMs);
 
   if (!inMemory) {
-    const parentDir = dirname(resolvedPath);
-    if (!existsSync(parentDir)) {
-      mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-    }
-    tryChmod(parentDir, 0o700);
+    ensurePrivateParentDir(resolvedPath);
   }
 
   const rawDb = new sqlite.DatabaseSync(resolvedPath);
   let closed = false;
+  let walSecured = false;
+  let shmSecured = false;
+
+  const ensureSidecarPermissions = () => {
+    if (inMemory) return;
+    if (!walSecured && existsSync(`${resolvedPath}-wal`)) {
+      tryChmod(`${resolvedPath}-wal`, 0o600);
+      walSecured = true;
+    }
+    if (!shmSecured && existsSync(`${resolvedPath}-shm`)) {
+      tryChmod(`${resolvedPath}-shm`, 0o600);
+      shmSecured = true;
+    }
+  };
 
   try {
     rawDb.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
@@ -163,8 +205,10 @@ export function openDatabase(options = {}) {
       );
     }
 
-    if (!inMemory && existsSync(resolvedPath)) {
-      tryChmod(resolvedPath, 0o600);
+    if (!inMemory) {
+      restrictDbFilePermissions(resolvedPath);
+      walSecured = existsSync(`${resolvedPath}-wal`);
+      shmSecured = existsSync(`${resolvedPath}-shm`);
     }
 
     const ensureOpen = () => {
@@ -198,6 +242,7 @@ export function openDatabase(options = {}) {
       run(sql, params) {
         ensureOpen();
         const res = invokeStatement(rawDb.prepare(sql), 'run', params);
+        ensureSidecarPermissions();
         return {
           changes: Number(res?.changes ?? 0),
           lastInsertRowid: res?.lastInsertRowid ?? null,
@@ -207,6 +252,7 @@ export function openDatabase(options = {}) {
       exec(sql) {
         ensureOpen();
         rawDb.exec(sql);
+        ensureSidecarPermissions();
       },
 
       getInfo() {
@@ -234,6 +280,9 @@ export function openDatabase(options = {}) {
 
       close() {
         if (closed) return;
+        if (!inMemory) {
+          restrictDbFilePermissions(resolvedPath);
+        }
         closed = true;
         rawDb.close();
       },

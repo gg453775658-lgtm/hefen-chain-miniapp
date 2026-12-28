@@ -19,6 +19,13 @@ function assertSafeInt(value, field) {
   return value;
 }
 
+function assertNonNegSafeInt(value, field) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${field} 必须为非负安全整数（分）`);
+  }
+  return value;
+}
+
 function parseJsonSafe(raw, fallback) {
   if (typeof raw !== 'string') return fallback;
   try {
@@ -89,6 +96,15 @@ export function createLedgerRepository(db) {
     throw new TypeError('createLedgerRepository 需要抽象数据库连接接口（get/all/run）');
   }
 
+  function fetchSettlementBatchOnHandle(handle, batchId) {
+    const row = handle.get('SELECT * FROM settlement_batches WHERE id = ?', [batchId]);
+    if (!row) return null;
+    const items = handle
+      .all('SELECT * FROM settlement_items WHERE settlement_batch_id = ? ORDER BY created_at ASC, id ASC', [batchId])
+      .map(mapSettlementItem);
+    return { ...mapSettlementBatch(row), items };
+  }
+
   return {
     appendEntry(input, now = new Date()) {
       const id = input.id || randomUUID();
@@ -156,12 +172,72 @@ export function createLedgerRepository(db) {
         .map(mapLedgerEntry);
     },
 
+    /**
+     * 同事务创建结算批次与明细，并强制校验金额勾稽：
+     * 1. net_fen = gross_fen - refund_fen - fee_fen
+     * 2. 每条明细 amount_fen === 对应 ledger_entries.amount_fen（且同组织同门店）
+     * 3. 批次 net_fen === SUM(settlement_items.amount_fen)
+     */
     createSettlementBatchWithItems(input, now = new Date()) {
       const batchId = input.id || randomUUID();
       const ts = nowIso(now);
       const items = Array.isArray(input.items) ? input.items : [];
+      const grossFen = assertNonNegSafeInt(input.grossFen ?? 0, 'grossFen');
+      const refundFen = assertNonNegSafeInt(input.refundFen ?? 0, 'refundFen');
+      const feeFen = assertNonNegSafeInt(input.feeFen ?? 0, 'feeFen');
+      const netFen = assertSafeInt(input.netFen ?? 0, 'netFen');
+
+      if (grossFen - refundFen - feeFen !== netFen) {
+        const err = new RangeError(
+          `结算批次净额勾稽失败：grossFen(${grossFen}) - refundFen(${refundFen}) - feeFen(${feeFen}) !== netFen(${netFen})`
+        );
+        err.code = 'ERR_SETTLEMENT_NET_MISMATCH';
+        throw err;
+      }
+
+      if ((grossFen > 0 || refundFen > 0 || feeFen > 0 || netFen !== 0) && items.length === 0) {
+        const err = new RangeError('非零结算批次必须包含至少一条结算明细');
+        err.code = 'ERR_SETTLEMENT_ITEMS_REQUIRED';
+        throw err;
+      }
 
       return withTransaction(db, tx => {
+        let computedSum = 0;
+        for (const item of items) {
+          const itemAmountFen = assertSafeNonZeroInt(item.amountFen, 'item.amountFen');
+          const itemOrgId = item.organizationId || input.organizationId;
+          const itemStoreId = item.storeId || input.storeId;
+
+          const ledgerRow = tx.get(
+            'SELECT id, organization_id, store_id, amount_fen FROM ledger_entries WHERE id = ?',
+            [item.ledgerEntryId]
+          );
+          if (ledgerRow) {
+            if (ledgerRow.organization_id === itemOrgId && ledgerRow.store_id === itemStoreId) {
+              if (ledgerRow.amount_fen !== itemAmountFen) {
+                const err = new RangeError(
+                  `结算明细金额(${itemAmountFen})与账本流水(${ledgerRow.id})金额(${ledgerRow.amount_fen})不一致`
+                );
+                err.code = 'ERR_SETTLEMENT_ITEM_AMOUNT_MISMATCH';
+                throw err;
+              }
+            }
+          }
+
+          computedSum += itemAmountFen;
+          if (!Number.isSafeInteger(computedSum)) {
+            throw new RangeError('结算明细金额汇总超出安全整数范围');
+          }
+        }
+
+        if (computedSum !== netFen) {
+          const err = new RangeError(
+            `结算批次净额(${netFen})与结算明细合计(${computedSum})不一致`
+          );
+          err.code = 'ERR_SETTLEMENT_NET_MISMATCH';
+          throw err;
+        }
+
         tx.run(
           `INSERT INTO settlement_batches (
             id, organization_id, store_id, batch_no, settlement_date, period_start_date, period_end_date,
@@ -176,10 +252,10 @@ export function createLedgerRepository(db) {
             input.settlementDate,
             input.periodStartDate,
             input.periodEndDate,
-            assertSafeInt(input.grossFen ?? 0, 'grossFen'),
-            assertSafeInt(input.refundFen ?? 0, 'refundFen'),
-            assertSafeInt(input.feeFen ?? 0, 'feeFen'),
-            assertSafeInt(input.netFen ?? 0, 'netFen'),
+            grossFen,
+            refundFen,
+            feeFen,
+            netFen,
             input.status || 'pending_payout',
             input.isSimulated === false ? 0 : 1,
             input.createdByUserId ?? null,
@@ -201,28 +277,39 @@ export function createLedgerRepository(db) {
               item.organizationId || input.organizationId,
               item.storeId || input.storeId,
               item.ledgerEntryId,
-              assertSafeInt(item.amountFen, 'amountFen'),
+              assertSafeNonZeroInt(item.amountFen, 'amountFen'),
               ts,
             ]
           );
         }
 
-        return this.getSettlementBatchById(batchId);
+        const sumRow = tx.get(
+          'SELECT COALESCE(SUM(amount_fen), 0) AS total FROM settlement_items WHERE settlement_batch_id = ?',
+          [batchId]
+        );
+        if (Number(sumRow?.total ?? 0) !== netFen) {
+          const err = new RangeError(
+            `结算批次落库复核失败：明细合计(${sumRow?.total}) !== 批次净额(${netFen})`
+          );
+          err.code = 'ERR_SETTLEMENT_NET_MISMATCH';
+          throw err;
+        }
+
+        return fetchSettlementBatchOnHandle(tx, batchId);
       });
     },
 
     getSettlementBatchById(batchId) {
-      const row = db.get('SELECT * FROM settlement_batches WHERE id = ?', [batchId]);
-      if (!row) return null;
-      const items = db
-        .all('SELECT * FROM settlement_items WHERE settlement_batch_id = ? ORDER BY created_at ASC, id ASC', [batchId])
-        .map(mapSettlementItem);
-      return { ...mapSettlementBatch(row), items };
+      return fetchSettlementBatchOnHandle(db, batchId);
     },
 
-    deleteEntry(entryId) {
-      const res = db.run('DELETE FROM ledger_entries WHERE id = ?', [entryId]);
-      return res.changes > 0;
+    /**
+     * 账本遵循只追加记账原则，严禁普通删除；冲销必须通过 appendEntry 写入新红字冲销记录。
+     */
+    deleteEntry() {
+      const err = new Error('账本流水采用只追加记账规则，禁止直接删除；如需冲销请追加新冲销流水记录');
+      err.code = 'ERR_LEDGER_DELETE_FORBIDDEN';
+      throw err;
     },
   };
 }

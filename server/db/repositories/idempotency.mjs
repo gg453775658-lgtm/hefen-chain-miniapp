@@ -1,7 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { withTransaction } from '../transaction.mjs';
+import {
+  AsyncTransactionError,
+  assertSyncCallback,
+  isThenable,
+  withTransaction,
+} from '../transaction.mjs';
 
 export const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 资金类幂等作用域识别规则：
+ * 资金类幂等记录强制使用 `retention_policy = 'permanent'` 永久保留（不参与 purgeExpired 清理，
+ * 数据库层另有 BEFORE DELETE 触发器兜底拦截），确保历史支付/退款/结算/采购资金操作
+ * 不会因过期清理而被重复执行。
+ */
+const FINANCIAL_SCOPE_RE =
+  /(?:^|[:/_-])(pay|payment|payments|refund|refunds|settle|settlement|settlements|ledger|wallet|payout|offset|recharge|topup|order|orders|purchase)(?:$|[:/_-])/i;
 
 export class IdempotencyConflictError extends Error {
   constructor(message, code = 'ERR_IDEMPOTENCY_CONFLICT', details = {}) {
@@ -13,25 +27,140 @@ export class IdempotencyConflictError extends Error {
   }
 }
 
-function canonicalize(value) {
-  if (value === null || typeof value !== 'object') {
-    return value;
+function assertNonEmptyString(value, field) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new TypeError(`${field} 不能为空`);
   }
-  if (Array.isArray(value)) {
-    return value.map(canonicalize);
+  return value.trim();
+}
+
+function normalizeOptionalId(value, field) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new TypeError(`${field} 若提供则必须为非空字符串`);
   }
-  const out = {};
-  for (const key of Object.keys(value).sort()) {
-    const v = value[key];
-    if (v !== undefined) {
-      out[key] = canonicalize(v);
+  return value.trim();
+}
+
+/**
+ * 由服务端可信身份（organizationId / storeId / actorUserId）与业务范围（scope）
+ * 构造无碰撞的归属命名空间，彻底隔离跨组织、跨门店、跨账号的相同幂等键。
+ */
+export function buildIdempotencyNamespace({
+  scope,
+  organizationId,
+  storeId = null,
+  actorUserId = null,
+} = {}) {
+  const normScope = assertNonEmptyString(scope, 'scope');
+  const normOrg = assertNonEmptyString(organizationId, 'organizationId');
+  const normStore = normalizeOptionalId(storeId, 'storeId');
+  const normActor = normalizeOptionalId(actorUserId, 'actorUserId');
+
+  const encodeOpt = val => (val === null ? 'null' : `v:${encodeURIComponent(val)}`);
+  return [
+    `org=v:${encodeURIComponent(normOrg)}`,
+    `store=${encodeOpt(normStore)}`,
+    `actor=${encodeOpt(normActor)}`,
+    `scope=v:${encodeURIComponent(normScope)}`,
+  ].join('|');
+}
+
+function normalizeOwnerContext(input) {
+  if (!input || typeof input !== 'object') {
+    throw new TypeError('幂等操作必须显式提供归属对象 { scope, idempotencyKey, organizationId, storeId?, actorUserId? }');
+  }
+  const scope = assertNonEmptyString(input.scope, 'scope');
+  const idempotencyKey = assertNonEmptyString(input.idempotencyKey, 'idempotencyKey');
+  const organizationId = assertNonEmptyString(input.organizationId, 'organizationId');
+  const storeId = normalizeOptionalId(input.storeId, 'storeId');
+  const actorUserId = normalizeOptionalId(input.actorUserId, 'actorUserId');
+  const namespace = buildIdempotencyNamespace({ scope, organizationId, storeId, actorUserId });
+  return { scope, idempotencyKey, organizationId, storeId, actorUserId, namespace };
+}
+
+export function isFinancialScope(scope) {
+  return typeof scope === 'string' && FINANCIAL_SCOPE_RE.test(scope);
+}
+
+export function resolveRetentionPolicy({ scope, isFinancial, retentionPolicy } = {}) {
+  const financialByScope = isFinancialScope(scope);
+  if (retentionPolicy !== undefined && retentionPolicy !== null) {
+    if (retentionPolicy !== 'ephemeral' && retentionPolicy !== 'permanent') {
+      throw new RangeError(`不支持的 retentionPolicy：${retentionPolicy}`);
     }
+    if (retentionPolicy === 'ephemeral' && (financialByScope || isFinancial === true)) {
+      throw new RangeError(`资金类幂等作用域 ${scope} 禁止降级为 ephemeral 清理策略`);
+    }
+    return retentionPolicy;
   }
-  return out;
+  if (isFinancial === false && financialByScope) {
+    throw new RangeError(`资金类幂等作用域 ${scope} 禁止关闭永久保留策略`);
+  }
+  if (isFinancial === true || financialByScope) {
+    return 'permanent';
+  }
+  return 'ephemeral';
+}
+
+/**
+ * 安全带类型标记的确定性规范化序列化：
+ * - 不构造中间普通对象、不触发 Object.prototype.__proto__ setter，彻底杜绝原型污染与键丢失；
+ * - 对对象自有可枚举键按 UTF-16 码元字典序稳定排序（含 __proto__ / constructor / prototype）；
+ * - 带显式类型前缀，确保 null / boolean / number / string / array / object 互不碰撞。
+ */
+function canonicalSerialize(value, seen = new Set()) {
+  if (value === null || value === undefined) {
+    return 'null';
+  }
+  const type = typeof value;
+  if (type === 'boolean') {
+    return value ? 'b:true' : 'b:false';
+  }
+  if (type === 'number') {
+    if (!Number.isFinite(value)) {
+      return `nf:${String(value)}`;
+    }
+    return `n:${Object.is(value, -0) ? '0' : String(value)}`;
+  }
+  if (type === 'bigint') {
+    return `bi:${value.toString()}`;
+  }
+  if (type === 'string') {
+    return `s:${JSON.stringify(value)}`;
+  }
+  if (type !== 'object') {
+    throw new TypeError(`不支持对 ${type} 类型进行幂等请求哈希规范化`);
+  }
+
+  if (seen.has(value)) {
+    throw new TypeError('幂等请求参数存在循环引用，无法计算哈希');
+  }
+  seen.add(value);
+  try {
+    if (value instanceof Date) {
+      return `d:${JSON.stringify(value.toISOString())}`;
+    }
+    if (Array.isArray(value)) {
+      const items = value.map(item => (item === undefined ? 'u:undef' : canonicalSerialize(item, seen)));
+      return `a:[${items.join(',')}]`;
+    }
+    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const pairs = [];
+    for (const key of keys) {
+      const propVal = value[key];
+      if (propVal !== undefined) {
+        pairs.push(`${JSON.stringify(key)}:${canonicalSerialize(propVal, seen)}`);
+      }
+    }
+    return `o:{${pairs.join(',')}}`;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 export function computeRequestHash(payload) {
-  const serialized = JSON.stringify(canonicalize(payload ?? null));
+  const serialized = canonicalSerialize(payload ?? null);
   return createHash('sha256').update(serialized).digest('hex');
 }
 
@@ -48,9 +177,11 @@ function mapRecord(row) {
   if (!row) return null;
   return {
     id: row.id,
+    namespace: row.namespace,
     scope: row.scope,
     idempotencyKey: row.idempotency_key,
     requestHash: row.request_hash,
+    retentionPolicy: row.retention_policy,
     status: row.status,
     responseStatus: row.response_status,
     responseBody: parseJsonSafe(row.response_body_json, null),
@@ -63,157 +194,223 @@ function mapRecord(row) {
   };
 }
 
+function matchesOwnership(row, owner) {
+  if (!row) return false;
+  return (
+    row.namespace === owner.namespace &&
+    row.scope === owner.scope &&
+    row.idempotency_key === owner.idempotencyKey &&
+    row.organization_id === owner.organizationId &&
+    (row.store_id ?? null) === owner.storeId &&
+    (row.actor_user_id ?? null) === owner.actorUserId
+  );
+}
+
 export function createIdempotencyRepository(db) {
   if (!db || typeof db.get !== 'function' || typeof db.all !== 'function' || typeof db.run !== 'function') {
     throw new TypeError('createIdempotencyRepository 需要抽象数据库连接接口（get/all/run）');
   }
 
-  return {
-    getKey(scope, idempotencyKey) {
-      return mapRecord(
-        db.get(
-          'SELECT * FROM idempotency_keys WHERE scope = ? AND idempotency_key = ?',
-          [scope, idempotencyKey]
-        )
+  function fetchByOwner(handle, owner) {
+    const row = handle.get(
+      'SELECT * FROM idempotency_keys WHERE namespace = ? AND idempotency_key = ?',
+      [owner.namespace, owner.idempotencyKey]
+    );
+    if (!row || !matchesOwnership(row, owner)) {
+      return null;
+    }
+    return mapRecord(row);
+  }
+
+  function claimOrReplayOnHandle(tx, input, now = new Date()) {
+    const owner = normalizeOwnerContext(input);
+    const {
+      payload,
+      requestHash: explicitHash,
+      ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS,
+      retryFailed = false,
+      isFinancial,
+      retentionPolicy,
+    } = input;
+
+    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
+      throw new RangeError('ttlMs 必须为正安全整数毫秒值');
+    }
+
+    const resolvedRetention = resolveRetentionPolicy({
+      scope: owner.scope,
+      isFinancial,
+      retentionPolicy,
+    });
+    const requestHash = explicitHash || computeRequestHash(payload);
+    const ts = now.toISOString();
+    const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+
+    const existingRow = tx.get(
+      'SELECT * FROM idempotency_keys WHERE namespace = ? AND idempotency_key = ?',
+      [owner.namespace, owner.idempotencyKey]
+    );
+
+    if (existingRow) {
+      if (!matchesOwnership(existingRow, owner)) {
+        throw new IdempotencyConflictError(
+          `幂等键 ${owner.scope}:${owner.idempotencyKey} 归属校验失败`,
+          'ERR_IDEMPOTENCY_OWNERSHIP_MISMATCH',
+          { scope: owner.scope, idempotencyKey: owner.idempotencyKey }
+        );
+      }
+      const existing = mapRecord(existingRow);
+      if (existing.requestHash !== requestHash) {
+        throw new IdempotencyConflictError(
+          `幂等键 ${owner.scope}:${owner.idempotencyKey} 已被不同请求参数占用`,
+          'ERR_IDEMPOTENCY_CONFLICT',
+          { scope: owner.scope, idempotencyKey: owner.idempotencyKey }
+        );
+      }
+      if (existing.status === 'completed') {
+        return {
+          outcome: 'replay',
+          responseStatus: existing.responseStatus,
+          responseBody: existing.responseBody,
+          record: existing,
+        };
+      }
+      if (existing.status === 'in_progress') {
+        throw new IdempotencyConflictError(
+          `幂等键 ${owner.scope}:${owner.idempotencyKey} 对应请求正在处理中，请稍后重试`,
+          'ERR_IDEMPOTENCY_IN_PROGRESS',
+          { scope: owner.scope, idempotencyKey: owner.idempotencyKey }
+        );
+      }
+      if (existing.status === 'failed') {
+        if (retryFailed) {
+          tx.run(
+            `UPDATE idempotency_keys
+               SET status = 'in_progress', response_status = NULL, response_body_json = NULL,
+                   expires_at = ?, updated_at = ?
+             WHERE id = ? AND namespace = ? AND status = 'failed'`,
+            [expiresAt, ts, existing.id, owner.namespace]
+          );
+          return {
+            outcome: 'claimed',
+            record: fetchByOwner(tx, owner),
+          };
+        }
+        return {
+          outcome: 'replay',
+          responseStatus: existing.responseStatus,
+          responseBody: existing.responseBody,
+          record: existing,
+        };
+      }
+    }
+
+    const id = randomUUID();
+    tx.run(
+      `INSERT INTO idempotency_keys (
+        id, namespace, scope, idempotency_key, request_hash, retention_policy,
+        status, response_status, response_body_json,
+        organization_id, store_id, actor_user_id, expires_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'in_progress', NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        owner.namespace,
+        owner.scope,
+        owner.idempotencyKey,
+        requestHash,
+        resolvedRetention,
+        owner.organizationId,
+        owner.storeId,
+        owner.actorUserId,
+        expiresAt,
+        ts,
+        ts,
+      ]
+    );
+
+    return {
+      outcome: 'claimed',
+      record: fetchByOwner(tx, owner),
+    };
+  }
+
+  function transitionStateOnHandle(tx, ownerInput, targetStatus, { responseStatus, responseBody = null }, now = new Date()) {
+    const owner = normalizeOwnerContext(ownerInput);
+    const existingRow = tx.get(
+      'SELECT * FROM idempotency_keys WHERE namespace = ? AND idempotency_key = ?',
+      [owner.namespace, owner.idempotencyKey]
+    );
+    if (!existingRow || !matchesOwnership(existingRow, owner)) {
+      return null;
+    }
+    if (existingRow.status === 'completed') {
+      throw new IdempotencyConflictError(
+        `幂等键 ${owner.scope}:${owner.idempotencyKey} 已完成，禁止覆盖结果`,
+        'ERR_IDEMPOTENCY_ALREADY_COMPLETED',
+        { scope: owner.scope, idempotencyKey: owner.idempotencyKey }
       );
+    }
+    if (existingRow.status !== 'in_progress') {
+      throw new IdempotencyConflictError(
+        `幂等键 ${owner.scope}:${owner.idempotencyKey} 当前状态为 ${existingRow.status}，不允许流转至 ${targetStatus}`,
+        'ERR_IDEMPOTENCY_INVALID_STATE',
+        { scope: owner.scope, idempotencyKey: owner.idempotencyKey, currentStatus: existingRow.status, targetStatus }
+      );
+    }
+
+    const ts = now.toISOString();
+    const res = tx.run(
+      `UPDATE idempotency_keys
+         SET status = ?, response_status = ?, response_body_json = ?, updated_at = ?
+       WHERE id = ? AND namespace = ? AND status = 'in_progress'`,
+      [targetStatus, responseStatus, JSON.stringify(responseBody), ts, existingRow.id, owner.namespace]
+    );
+    if (res.changes !== 1) {
+      throw new IdempotencyConflictError(
+        `幂等键 ${owner.scope}:${owner.idempotencyKey} 状态并发变更，更新被拒绝`,
+        'ERR_IDEMPOTENCY_INVALID_STATE',
+        { scope: owner.scope, idempotencyKey: owner.idempotencyKey }
+      );
+    }
+    return fetchByOwner(tx, owner);
+  }
+
+  return {
+    getKey(ownerInput) {
+      const owner = normalizeOwnerContext(ownerInput);
+      return fetchByOwner(db, owner);
     },
 
     /**
-     * 语义：
+     * 语义（全部按服务端可信归属 namespace 隔离）：
      * - 首次出现：落库为 in_progress 并返回 { outcome: 'claimed', record }
-     * - 同键同参且已完成：返回 { outcome: 'replay', responseStatus, responseBody, record }
-     * - 同键同参且进行中：抛出 409 ERR_IDEMPOTENCY_IN_PROGRESS
-     * - 同键异参（request_hash 不一致）：抛出 409 ERR_IDEMPOTENCY_CONFLICT
+     * - 同归属同键同参且已完成：返回 { outcome: 'replay', responseStatus, responseBody, record }
+     * - 同归属同键同参且进行中：抛出 409 ERR_IDEMPOTENCY_IN_PROGRESS
+     * - 同归属同键异参（request_hash 不一致）：抛出 409 ERR_IDEMPOTENCY_CONFLICT
+     * - 跨组织/跨门店/跨账号同键：命名空间完全隔离，互不可见互不覆盖
      */
     claimOrReplay(input, now = new Date()) {
-      const {
-        scope,
-        idempotencyKey,
-        payload,
-        requestHash: explicitHash,
-        organizationId = null,
-        storeId = null,
-        actorUserId = null,
-        ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS,
-        retryFailed = false,
-      } = input;
-
-      if (typeof scope !== 'string' || scope.trim().length === 0) {
-        throw new TypeError('scope 不能为空');
-      }
-      if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length === 0) {
-        throw new TypeError('idempotencyKey 不能为空');
-      }
-
-      const requestHash = explicitHash || computeRequestHash(payload);
-      const ts = now.toISOString();
-      const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
-
-      return withTransaction(db, tx => {
-        const existingRow = tx.get(
-          'SELECT * FROM idempotency_keys WHERE scope = ? AND idempotency_key = ?',
-          [scope, idempotencyKey]
-        );
-
-        if (existingRow) {
-          const existing = mapRecord(existingRow);
-          if (existing.requestHash !== requestHash) {
-            throw new IdempotencyConflictError(
-              `幂等键 ${scope}:${idempotencyKey} 已被不同请求参数占用`,
-              'ERR_IDEMPOTENCY_CONFLICT',
-              { scope, idempotencyKey }
-            );
-          }
-          if (existing.status === 'completed') {
-            return {
-              outcome: 'replay',
-              responseStatus: existing.responseStatus,
-              responseBody: existing.responseBody,
-              record: existing,
-            };
-          }
-          if (existing.status === 'in_progress') {
-            throw new IdempotencyConflictError(
-              `幂等键 ${scope}:${idempotencyKey} 对应请求正在处理中，请稍后重试`,
-              'ERR_IDEMPOTENCY_IN_PROGRESS',
-              { scope, idempotencyKey }
-            );
-          }
-          if (existing.status === 'failed') {
-            if (retryFailed) {
-              tx.run(
-                `UPDATE idempotency_keys
-                   SET status = 'in_progress', response_status = NULL, response_body_json = NULL,
-                       expires_at = ?, updated_at = ?
-                 WHERE id = ?`,
-                [expiresAt, ts, existing.id]
-              );
-              return {
-                outcome: 'claimed',
-                record: this.getKey(scope, idempotencyKey),
-              };
-            }
-            return {
-              outcome: 'replay',
-              responseStatus: existing.responseStatus,
-              responseBody: existing.responseBody,
-              record: existing,
-            };
-          }
-        }
-
-        const id = randomUUID();
-        tx.run(
-          `INSERT INTO idempotency_keys (
-            id, scope, idempotency_key, request_hash, status, response_status, response_body_json,
-            organization_id, store_id, actor_user_id, expires_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, 'in_progress', NULL, NULL, ?, ?, ?, ?, ?, ?)`,
-          [
-            id,
-            scope,
-            idempotencyKey,
-            requestHash,
-            organizationId,
-            storeId,
-            actorUserId,
-            expiresAt,
-            ts,
-            ts,
-          ]
-        );
-
-        return {
-          outcome: 'claimed',
-          record: this.getKey(scope, idempotencyKey),
-        };
-      });
+      return withTransaction(db, tx => claimOrReplayOnHandle(tx, input, now));
     },
 
-    complete(scope, idempotencyKey, { responseStatus = 200, responseBody = null }, now = new Date()) {
-      const ts = now.toISOString();
-      const res = db.run(
-        `UPDATE idempotency_keys
-           SET status = 'completed', response_status = ?, response_body_json = ?, updated_at = ?
-         WHERE scope = ? AND idempotency_key = ?`,
-        [responseStatus, JSON.stringify(responseBody), ts, scope, idempotencyKey]
+    complete(ownerInput, { responseStatus = 200, responseBody = null } = {}, now = new Date()) {
+      return withTransaction(db, tx =>
+        transitionStateOnHandle(tx, ownerInput, 'completed', { responseStatus, responseBody }, now)
       );
-      return res.changes > 0 ? this.getKey(scope, idempotencyKey) : null;
     },
 
-    fail(scope, idempotencyKey, { responseStatus = 500, responseBody = null }, now = new Date()) {
-      const ts = now.toISOString();
-      const res = db.run(
-        `UPDATE idempotency_keys
-           SET status = 'failed', response_status = ?, response_body_json = ?, updated_at = ?
-         WHERE scope = ? AND idempotency_key = ?`,
-        [responseStatus, JSON.stringify(responseBody), ts, scope, idempotencyKey]
+    fail(ownerInput, { responseStatus = 500, responseBody = null } = {}, now = new Date()) {
+      return withTransaction(db, tx =>
+        transitionStateOnHandle(tx, ownerInput, 'failed', { responseStatus, responseBody }, now)
       );
-      return res.changes > 0 ? this.getKey(scope, idempotencyKey) : null;
     },
 
     executeInTransaction(input, handler, now = new Date()) {
+      // 执行前即拒绝 async 回调，不触碰数据库与幂等表
+      assertSyncCallback(handler, 'idempotency.executeInTransaction handler');
+
       return withTransaction(db, tx => {
-        const claim = this.claimOrReplay(input, now);
+        const claim = claimOrReplayOnHandle(tx, input, now);
         if (claim.outcome === 'replay') {
           return {
             replayed: true,
@@ -222,12 +419,27 @@ export function createIdempotencyRepository(db) {
             record: claim.record,
           };
         }
+
         const result = handler(tx);
+        if (isThenable(result)) {
+          Promise.resolve(result).catch(() => {});
+          throw new AsyncTransactionError(
+            'idempotency.executeInTransaction 回调返回了 Promise/thenable，已回滚事务且不得提前标记 completed'
+          );
+        }
+        if (result && typeof result === 'object' && isThenable(result.responseBody)) {
+          Promise.resolve(result.responseBody).catch(() => {});
+          throw new AsyncTransactionError(
+            'idempotency.executeInTransaction 回调返回的 responseBody 为 Promise/thenable，已回滚事务'
+          );
+        }
+
         const responseStatus = result?.responseStatus ?? 200;
         const responseBody = result?.responseBody !== undefined ? result.responseBody : result;
-        const record = this.complete(
-          input.scope,
-          input.idempotencyKey,
+        const record = transitionStateOnHandle(
+          tx,
+          input,
+          'completed',
           { responseStatus, responseBody },
           now
         );
@@ -240,8 +452,15 @@ export function createIdempotencyRepository(db) {
       });
     },
 
+    /**
+     * 仅清理非资金类（retention_policy = 'ephemeral'）的已过期幂等记录；
+     * 资金类（retention_policy = 'permanent'）记录永久保留，防止历史资金操作过期后被重复执行。
+     */
     purgeExpired(now = new Date()) {
-      const res = db.run('DELETE FROM idempotency_keys WHERE expires_at <= ?', [now.toISOString()]);
+      const res = db.run(
+        "DELETE FROM idempotency_keys WHERE retention_policy = 'ephemeral' AND expires_at <= ?",
+        [now.toISOString()]
+      );
       return res.changes;
     },
   };
