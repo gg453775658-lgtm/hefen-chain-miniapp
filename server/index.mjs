@@ -20,6 +20,7 @@ import {
 } from './inventory.mjs';
 import { buildReportsView, exportReportCsv } from './reports.mjs';
 import { createAuth } from './auth.mjs';
+import { createAuditLogger } from './audit.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const defaultDb = resolve(root, '.data/demo.json');
@@ -91,11 +92,15 @@ function publicLogistics(order) {
   };
 }
 
-export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog } = {}) {
+export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog, auditLogPath } = {}) {
   const activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
   const { stores, products } = activeCatalog;
   let state = load(db, now(), activeCatalog);
   const auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
+  const resolvedAuditPath = auditLogPath !== undefined
+    ? auditLogPath
+    : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : (typeof db === 'string' ? resolve(dirname(db), 'audit.log') : null));
+  const audit = createAuditLogger({ filePath: resolvedAuditPath, now });
 
   return createServer(async (req, res) => {
     try {
@@ -125,20 +130,69 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         return json(res, { authenticated: true, ...session });
       }
       if (pathname === '/api/auth/logout' && method === 'POST') {
-        return json(res, auth.logout(req));
+        const session = auth.resolveSession(req);
+        const logoutResult = auth.logout(req);
+        audit.log({
+          session,
+          action: 'auth.logout',
+          target: session?.storeId ? `store:${session.storeId}` : (session ? `role:${session.role}` : 'session'),
+          detail: {
+            hadSession: Boolean(session),
+            role: session?.role || null,
+            storeId: session?.storeId || null,
+          },
+        });
+        return json(res, logoutResult);
       }
       if (method === 'POST' && ['/api/auth/login', '/api/auth/store/login', '/api/auth/hq/login', '/api/auth/logistics/login'].includes(pathname)) {
-        const body = await requestBody(req);
-        const role = pathname === '/api/auth/store/login'
+        const existingSession = auth.resolveSession(req);
+        const pathRole = pathname === '/api/auth/store/login'
           ? 'store'
           : pathname === '/api/auth/hq/login'
             ? 'hq'
             : pathname === '/api/auth/logistics/login'
               ? 'logistics'
-              : body.role;
-        return json(res, auth.login(role, body));
+              : null;
+        let role = pathRole;
+        let attemptedUsername = null;
+        let attemptedStoreId = null;
+        try {
+          const body = await requestBody(req);
+          role = pathRole ?? (typeof body.role === 'string' ? body.role.trim() : null);
+          attemptedUsername = typeof body.username === 'string' && body.username.trim() ? body.username.trim() : null;
+          attemptedStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+          const issued = auth.login(role, body);
+          audit.log({
+            session: { role: issued.role, username: issued.username, storeId: issued.storeId },
+            action: 'auth.login.success',
+            target: issued.storeId ? `store:${issued.storeId}` : `role:${issued.role}`,
+            detail: {
+              role: issued.role,
+              storeId: issued.storeId || null,
+              outcome: 'success',
+            },
+          });
+          return json(res, issued);
+        } catch (err) {
+          audit.log({
+            session: existingSession,
+            action: 'auth.login.failure',
+            target: attemptedStoreId ? `store:${attemptedStoreId}` : `role:${role || 'unknown'}`,
+            detail: {
+              role: role || null,
+              username: attemptedUsername,
+              storeId: attemptedStoreId,
+              status: err instanceof Fault ? err.status : 500,
+              code: err instanceof Fault && err.code ? err.code : null,
+              reason: err instanceof Fault ? err.message : '登录异常',
+              outcome: 'failure',
+            },
+          });
+          throw err;
+        }
       }
 
+      const session = auth.resolveSession(req);
       const who = auth.actor(req);
 
       if (pathname === '/api/orders' && method === 'GET') {
@@ -232,6 +286,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       const body = await requestBody(req);
       const next = structuredClone(state);
       let result;
+      let auditEntry = null;
 
       if (pathname === '/api/orders') {
         requireThat(who.role !== 'logistics', '配送角色不能创建门店订单', 403);
@@ -252,7 +307,18 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       } else if (pathname === '/api/store/status') {
         requireThat(who.role === 'store', '营业状态开关仅供已登录本店账号操作', 403);
         if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的营业状态', 403);
+        const previousIsOpen = getStoreOps(next, who.storeId, activeCatalog).isOpen;
         result = setStoreBusinessStatus(next, who.storeId, body, clock, activeCatalog, who.username);
+        auditEntry = {
+          session,
+          action: 'store.status.change',
+          target: `store:${result.storeId}`,
+          detail: {
+            storeId: result.storeId,
+            previousIsOpen,
+            isOpen: result.isOpen,
+          },
+        };
       } else if (pathname === '/api/store/sold-out') {
         requireThat(who.role === 'store', '商品手动售罄仅供已登录本店账号操作', 403);
         if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的商品售罄状态', 403);
@@ -264,6 +330,19 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         if (action === 'approval') {
           requireHQ(who);
           result = supplyApproval(next, orderId, body, clock, activeCatalog, who.username);
+          auditEntry = {
+            session,
+            action: body.action === 'approve' ? 'supply.approval.approve' : 'supply.approval.reject',
+            target: `supply_order:${result.id}`,
+            detail: {
+              orderNumber: result.number,
+              storeId: result.storeId,
+              decision: body.action,
+              approvalStatus: result.approvalStatus,
+              reason: result.approvalReason || null,
+              totalFen: result.totalFen,
+            },
+          };
         } else if (action === 'discrepancy') {
           requireHQ(who);
           result = supplyResolveDiscrepancy(next, orderId, body, clock, activeCatalog, who.username);
@@ -290,7 +369,20 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         }
       } else if (pathname === '/api/hq/settle') {
         requireHQ(who);
-        result = { batches: settle(next, body.date ?? day, clock, activeCatalog) };
+        const settleDate = body.date ?? day;
+        result = { batches: settle(next, settleDate, clock, activeCatalog) };
+        auditEntry = {
+          session,
+          action: 'hq.settle',
+          target: `settlement:${settleDate}`,
+          detail: {
+            date: settleDate,
+            batchCount: result.batches.length,
+            batchIds: result.batches.map(b => b.id),
+            totalNetFen: result.batches.reduce((sum, b) => sum + b.netFen, 0),
+            simulated: true,
+          },
+        };
       } else if (pathname === '/api/hq/banner') {
         requireHQ(who);
         result = updateBanner(next, body);
@@ -329,6 +421,20 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
                 ? 'unmade_auto_restored'
                 : (canRestoreRetailOnRefund(result, priorStatus) ? 'no_inventory_debit' : 'prepared_no_auto_restore');
             }
+            auditEntry = {
+              session,
+              action: 'order.refund',
+              target: `order:${result.id}`,
+              detail: {
+                orderNumber: result.number,
+                storeId: result.storeId,
+                totalFen: result.totalFen,
+                priorStatus,
+                alreadyRefunded: wasAlreadyRefunded,
+                inventoryRestored: Boolean(result.inventoryRestored),
+                inventoryReturnReason: result.inventoryReturnReason || null,
+              },
+            };
           } else {
             result = changeStatus(order, body.status, clock);
           }
@@ -336,6 +442,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       }
 
       persist(db, next); state = next;
+      if (auditEntry) audit.log(auditEntry);
       return json(res, result);
     } catch (error) {
       const status = error instanceof Fault ? error.status : 500;
