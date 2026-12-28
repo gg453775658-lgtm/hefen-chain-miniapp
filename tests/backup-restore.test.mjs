@@ -14,7 +14,28 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { seedState } from '../server/model.mjs';
+import {
+  bizDate,
+  createOrder,
+  payOrder,
+  refundOrder,
+  seedState,
+  settle,
+} from '../server/model.mjs';
+import {
+  placeSupplyOrder,
+  supplyApproval,
+  supplyDispatch,
+  supplyPayment,
+  supplyReceipt,
+  supplyResolveDiscrepancy,
+} from '../server/supply.mjs';
+import {
+  acceptProcurementStock,
+  consumeRetail,
+  reserveRetail,
+  restoreRetail,
+} from '../server/inventory.mjs';
 import { createDemoServer } from '../server/index.mjs';
 import { computeSha256, deriveBackupLockPath, extractEmbeddedSha256, runBackup } from '../scripts/backup.mjs';
 import { runRestore, verifyBackupIntegrity } from '../scripts/restore.mjs';
@@ -850,4 +871,390 @@ test('P1-03 真正多进程并发备份轮转（keep=1）：独占目录锁串�
   assert.equal(existsSync(backupLockPath), false, '接管并完成备份后应清理 .backup.lock');
   assert.equal(existsSync(reclaimedRes.backupPath), true);
   assert.equal(readdirSync(backupDir).filter(name => /^demo-.*\.json$/i.test(name)).length, 1);
+});
+
+function buildRichValidState() {
+  const day1 = new Date('2026-12-27T04:00:00Z'); // 2026-12-27 12:00 Asia/Shanghai
+  const day2 = new Date('2026-12-28T02:00:00Z'); // 2026-12-28 10:00 Asia/Shanghai
+  const state = seedState(day2);
+
+  // 1) 结算昨日 seed 账本，生成龙圩与万秀两条结算批次
+  settle(state, bizDate(day2), day2);
+
+  // 2) 今日龙圩创建三笔零售单：一笔待付款占用、一笔已付款扣减、一笔未制作退款回补
+  const lxPending = createOrder(state, {
+    storeId: 'longxu',
+    clientId: 'cross-check-lx-pending',
+    requestId: 'cross-req-lx-pending',
+    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+  }, day2);
+  reserveRetail(state, lxPending, day2);
+
+  const lxPaid = createOrder(state, {
+    storeId: 'longxu',
+    clientId: 'cross-check-lx-paid',
+    requestId: 'cross-req-lx-paid',
+    items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+  }, day2);
+  reserveRetail(state, lxPaid, day2);
+  consumeRetail(state, lxPaid, day2);
+  payOrder(state, lxPaid, day2);
+
+  const lxRefunded = createOrder(state, {
+    storeId: 'longxu',
+    clientId: 'cross-check-lx-refund',
+    requestId: 'cross-req-lx-refund',
+    items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  }, day2);
+  reserveRetail(state, lxRefunded, day2);
+  consumeRetail(state, lxRefunded, day2);
+  payOrder(state, lxRefunded, day2);
+  refundOrder(state, lxRefunded, day2);
+  restoreRetail(state, lxRefunded, day2);
+
+  // 3) 龙圩创建并完成一笔采购单：审批 -> 钱包付款 -> 备货/发车/分拨/送达 -> 短少签收入库 -> 冲销退款
+  const po = placeSupplyOrder(state, 'longxu', {
+    requestId: 'cross-po-lx-001',
+    items: [{ productId: 'rice-pho', qty: 4 }],
+  }, day1);
+  supplyApproval(state, po.id, { action: 'approve', note: '批准测试采购单' }, day1, undefined, 'hq-admin');
+  supplyPayment(state, 'longxu', po.id, { action: 'wallet' }, day1);
+  supplyDispatch(state, po.id, { action: 'pack' }, day1);
+  supplyDispatch(state, po.id, { action: 'dispatch' }, day1);
+  supplyDispatch(state, po.id, { action: 'arrive', nodeId: 'longxu-hub' }, day1);
+  supplyDispatch(state, po.id, { action: 'deliver' }, day2);
+  const rec = supplyReceipt(state, 'longxu', po.id, {
+    receiptStage: 'initial',
+    issueType: 'shortage',
+    note: '实收短少 1 件',
+    items: [{ productId: 'rice-pho', acceptedQty: 3 }],
+  }, day2);
+  acceptProcurementStock(state, rec.order, rec.accepted, day2, undefined, {
+    receiptKey: rec.receiptKey,
+    receiptStage: 'initial',
+    movementKind: 'supply_receipt',
+  });
+  supplyResolveDiscrepancy(state, po.id, { action: 'offset_confirmed', note: '确认按短少 1 件冲销' }, day2, undefined, 'hq-admin');
+
+  // 4) 万秀也准备一笔采购单用于跨店串单测试
+  const wxPo = placeSupplyOrder(state, 'wanxiu', {
+    requestId: 'cross-po-wx-001',
+    items: [{ productId: 'rice-pho', qty: 2 }],
+  }, day1);
+
+  return { state, lxPending, lxPaid, lxRefunded, po, wxPo };
+}
+
+test('P1-01 三轮跨集合关联校验：账本串店（SHA 正确）与不存在 orderId 拒绝恢复且原文件不动', t => {
+  const dir = makeTempWorkspace(t);
+  const dbPath = join(dir, '.data', 'demo.json');
+  const lockPath = join(dir, '.data', 'server.lock');
+  const backupDir = join(dir, 'backups');
+
+  const valid = seedState(new Date('2026-12-28T09:00:00+08:00'));
+  valid.banner.title = '跨集合校验-受保护原数据';
+  const originalRaw = JSON.stringify(valid, null, 2);
+  mkdirSync(dirname(dbPath), { recursive: true });
+  writeFileSync(dbPath, originalRaw, 'utf8');
+
+  // 1) GPT 复现场景：龙圩订单对应账本 storeId 篡改为万秀（SHA-256 完全合法）-> backup/restore/server 启动全部拒绝且原文件不动
+  const crossStoreLedger = structuredClone(valid);
+  const lxLedgerIdx = crossStoreLedger.ledger.findIndex(r => r.storeId === 'longxu');
+  assert.ok(lxLedgerIdx >= 0);
+  crossStoreLedger.ledger[lxLedgerIdx].storeId = 'wanxiu';
+  const crossStoreFile = writeSignedBackup(dir, 'demo-20261228-140000-000-00', crossStoreLedger);
+
+  assert.throws(
+    () => runBackup({ source: crossStoreFile.filePath, backupDir }),
+    /账本流水.*storeId.*与关联订单.*所属门店.*不一致/
+  );
+  assert.throws(
+    () => runRestore({ from: crossStoreFile.filePath, target: dbPath, backupDir }),
+    /账本流水.*storeId.*与关联订单.*所属门店.*不一致/
+  );
+  assert.equal(readFileSync(dbPath, 'utf8'), originalRaw, '账本串店拒绝恢复后原文件必须保持不变');
+  assert.equal(existsSync(backupDir), false, '校验失败时不得创建恢复前快照');
+
+  // 2) ledger.orderId 指向不存在订单（SHA 正确）-> backup 与 restore 均拒绝且原文件不动
+  const orphanLedger = structuredClone(valid);
+  orphanLedger.ledger[0].orderId = 'nonexistent-order-id-999';
+  const orphanLedgerFile = writeSignedBackup(dir, 'demo-20261228-140001-000-00', orphanLedger);
+
+  assert.throws(
+    () => runBackup({ source: orphanLedgerFile.filePath, backupDir }),
+    /账本流水.*orderId.*关联的订单不存在/
+  );
+  assert.throws(
+    () => runRestore({ from: orphanLedgerFile.filePath, target: dbPath, backupDir }),
+    /账本流水.*orderId.*关联的订单不存在/
+  );
+  assert.equal(readFileSync(dbPath, 'utf8'), originalRaw);
+  assert.equal(existsSync(backupDir), false);
+
+  // 3) 服务端启动加载同样复用共享校验，拒绝串店账本且不残留 server.lock
+  writeFileSync(dbPath, crossStoreFile.raw, 'utf8');
+  assert.throws(
+    () => createDemoServer({ db: dbPath, env: { DEMO_MODE: '1' }, auditLogPath: null }),
+    /账本流水.*storeId.*与关联订单.*所属门店.*不一致/
+  );
+  assert.equal(existsSync(lockPath), false, '启动因跨集合校验失败退出时不得残留 server.lock');
+});
+
+test('P1-01 三轮跨集合关联校验：采购差异/付款事件/钱包流水、结算批次与库存关联全覆盖，合法全链路数据正常通过', t => {
+  const dir = makeTempWorkspace(t);
+  const dbPath = join(dir, '.data', 'demo.json');
+  const backupDir = join(dir, 'backups');
+
+  const { state: richState, lxPending, lxPaid, lxRefunded, po, wxPo } = buildRichValidState();
+  const originalRaw = JSON.stringify(richState, null, 2);
+  mkdirSync(dirname(dbPath), { recursive: true });
+  writeFileSync(dbPath, originalRaw, 'utf8');
+
+  // 0) 合法全链路数据（含结算批次、退款、采购审批/钱包/付款事件/差异冲销、库存占用/扣减/回补/入库/批次/变动）必须正常通过备份与恢复
+  const validBackup = runBackup({
+    source: dbPath,
+    backupDir,
+    now: new Date('2026-12-28T14:10:00.000+08:00'),
+  });
+  const validRestore = runRestore({
+    from: validBackup.backupPath,
+    target: dbPath,
+    backupDir,
+    now: new Date('2026-12-28T14:11:00.000+08:00'),
+  });
+  assert.equal(validRestore.schema, 1);
+  assert.equal(readFileSync(dbPath, 'utf8'), originalRaw);
+  const preRestoreCountBefore = readdirSync(backupDir).filter(f => f.startsWith('pre-restore-')).length;
+
+  const rejectCases = [
+    // 采购差异单
+    {
+      label: '采购差异单 storeId 与所属采购单不一致',
+      mutate: s => {
+        const target = s.procurement.find(x => x.id === po.id);
+        target.discrepancy.storeId = 'wanxiu';
+      },
+      pattern: /采购差异单.*storeId.*与所属采购单.*所属门店.*不一致/,
+    },
+    {
+      label: '采购差异单 orderId 指向其他采购单或不存在',
+      mutate: s => {
+        const target = s.procurement.find(x => x.id === po.id);
+        target.discrepancy.orderId = wxPo.id;
+      },
+      pattern: /采购差异单.*orderId.*与所属采购单 ID.*不一致/,
+    },
+    // 采购付款事件与钱包流水
+    {
+      label: '采购付款事件 storeId 与采购单不一致',
+      mutate: s => {
+        const ev = s.supply.paymentEvents.find(x => x.orderId === po.id);
+        ev.storeId = 'wanxiu';
+      },
+      pattern: /采购付款事件.*storeId.*与关联采购单.*所属门店.*不一致/,
+    },
+    {
+      label: '采购付款事件 orderId 指向不存在采购单',
+      mutate: s => {
+        s.supply.paymentEvents[0].orderId = 'nonexistent-po-id';
+      },
+      pattern: /采购付款事件.*orderId.*关联的采购单不存在/,
+    },
+    {
+      label: '采购钱包流水跨店关联采购单',
+      mutate: s => {
+        s.supply.wallets.wanxiu = {
+          balanceFen: 50000,
+          entries: [{
+            id: 'cross-wallet-entry-1',
+            orderId: po.id,
+            kind: 'debit',
+            amountFen: -1000,
+            at: '2026-12-28T02:00:00Z',
+          }],
+        };
+      },
+      pattern: /采购钱包流水.*归属门店.*与关联采购单.*所属门店.*不一致/,
+    },
+    {
+      label: '采购单 purchasePaymentId 指向不存在付款事件',
+      mutate: s => {
+        const target = s.procurement.find(x => x.id === po.id);
+        target.purchasePaymentId = 'missing-payment-event-id';
+      },
+      pattern: /purchasePaymentId.*关联的采购付款事件不存在/,
+    },
+    // 结算批次与账本流水
+    {
+      label: '结算批次 storeId 与所属账本门店不一致',
+      mutate: s => {
+        const lxBatch = s.batches.find(b => b.storeId === 'longxu');
+        lxBatch.storeId = 'wanxiu';
+      },
+      pattern: /结算批次.*entries\[0\].*所属门店.*与批次门店.*不一致/,
+    },
+    {
+      label: '结算批次引用不存在的账本流水',
+      mutate: s => {
+        s.batches[0].entries.push('nonexistent-ledger-id');
+      },
+      pattern: /结算批次.*entries.*关联的账本流水不存在/,
+    },
+    {
+      label: '同一账本流水被多个结算批次重复分配',
+      mutate: s => {
+        const lxBatch = s.batches.find(b => b.storeId === 'longxu');
+        const dupBatch = structuredClone(lxBatch);
+        dupBatch.id = 'dup-batch-id-002';
+        dupBatch.date = '2026-12-29';
+        s.batches.push(dupBatch);
+      },
+      pattern: /被多个结算批次重复分配/,
+    },
+    {
+      label: '同一结算批次 entries 重复包含同一账本流水',
+      mutate: s => {
+        const lxBatch = s.batches.find(b => b.storeId === 'longxu');
+        lxBatch.entries.push(lxBatch.entries[0]);
+      },
+      pattern: /重复包含账本流水/,
+    },
+    {
+      label: '账本 allocatedBatchId 与批次 entries 脱节（清空 allocatedBatchId）',
+      mutate: s => {
+        const lxBatch = s.batches.find(b => b.storeId === 'longxu');
+        const row = s.ledger.find(r => r.id === lxBatch.entries[0]);
+        row.allocatedBatchId = null;
+      },
+      pattern: /allocatedBatchId.*与所属结算批次.*不一致/,
+    },
+    {
+      label: '账本 allocatedBatchId 指向不存在批次',
+      mutate: s => {
+        const unallocated = s.ledger.find(r => r.allocatedBatchId === null);
+        unallocated.allocatedBatchId = 'nonexistent-batch-id';
+      },
+      pattern: /allocatedBatchId.*关联的结算批次不存在/,
+    },
+    // 库存占用、扣减、退款回补、签收入库、批次与变动
+    {
+      label: '库存占用 holds 跨店关联订单',
+      mutate: s => {
+        s.inventory.wanxiu = {
+          riceGrams: 5000,
+          holds: { [lxPending.id]: structuredClone(s.inventory.longxu.holds[lxPending.id]) },
+        };
+      },
+      pattern: /库存占用.*holds.*归属门店.*与关联订单所属门店.*不一致/,
+    },
+    {
+      label: '库存占用 holds 关联不存在订单',
+      mutate: s => {
+        s.inventory.longxu.holds['ghost-order-hold'] = {
+          grams: 200,
+          ingredients: { egg: 1 },
+          expiresAt: Date.parse('2026-12-28T03:00:00Z'),
+        };
+      },
+      pattern: /库存占用.*holds.*关联的订单不存在/,
+    },
+    {
+      label: '库存扣减 debits 跨店关联订单',
+      mutate: s => {
+        s.inventory.wanxiu = {
+          riceGrams: 5000,
+          debits: { [lxPaid.id]: structuredClone(s.inventory.longxu.debits[lxPaid.id]) },
+        };
+      },
+      pattern: /库存扣减记录.*debits.*归属门店.*与关联订单所属门店.*不一致/,
+    },
+    {
+      label: '库存退款回补 refunds 跨店关联订单',
+      mutate: s => {
+        s.inventory.wanxiu = {
+          riceGrams: 5000,
+          refunds: { [lxRefunded.id]: structuredClone(s.inventory.longxu.refunds[lxRefunded.id]) },
+        };
+      },
+      pattern: /库存退款回补记录.*refunds.*归属门店.*与关联订单所属门店.*不一致/,
+    },
+    {
+      label: '库存采购签收 receipts 跨店关联采购单（含 :reship 后缀）',
+      mutate: s => {
+        s.inventory.wanxiu = {
+          riceGrams: 5000,
+          receipts: { [`${po.id}:reship`]: true },
+        };
+      },
+      pattern: /采购签收入库记录.*receipts.*归属门店.*与关联采购单.*所属门店.*不一致/,
+    },
+    {
+      label: '库存入库批次 batches 跨店关联采购单',
+      mutate: s => {
+        s.inventory.wanxiu = {
+          riceGrams: 5000,
+          batches: [structuredClone(s.inventory.longxu.batches[0])],
+        };
+      },
+      pattern: /库存批次.*orderId.*关联的采购单.*所属门店.*与库存门店.*不一致/,
+    },
+    {
+      label: '库存变动 movements（零售扣减）跨店关联订单',
+      mutate: s => {
+        const retailMove = s.inventory.longxu.movements.find(m => m.kind === 'retail_debit');
+        s.inventory.wanxiu = {
+          riceGrams: 5000,
+          movements: [structuredClone(retailMove)],
+        };
+      },
+      pattern: /库存变动.*movements\[0\]\.orderId.*关联的零售订单.*所属门店.*与库存门店.*不一致/,
+    },
+    {
+      label: '库存变动 movements（采购入库）跨店关联采购单',
+      mutate: s => {
+        const supplyMove = s.inventory.longxu.movements.find(m => m.kind === 'supply_receipt');
+        s.inventory.wanxiu = {
+          riceGrams: 5000,
+          movements: [structuredClone(supplyMove)],
+        };
+      },
+      pattern: /库存变动.*movements\[0\]\.orderId.*关联的采购单.*所属门店.*与库存门店.*不一致/,
+    },
+    {
+      label: '库存变动 movements 关联不存在的订单',
+      mutate: s => {
+        s.inventory.longxu.movements.push({
+          kind: 'retail_refund',
+          orderId: 'ghost-order-movement',
+          grams: 200,
+          at: '2026-12-28T02:00:00Z',
+        });
+      },
+      pattern: /库存变动.*orderId.*关联的零售订单不存在/,
+    },
+  ];
+
+  for (let i = 0; i < rejectCases.length; i++) {
+    const c = rejectCases[i];
+    const tampered = structuredClone(richState);
+    c.mutate(tampered);
+    const f = writeSignedBackup(dir, `demo-20261228-1420${String(i).padStart(2, '0')}-000-00`, tampered);
+    assert.throws(
+      () => runBackup({ source: f.filePath, backupDir }),
+      c.pattern,
+      `backup 应拒绝: ${c.label}`
+    );
+    assert.throws(
+      () => runRestore({ from: f.filePath, target: dbPath, backupDir }),
+      c.pattern,
+      `restore 应拒绝: ${c.label}`
+    );
+    assert.equal(readFileSync(dbPath, 'utf8'), originalRaw, `restore 拒绝后原文件不得改动: ${c.label}`);
+  }
+
+  assert.equal(
+    readdirSync(backupDir).filter(f => f.startsWith('pre-restore-')).length,
+    preRestoreCountBefore,
+    '所有被拒绝的恢复均不得产生新的恢复前快照'
+  );
 });
