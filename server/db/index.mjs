@@ -46,6 +46,25 @@ export { createStoresRepository } from './repositories/stores.mjs';
 export { createOrdersRepository } from './repositories/orders.mjs';
 export { createLedgerRepository } from './repositories/ledger.mjs';
 export {
+  DEFAULT_ORG_ID,
+  DEFAULT_ORG_CODE,
+  DEFAULT_ORG_NAME,
+  createCatalogRepository,
+} from './repositories/catalog.mjs';
+export { createInventoryRepository } from './repositories/inventory.mjs';
+export {
+  mapDbDeliveryStatusToApi,
+  mapApiDeliveryStatusToDb,
+  mapDbPaymentStatusToApi,
+  mapApiPaymentStatusToDb,
+  createProcurementRepository,
+} from './repositories/procurement.mjs';
+export {
+  DEFAULT_INITIAL_WALLET_FEN,
+  createPaymentsRepository,
+} from './repositories/payments.mjs';
+export { createAuditRepository } from './repositories/audit.mjs';
+export {
   DEFAULT_IDEMPOTENCY_TTL_MS,
   IDEMPOTENCY_BUSINESS_TYPES,
   IdempotencyConflictError,
@@ -57,3 +76,17 @@ export {
   computeRequestHash,
   createIdempotencyRepository,
 } from './repositories/idempotency.mjs';
+
+export {
+  exportSqliteStateProjection,
+  createSqliteStoreService,
+} from './store-service.mjs';
+export {
+  STORAGE_BACKENDS,
+  RollbackGateError,
+  resolveStorageBackend,
+  inspectRollbackGate,
+  assertJsonRollbackAllowed,
+  summarizeDomainState,
+  compareJsonAndSqlite,
+} from './dual-read.mjs';

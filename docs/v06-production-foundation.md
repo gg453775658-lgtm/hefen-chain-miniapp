@@ -1,8 +1,8 @@
-# v0.6 生产地基文档（批次 A + 批次 B）
+# v0.6 生产地基文档（批次 A + 批次 B + 批次 C）
 
-范围：记录河粉工厂连锁小程序演示系统 v0.6 的工程化与生产地基建设，包含批次 A 的 CI 自动化检查（XW-503）、本地数据备份与恢复（XW-504）、审计日志地基（XW-505），批次 B 的 SQLite 数据库框架（XW-501），以及后续批次未完成项规划。
+范围：记录河粉工厂连锁小程序演示系统 v0.6 的工程化与生产地基建设，包含批次 A 的 CI 自动化检查（XW-503）、本地数据备份与恢复（XW-504）、审计日志地基（XW-505），批次 B 的 SQLite 数据库框架（XW-501），批次 C 的订单/库存/采购/结算全事务迁移与双读/回滚闸门，以及后续批次未完成项规划。
 
-说明：当前版本仍处于本地模拟演示阶段，**模拟资金标记保持不变**，现有 JSON 业务读写路径保持原样全绿（尚未切换至 SQLite，批次 C 实施业务事务迁移），所有金额在后端均以**整数分**存储与运算，对外显示统一使用**人民币元**（不裸用货币符号），**未接入真实支付**，且坚持零第三方 npm 依赖（仅使用 Node.js 内置模块，含 `node:sqlite`）。
+说明：当前版本仍处于本地模拟演示阶段，**模拟资金标记保持不变**，默认存储后端仍为 `json` 以保持零风险兼容并支持安全回退，可通过环境变量 `STORAGE_BACKEND=sqlite` 切换至 SQLite 全事务路径；所有金额在后端均以**整数分**存储与运算，对外显示统一使用**人民币元**（不裸用货币符号），**未接入真实支付**，且坚持零第三方 npm 依赖（仅使用 Node.js 内置模块，含 `node:sqlite`）。
 
 ---
 
@@ -299,15 +299,104 @@ node --test tests/database.test.mjs
 
 ---
 
-## 6. 未完成项（后续批次规划）
+## 6. 批次 C：订单/库存/采购/结算事务迁移到 SQLite
 
-以下生产级基础设施能力尚未在批次 A/B 完成，按架构审查排期在后续批次推进：
+批次 C 在批次 B 建好的 SQLite 框架（`001~008` 表与约束、`withTransaction`、`idempotency_keys`、`audit_logs`）之上，将全部核心业务读写路径迁移至 SQLite 单事务执行，并保留原有 JSON 读写路径作为默认兼容模式与批次 D 导入源/回滚封存。
 
-- **批次 C — 业务事务迁移（订单 / 库存 / 采购 / 结算）**：
-  - 补齐其余领域仓储（商品、配方、库存三量与批次、采购单/审批/发运/签收/差异、支付与退款、审计），将现有 HTTP/领域写路径切换至 SQLite 短事务（`BEGIN IMMEDIATE`）并接入 `idempotency_keys`，并统一设计实施正式结算批次的完整冲正机制（批次 B 方案 A 已禁止已归集流水的正式批次直接 `void`）。
+### 6.1 交付清单
+
+| 模块 | 文件 | 职责 |
+|---|---|---|
+| 领域仓储补齐 | `server/db/repositories/catalog.mjs`、`inventory.mjs`、`procurement.mjs`、`payments.mjs`、`audit.mjs` | 商品/门店营业状态/售罄/Banner/业务写入计数、库存三量/条件更新防超卖/批次与流水、采购单/审批/发运/初次与补发签收/五类差异闭环、模拟支付/钱包/退款与账本流水、同事务 `audit_logs` 写入；全部仓储仅依赖抽象接口与 `?` 参数绑定，零直连 `node:sqlite` |
+| SQLite 业务服务 | `server/db/store-service.mjs` | 将零售下单、模拟付款、退款、超时取消、后厨流转、门店开关/售罄、采购下单/审批/付款/取消/配送/初次与补发签收/差异冲销、T+1 结算批次生成与 Banner 更新全部封装为 `BEGIN IMMEDIATE` 单事务原子操作，并导出只读 `exportSqliteStateProjection` 供报表与双读复用 |
+| 切换开关、回滚闸门与双读校验 | `server/db/dual-read.mjs`、`server/db/index.mjs`、`server/index.mjs` | 环境变量 `STORAGE_BACKEND` 切换、启动回滚闸门校验（`inspectRollbackGate` / `assertJsonRollbackAllowed`）、双读勾稽函数（`summarizeDomainState` / `compareJsonAndSqlite`）及总部运维接口 `/api/hq/storage/status`、`/api/hq/storage/verify` |
+| 集成与回归测试 | `tests/sqlite-transactions.test.mjs`、`package.json` | 覆盖全链路 API 兼容、失败全回滚、15 并发防超卖与跨连接 WAL 竞争、超时自动取消、支付/退款/签收/结算幂等与跨店/跨角色隔离、初次/补发签收重放、差异冲销、串店防护、跨日负额结转/零净额结算勾稽、审计双写与重启持久化、回滚闸门与双读校验 |
+
+### 6.2 存储后端切换开关（环境变量控制）
+
+现有全部 HTTP API 路径、字段、权限校验、金额整数分、库存整数单位、北京时间营业日与三端页面（顾客 / 门店 / 总部）保持完全无感兼容。通过以下环境变量控制存储后端：
+
+| 环境变量 | 允许值 | 默认值 | 说明 |
+|---|---|---|---|
+| `STORAGE_BACKEND`（别名 `XUNWEI_STORAGE_BACKEND`） | `json` \| `sqlite` | `json` | 控制业务读写后端；非法值启动直接报错拒绝 |
+| `XUNWEI_DB_PATH`（别名 `SQLITE_DB_PATH`） | 文件路径或 `:memory:` | 与 `DEMO_DB_PATH` 同目录的 `xunwei.sqlite`（默认 `.data/xunwei.sqlite`） | SQLite 数据库文件路径；`sqlite` 模式下优先于自动推导路径 |
+| `DEMO_DB_PATH` | 文件路径 | `.data/demo.json` | `json` 模式的读写文件；`sqlite` 模式下保留为只读 JSON 导入源，供 `/api/hq/storage/verify` 双读比对 |
+| `ALLOW_UNSAFE_JSON_ROLLBACK` | `1`（仅紧急演练） | 未设置 | 回滚闸门应急覆盖开关（详见 6.5 节） |
+
+启动示例：
+
+```bash
+# 默认 JSON 模式（保持兼容，可回退）
+npm start
+
+# 切换至 SQLite 全事务模式（使用默认 .data/xunwei.sqlite）
+STORAGE_BACKEND=sqlite npm start
+
+# 指定独立 SQLite 路径并保留 .data/demo.json 作为双读比对源
+STORAGE_BACKEND=sqlite XUNWEI_DB_PATH=.data/pilot.sqlite DEMO_DB_PATH=.data/demo.json npm start
+```
+
+### 6.3 全事务化、并发防超卖与审计双写
+
+- **单事务原子与失败全回滚**：下单（含河粉+配菜配方预占）、模拟付款（预占转实扣+支付意图/回执+账本+状态更新）、退款（退款单+红字账本+仅未制作单回补库存）、超时取消（释放预占+订单标 `expired`）、采购审批/付款/取消冲销、初次与补发签收（收货单+三量库存+独立 `-initial`/`-reship` 批次+差异单）、差异冲销与 T+1 结算批次生成均在单个 `BEGIN IMMEDIATE` 事务内完成，任何校验失败、库存不足或约束违规立即整体回滚，不留半写入单据、预占、账本或审计记录。
+- **并发与防超卖**：强制 `PRAGMA foreign_keys = ON`、`PRAGMA recursive_triggers = ON`、`PRAGMA synchronous = FULL`、文件库 `WAL` + 有界 `busy_timeout`。库存预占与扣减采用条件 `UPDATE inventory_balances ... WHERE available_qty >= ? AND (on_hand_qty - (reserved_qty + ?)) >= 0` 叠加 `STRICT` 表 `CHECK (available_qty = on_hand_qty - reserved_qty)` 约束，杜绝高并发超卖；两家门店通过组合外键与服务层鉴权双重隔离，且所有鉴权均在任何状态变更（含超时清理）之前执行。
+- **审计双写**：SQLite 模式下，全部关键业务事件（下单、付款、退款、超时取消、状态流转、门店开关/售罄、采购全链路、结算、Banner、登录/登出）与业务写入在**同一数据库事务**内写入 `audit_logs` 表（复用 `server/audit.mjs` 的白名单与深度脱敏规则）；同时**完整保留**批次 A 的外部 append-only JSONL 审计日志（`.data/audit.log`）及 `/api/health` 健康状态暴露。
+
+### 6.4 幂等接入规范
+
+支付、退款、签收、结算以及下单/采购审批/取消/配送/差异处理均接入批次 B 的 `idempotency_keys` 框架：
+
+- **传递方式**：优先读取请求头 `Idempotency-Key`，其次读取请求体 `idempotencyKey` 字段；未显式传入时，下单与采购兼容原有 `clientId:requestId` / `requestId` 契约，支付/退款/签收/结算在通过状态机前置校验后登记自动幂等键（已退款/已取消单据严格拒 409，不误重放）。
+- **显式 `business_type` 与永久保留**：零售支付传 `payment`、零售退款传 `refund`、采购付款/签收/差异/审批传 `purchase`、T+1 结算传 `settlement`、下单传 `order`，全部强制 `retention_policy = 'permanent'` 永久保留。
+- **归属命名空间隔离与冲突语义**：由服务端可信 `(organizationId, storeId, actorUserId, scope)` 构造命名空间——跨门店、跨操作员使用相同 `Idempotency-Key` 互不冲突（且 `payment_intents.idempotency_key` 同步带操作员前缀，避免同店跨角色触发唯一索引冲突）；同归属同键同参重放返回原结果、不重复记账/不重复入库；同归属同键异参返回 `409`（`ERR_IDEMPOTENCY_CONFLICT`）。
+
+### 6.5 回滚条件与回滚闸门说明（严禁双写脑裂）
+
+SQLite `organizations.metadata_json` 在同一业务事务中维护 `businessWriteCount`、`lastBusinessWriteAt` 与 `lastBusinessWriteAction`（纯建库迁移与初始演示种子写入不计入业务写入）：
+
+1. **允许回退 JSON 的条件（闸门未锁：`businessWriteCount === 0`）**：
+   - 仅执行了建库迁移、空库验证、纯读双读比对，或尚未产生任何真实业务写入时，允许直接将 `STORAGE_BACKEND` 改回 `json` 启动服务。
+2. **禁止回滚 JSON 的闸门条件（闸门已锁：`businessWriteCount > 0`）**：
+   - 一旦 SQLite 产生了任意真实业务写入（下单、付款、退款、采购、签收、结算、营业状态变更等），服务回滚闸门自动锁定。
+   - 若此时尝试以 `STORAGE_BACKEND=json` 启动服务且检测到同目录或配置路径存在已锁定的 SQLite 库，`createDemoServer` 立即抛出 `RollbackGateError`（`ERR_JSON_ROLLBACK_FORBIDDEN`）并拒绝启动，彻底防止切回旧 JSON 后发生双写脑裂、覆盖与丢单。
+   - 如需继续对外服务，应保持 `STORAGE_BACKEND=sqlite`。
+3. **紧急人工演练覆写流程**：
+   - 仅在人工应急演练场景下，须先停止服务并完整封存备份 SQLite 主文件及 `-wal`/`-shm` 文件，再显式传入 `ALLOW_UNSAFE_JSON_ROLLBACK=1` 方可放行启动 JSON 模式；禁止在未封存状态将其写入常驻生产配置。
+
+### 6.6 双读校验与运维诊断接口（仅总部账号可查）
+
+- **`GET /api/hq/storage/status`**：仅 `hq` 角色可访问（门店/匿名返回 `403`），返回当前 `backend`、是否内存库、SQLite 引擎版本、`pragmas`（`journalMode`、`foreignKeys`、`recursiveTriggers`、`synchronous`、`busyTimeout`）、`migrationVersion`、`rollbackGate` 状态以及 `hasJsonSource`。
+- **`GET /api/hq/storage/verify`**：仅 `hq` 角色可访问，在 `sqlite` 或 `json` 任一模式下均可执行只读双读比对（JSON 模式下直接只读投影 SQLite，绝不触发建表或种子写入），逐项核对：
+  - Banner 配置、两店营业开关与手动售罄清单；
+  - 订单总数、总金额（整数分）、按状态与按门店汇总；
+  - 零售账本收款/退款笔数与净额；
+  - 正式结算批次数量、净额汇总与已归集流水数；
+  - 采购单总数与按店/全连锁应付、已付、未付、五类差异汇总；
+  - 各店河粉/配方原料三量库存（账面/预占/可用）、采购物料库存、入库批次总数与临期批次数；
+  - 各店模拟采购钱包余额与流水数。
+  - 返回 `{ backend, matched, diffCount, checkedAt, businessDate, summary: { json, sqlite }, diffs }`。
+
+### 6.7 批次 D 导入衔接点
+
+为确保批次 D（旧 JSON 一次性导入与勾稽脚本）平滑对接批次 C，已预留以下稳定接口与约定：
+
+1. **统一勾稽内核复用**：`server/db/index.mjs` 导出 `summarizeDomainState`、`exportSqliteStateProjection` 与 `compareJsonAndSqlite`，批次 D 的 `scripts/verify-migration.mjs` 与 `scripts/import-legacy-json.mjs` 可直接复用同一套结构化比对口径，避免脚本与线上接口口径分叉。
+2. **组织元数据与回滚闸门衔接**：
+   - 批次 D 导入脚本落库后应将 `organizations.metadata_json.seededDemoData` 置为 `true`，防止首次启动 `STORAGE_BACKEND=sqlite` 时重复注入演示种子数据。
+   - 导入完成但尚未正式切流放量前，建议保持 `businessWriteCount = 0`，以便运维团队先在双读校验 `matched === true` 期间保留安全回退窗口；一旦正式切流并发生首笔线上业务写入，闸门自动锁死。
+3. **JSON 源文件封存与备份演练**：
+   - 切至 SQLite 前应先执行 `npm run backup` 封存最后一份带 SHA-256 校验的 `demo.json`，切流后 `demo.json` 仅作只读归档/导入源，禁止恢复写入。
+   - 正式结算批次的完整红字冲正机制与 SQLite WAL 在线热备（`VACUUM INTO` / checkpoint 备份）将在批次 D 及后续批次补齐。
+
+---
+
+## 7. 未完成项（后续批次规划）
+
+以下生产级基础设施能力尚未在批次 A/B/C 完成，按架构审查排期在后续批次推进：
+
 - **批次 D — 旧 JSON 一次性导入、勾稽与回滚演练**：
-  - 建设 `scripts/import-legacy-json.mjs` 与 `scripts/verify-migration.mjs`，实现冻结写入 → 备份 → 建库迁移 → `schema=1` 导入 → 门店/商品/订单/金额分/库存三量/采购余额流水/五类差异/签收/结算/外键逐项勾稽；明确区分 `demo.sqlite` 与 `pilot.sqlite`，并补齐 WAL 模式一致性热备与恢复演练。
+  - 建设 `scripts/import-legacy-json.mjs` 与 `scripts/verify-migration.mjs`，复用批次 C 的 `compareJsonAndSqlite` / `summarizeDomainState`，实现冻结写入 → 备份 → 建库迁移 → `schema=1` 导入 → 门店/商品/订单/金额分/库存三量/采购余额流水/五类差异/签收/结算/外键逐项勾稽；明确区分 `demo.sqlite` 与 `pilot.sqlite`，并补齐 WAL 模式一致性热备与恢复演练。
 - **批次 E — XW-502 细粒度 RBAC、会话与审计联动**：
   - 基于 002/008 表落地独立个人账号、角色权限与组织/门店范围校验、数据库持久化不透明会话（员工 8h/闲置 30min、顾客 `<=7` 天、登出/禁用/改密撤销）、密码 `scrypt`/`argon2id` 与微信 OpenID 绑定，关键操作与 `audit_logs` 同事务落库。
 - **批次 F — 并发安全、压测与恢复验收**：
-  - 20 并发库存/下单/退款/签收/结算压测、门店隔离零泄漏验证、定时备份与异地恢复演练、PG 迁移演练。
+  - 20 并发库存/下单/退款/签收/结算压测、门店隔离零泄漏验证、定时备份与异地恢复演练、PG 迁移演练；并统一设计实施正式结算批次的完整冲正机制（批次 B 方案 A 已禁止已归集流水的正式批次直接 `void`）。
