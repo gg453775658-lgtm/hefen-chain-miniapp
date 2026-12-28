@@ -25,8 +25,8 @@ const MODULES = [
   ['settings', '11', '系统设置'],
   ['audit', '12', '审计中心'],
 ];
-const LIVE = ['overview', 'stores', 'inventory', 'purchase', 'orders', 'finance'];
-const PROTO = ['products', 'members', 'staff', 'reports', 'settings', 'audit'];
+const LIVE = ['overview', 'stores', 'inventory', 'purchase', 'orders', 'finance', 'reports'];
+const PROTO = ['products', 'members', 'staff', 'settings', 'audit'];
 
 function makeStorage() {
   const m = new Map();
@@ -139,6 +139,8 @@ test('v0.5 总部电脑版：未登录只见登录页，不渲染十二模块导
   assert.doesNotMatch(shell, /data-nav=|hq-shell|门店汇总|配置版本：/);
   assert.match(shell, /模拟\/演示/);
   assert.equal((await fetch(origin + '/api/hq')).status, 403);
+  assert.equal((await fetch(origin + '/api/hq/reports')).status, 403);
+  assert.equal((await fetch(origin + '/api/hq/reports/export?type=sales')).status, 403);
   assert.equal((await fetch(origin + '/api/supply/overview')).status, 403);
   assert.equal((await fetch(origin + '/api/orders?channel=pos')).status, 403);
 });

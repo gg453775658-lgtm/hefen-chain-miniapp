@@ -468,7 +468,7 @@ test('v0.5 签收差异闭环：短少与破损差异单（待处理/已确认�
     note: '已安排工厂次日随车补发 1 箱酸笋',
   }, hq.headers);
   assert.equal(reshipRes.status, 200);
-  assert.equal(reshipRes.data.discrepancy.status, 'reshipped');
+  assert.equal(reshipRes.data.discrepancy.status, 'reship_pending');
   assert.equal(reshipRes.data.discrepancy.refundFen, 0);
   assert.ok(reshipRes.data.discrepancy.reshippedAt);
   // 补发不退余额、不擅自增加未签收库存
@@ -481,12 +481,26 @@ test('v0.5 签收差异闭环：短少与破损差异单（待处理/已确认�
     note: '尝试重复冲销',
   }, hq.headers)).status, 409);
 
+  // P1-05 补发签收：门店对补发部分再次签收入库后才闭环，重复提交幂等不重复入库
+  const reshipReceipt = await call('/api/supply/orders/' + poDmg.id + '/receipt', {
+    items: [{ productId: 'pickles', acceptedQty: 1 }],
+    note: '补发酸笋已签收',
+  }, lx.headers);
+  assert.equal(reshipReceipt.status, 200);
+  assert.equal(reshipReceipt.data.order.discrepancy.status, 'reship_received');
+  assert.equal((await call('/api/supply/orders/' + poDmg.id + '/receipt', {
+    items: [{ productId: 'pickles', acceptedQty: 1 }],
+    note: '补发酸笋已签收',
+  }, lx.headers)).status, 200);
+  const storeAfterReshipReceipt = (await call('/api/procurement', undefined, lx.headers)).data;
+  assert.equal(storeAfterReshipReceipt.inventory.supplies.find(x => x.productId === 'pickles').qty, 2);
+  assert.equal(storeAfterReshipReceipt.wallet.balanceFen, 26000);
   // 门店侧清晰可见两张差异单的最终闭环状态与处理结论
-  const visibleShort = storeAfterReship.orders.find(x => x.id === poShort.id);
-  const visibleDmg = storeAfterReship.orders.find(x => x.id === poDmg.id);
+  const visibleShort = storeAfterReshipReceipt.orders.find(x => x.id === poShort.id);
+  const visibleDmg = storeAfterReshipReceipt.orders.find(x => x.id === poDmg.id);
   assert.equal(visibleShort.discrepancy.status, 'offset_confirmed');
   assert.equal(visibleShort.discrepancy.resolutionNote, '确认短少 1 件，已模拟冲销 48.00元');
-  assert.equal(visibleDmg.discrepancy.status, 'reshipped');
+  assert.equal(visibleDmg.discrepancy.status, 'reship_received');
   assert.equal(visibleDmg.discrepancy.resolutionNote, '已安排工厂次日随车补发 1 箱酸笋');
 
   // /api/supply/payables 与 /api/supply/overview 口径一致

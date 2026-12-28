@@ -35,10 +35,10 @@ export const BUILTIN_CATALOG = Object.freeze({
     { id: 'mushroom-pho', name: '菌菇清汤河粉', description: '清汤搭时令蔬菜和鲜菌', category: '招牌汤粉', priceFen: 1500, sizes: builtinSizes, toppings: builtinToppings.filter(x => x.id !== 'beef'), badge: '清爽', art: 'mushroom' },
   ],
   supplies: [
-    { id: 'rice-pho', name: '工厂鲜切河粉', unit: '件 · 10 kg', description: '门店标准规格，演示不承诺保质期', priceFen: 4800, minimum: 1 },
-    { id: 'broth-base', name: '招牌汤底料包', unit: '箱 · 12 包', description: '标准化出品，采购与销售流水独立', priceFen: 16800, minimum: 1 },
-    { id: 'pickles', name: '酸笋配菜包', unit: '箱 · 6 袋', description: '梧州风味拌粉配料', priceFen: 9600, minimum: 1 },
-    { id: 'bowls', name: '外带碗＋盖', unit: '箱 · 100 套', description: '门店包材，含配套碗盖', priceFen: 6900, minimum: 1 },
+    { id: 'rice-pho', name: '工厂鲜切河粉', unit: '件 · 10 kg', description: '门店标准规格，演示不承诺保质期', priceFen: 4800, minimum: 1, shelfLifeDays: 3 },
+    { id: 'broth-base', name: '招牌汤底料包', unit: '箱 · 12 包', description: '标准化出品，采购与销售流水独立', priceFen: 16800, minimum: 1, shelfLifeDays: 90 },
+    { id: 'pickles', name: '酸笋配菜包', unit: '箱 · 6 袋', description: '梧州风味拌粉配料', priceFen: 9600, minimum: 1, shelfLifeDays: 30 },
+    { id: 'bowls', name: '外带碗＋盖', unit: '箱 · 100 套', description: '门店包材，含配套碗盖', priceFen: 6900, minimum: 1, shelfLifeDays: 365 },
   ],
   inventory: {
     rice: {
@@ -189,6 +189,7 @@ function validateSupplies(list) {
       description: item.description,
       priceFen: item.priceFen,
       minimum: item.minimum,
+      shelfLifeDays: isPosInt(item.shelfLifeDays, 3650) ? item.shelfLifeDays : 30,
     });
   }
   return out;

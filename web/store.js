@@ -202,6 +202,16 @@
     }
   }
 
+  function batchPanel(inv) {
+    const batches = rowsOf(inv?.batches);
+    const alerts = batches.filter(b => b.expiringSoon || b.expired);
+    if (!batches.length) return '<div class="card"><span class="soft">暂无入库批次（模拟）。采购签收后自动生成批次号、生产日期与保质期。</span></div>';
+    return '<div class="stack" data-store-batches="1">'
+      + (alerts.length ? '<div class="card"><span class="pill pill-accent">临期提醒 ' + E(alerts.length) + ' 批</span></div>' : '')
+      + batches.map(b => '<div class="card row-between"><div><b>' + E(b.name) + '</b> <span class="small">批次 ' + E(b.batchNo) + ' · 生产 ' + E(b.productionDate) + ' · 保质期 ' + E(b.shelfLifeDays) + '天 · 到期 ' + E(b.expiryDate) + '（模拟）</span></div>'
+        + '<span class="pill ' + (b.expired ? 'pill-accent' : b.expiringSoon ? 'pill-warn' : 'pill-open') + '">' + (b.expired ? '已过期' : b.expiringSoon ? '临期 ' + E(b.daysLeft) + '天' : '剩余 ' + E(b.daysLeft) + '天') + '</span></div>').join('')
+      + '</div>';
+  }
   function lowStockPanel(inv) {
     const items = rowsOf(inv?.lowStockItems);
     if (!items.length) {
@@ -316,6 +326,7 @@
       + '</div>'
       + '</div>'
       + section('本店低库存提醒', lowStockPanel(p.inventory), '<span class="pill">仅限本店 · 安全阈值联动</span>')
+      + section('入库批次与保质期（模拟）', batchPanel(p.inventory), '<span class="pill">临期3天提醒</span>')
       + section('营业状态与菜品售罄（仅本店操作）', storeOpsPanel(catalog), '<span class="pill">服务端强制拦截</span>')
       + section('后厨订单 · 本店接单', orderCards(k.orders, 'store', names), '<span class="pill">含取餐号与堂食桌号/自提 · 人民币 RMB</span>')
       + section('工厂采购商城', procurement(p), '<span class="sim-tag">模拟余额/模拟扫码付款（非真实收款） · 人民币 RMB</span>')
@@ -523,15 +534,18 @@
       });
     }
     if (f.matches('.receipt')) {
+      const isReship = f.dataset?.reship === '1';
       const note = String(fd.get('note') || '');
       const issueType = String(fd.get('issueType') || '').trim();
       const items = [...fd.entries()]
         .filter(([k]) => k !== 'note' && k !== 'issueType')
         .map(([productId, n]) => ({ productId, acceptedQty: Number(n) }));
       return run(async () => {
-        const payload = { items, note, ...(issueType ? { issueType } : {}) };
+        const payload = isReship
+          ? { items, note, phase: 'reship' }
+          : { items, note, ...(issueType ? { issueType } : {}) };
         await api('/supply/orders/' + encodeURIComponent(f.dataset.id) + '/receipt', payload);
-        return '门店签收已登记，实收数量已入库。';
+        return isReship ? '补发商品已签收入库，差异单已闭环。' : '门店签收已登记，实收数量已入库。';
       });
     }
   });

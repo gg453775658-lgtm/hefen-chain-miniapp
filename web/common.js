@@ -47,7 +47,9 @@
     exception: '配送异常登记',
     resolve_issue: '异常结论已记录',
     discrepancy_offset: '差异单已确认冲销（模拟退款）',
-    discrepancy_reshipped: '差异单已安排补发',
+    discrepancy_reshipped: '差异单已安排补发（待门店签收）',
+    discrepancy_reship_received: '门店补发签收入库（差异单闭环）',
+    discrepancy_closed_no_offset: '差异单已核实闭环（无冲销补发）',
     resolved: '异常已解除',
     paid: '已完成模拟付款',
     created: '采购单创建'
@@ -70,7 +72,10 @@
   const discrepancyStatusLabels = {
     pending: '待处理',
     offset_confirmed: '已确认冲销',
-    reshipped: '已补发'
+    reship_pending: '已补发待签收',
+    reship_received: '补发已签收',
+    reshipped: '已补发待签收',
+    closed_no_offset: '已核实闭环（无冲销）'
   };
   const discrepancyState = s => E(discrepancyStatusLabels[s] || s || '待处理');
 
@@ -78,6 +83,7 @@
     await_pay: '待付款',
     await_dispatch: '待备货',
     received_with_issue: '部分签收',
+    reship_pending: '待补发签收',
     unpaid: '待付款',
     paid: '已模拟付款',
     refunded: '已模拟冲销',
@@ -551,20 +557,20 @@
     const dispatchedEv = findEv(['dispatched']);
     const arrivedEv = findEv(['arrived'], route[1]?.id);
     const deliveredEv = findEv(['delivered']);
-    const receivedEv = findEv(['received', 'received_with_issue']);
+    const receivedEv = findEv(['received', 'received_with_issue', 'discrepancy_reship_received']);
 
-    const reached1 = Boolean(packedEv) || ['packed', 'in_transit', 'delivered', 'received', 'received_with_issue', 'completed'].includes(ds);
-    const reached2 = Boolean(dispatchedEv || o.dispatchedAt) || ['in_transit', 'delivered', 'received', 'received_with_issue', 'completed'].includes(ds);
-    const reached3 = Boolean(arrivedEv) || ['delivered', 'received', 'received_with_issue', 'completed'].includes(ds);
-    const reached4 = Boolean(deliveredEv || o.deliveredAt) || ['delivered', 'received', 'received_with_issue', 'completed'].includes(ds);
-    const reached5 = Boolean(receivedEv || o.receivedAt) || ['received', 'received_with_issue', 'completed'].includes(ds);
+    const reached1 = Boolean(packedEv) || ['packed', 'in_transit', 'delivered', 'received', 'received_with_issue', 'reship_pending', 'completed'].includes(ds);
+    const reached2 = Boolean(dispatchedEv || o.dispatchedAt) || ['in_transit', 'delivered', 'received', 'received_with_issue', 'reship_pending', 'completed'].includes(ds);
+    const reached3 = Boolean(arrivedEv) || ['delivered', 'received', 'received_with_issue', 'reship_pending', 'completed'].includes(ds);
+    const reached4 = Boolean(deliveredEv || o.deliveredAt) || ['delivered', 'received', 'received_with_issue', 'reship_pending', 'completed'].includes(ds);
+    const reached5 = Boolean(receivedEv || o.receivedAt) || ['received', 'received_with_issue', 'reship_pending', 'completed'].includes(ds);
 
     const steps = [
       { idx: 1, title: '工厂备货', place: route[0]?.name || '河粉工厂分拣仓', done: reached1, at: packedEv?.at },
       { idx: 2, title: '发车配送', place: '工厂冷链出车', done: reached2, at: dispatchedEv?.at || o.dispatchedAt },
       { idx: 3, title: '分拨中转', place: route[1]?.name || '区域分拨站', done: reached3, at: arrivedEv?.at },
       { idx: 4, title: '送达门店', place: route[2]?.name || names(o.storeId), done: reached4, at: deliveredEv?.at || o.deliveredAt },
-      { idx: 5, title: ds === 'received_with_issue' ? '差异签收' : '门店签收', place: '实收验收并入库', done: reached5, at: receivedEv?.at || o.receivedAt }
+      { idx: 5, title: ds === 'reship_pending' ? '待补发签收' : (ds === 'received_with_issue' ? '差异签收' : '门店签收'), place: '实收验收并入库', done: reached5, at: o.reshipReceivedAt || receivedEv?.at || o.receivedAt }
     ];
 
     const doneCount = steps.filter(s => s.done).length;
@@ -638,6 +644,18 @@
             + '<button type="submit" class="primary">确认签收并入库</button>'
             + '</form>';
         }
+        if (o.discrepancy && o.discrepancy.status === 'reship_pending') {
+          actions += '<form class="receipt reship-receipt stack card" style="width:100%;margin-top:8px" data-id="' + O(o, 'id') + '" data-reship="1">'
+            + '<b>补发到货验收与入库（待门店签收）</b>'
+            + '<div class="grid">'
+            + rowsOf(o.discrepancy.items).map(d => '<label>' + E(d.name || d.productId) + '（待补发 ' + E(d.diffQty) + ' ' + E(d.unit || '') + '）<br>'
+              + '<input class="count" type="number" min="0" max="' + E(d.diffQty) + '" value="' + E(d.diffQty) + '" required name="' + O(d, 'productId') + '">'
+              + '</label>').join('')
+            + '</div>'
+            + '<label class="field-full">补发验收说明<input name="note" placeholder="如：补发商品已核验无误并入库" maxlength="100"></label>'
+            + '<button type="submit" class="primary">确认补发签收并入库</button>'
+            + '</form>';
+        }
         if (pay === 'paid' && ds === 'await_dispatch') {
           actions += supplyButton('cancel', o.id, '取消并模拟退款', 'danger');
         }
@@ -693,11 +711,14 @@
         : '';
 
       const disc = o.discrepancy;
+      const discPillClass = disc?.status === 'pending'
+        ? 'pill-accent'
+        : (disc?.status === 'reship_pending' ? 'pill-warn' : 'pill-open');
       const discrepancyHtml = disc
         ? '<div class="notice stack" style="margin:0;gap:4px" data-discrepancy-status="' + E(disc.status) + '">'
           + '<div class="row">'
           + '<b>签收差异单（' + discrepancyType(disc.type) + '）</b>'
-          + '<span class="pill ' + (disc.status === 'pending' ? 'pill-accent' : 'pill-open') + '">' + discrepancyState(disc.status) + '</span>'
+          + '<span class="pill ' + discPillClass + '">' + discrepancyState(disc.status) + '</span>'
           + '<span class="price push">差异金额 ' + fmt(disc.amountFen) + '</span>'
           + '</div>'
           + '<p class="small" style="color:var(--ink)">差异明细：'
@@ -706,10 +727,16 @@
           + '<p class="small" style="color:var(--ink)">门店说明：' + E(disc.note) + '</p>'
           + (disc.status === 'pending'
             ? '<p class="small">处理进度：待总部处理（确认冲销或安排补发）</p>'
-            : '<p class="small" style="color:var(--ink)">总部处理结论（' + discrepancyState(disc.status) + '）：' + E(disc.resolutionNote || '')
-              + (disc.refundFen > 0 ? ' · 模拟冲销 ' + fmt(disc.refundFen) : '')
-              + (disc.resolvedAt ? ' · ' + E(cnTime(disc.resolvedAt)) : '')
-              + '</p>')
+            : (disc.status === 'reship_pending'
+              ? '<p class="small" style="color:var(--ink)">总部补发说明（已补发待签收）：' + E(disc.resolutionNote || '')
+                + (disc.reshippedAt ? ' · ' + E(cnTime(disc.reshippedAt)) : '')
+                + ' · 待门店对补发部分签收入库后闭环</p>'
+              : '<p class="small" style="color:var(--ink)">总部处理结论（' + discrepancyState(disc.status) + '）：' + E(disc.resolutionNote || '')
+                + (disc.refundFen > 0 ? ' · 模拟冲销 ' + fmt(disc.refundFen) : '')
+                + (disc.reshipReceivedAt ? ' · 门店补发签收 ' + E(cnTime(disc.reshipReceivedAt)) : '')
+                + (disc.reshipReceiptNote ? '（' + E(disc.reshipReceiptNote) + '）' : '')
+                + (!disc.reshipReceivedAt && disc.resolvedAt ? ' · ' + E(cnTime(disc.resolvedAt)) : '')
+                + '</p>'))
           + '</div>'
         : (o.issue
           ? '<div class="notice" style="margin:0">异常说明：' + O(o.issue, 'note')
@@ -752,6 +779,9 @@
         + (metaParts.length ? '<p class="small">' + metaParts.map(E).join(' · ') + '</p>' : '')
         + (o.receipt?.length
           ? '<p class="small">门店实收：' + o.receipt.map(r => E(o.items?.find(i => i.productId === r.productId)?.name || r.productId) + ' × ' + E(r.acceptedQty)).join('、') + '</p>'
+          : '')
+        + (o.reshipReceipt?.length
+          ? '<p class="small">补发实收：' + o.reshipReceipt.map(r => E(o.items?.find(i => i.productId === r.productId)?.name || r.productId) + ' × ' + E(r.acceptedQty)).join('、') + '</p>'
           : '')
         + (events.length
           ? '<div><b class="small" style="color:var(--ink)">配送与流转记录（' + events.length + ' 条）</b>'

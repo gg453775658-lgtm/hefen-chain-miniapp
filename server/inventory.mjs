@@ -85,6 +85,7 @@ function row(state, storeId, catalog = defaultCatalog) {
       refunds: {},
       receipts: {},
       supplies: {},
+      batches: [],
       movements: [],
     };
     state.inventory[storeId] = r;
@@ -102,6 +103,7 @@ function row(state, storeId, catalog = defaultCatalog) {
   r.refunds ??= {};
   r.receipts ??= {};
   r.supplies ??= {};
+  r.batches ??= [];
   r.movements ??= [];
   return r;
 }
@@ -375,14 +377,17 @@ export function restoreRetail(state, order, now, catalog = defaultCatalog, { pre
   return true;
 }
 
-export function acceptProcurementStock(state, order, items, now, catalog = defaultCatalog) {
+export function acceptProcurementStock(state, order, items, now, catalog = defaultCatalog, { receiptKey, movementKind } = {}) {
   const inventory = row(state, order.storeId, catalog);
   prune(inventory, now);
-  if (inventory.receipts[order.id]) return false;
+  const key = typeof receiptKey === 'string' && receiptKey.length > 0 ? receiptKey : order.id;
+  if (inventory.receipts[key]) return false;
+  const kind = movementKind || 'supply_receipt';
   const perCase = ricePerCaseGrams(catalog);
   let nextRice = inventory.riceGrams;
   const nextSupplies = { ...inventory.supplies };
   const pendingMovements = [];
+  const pendingBatches = [];
   const at = now.toISOString();
   for (const line of items) {
     requireThat(Number.isSafeInteger(line.acceptedQty) && line.acceptedQty >= 0 && line.acceptedQty <= 99, '实收数量无效', 400);
@@ -397,8 +402,25 @@ export function acceptProcurementStock(state, order, items, now, catalog = defau
       requireThat(updatedQty <= MAX_STOCK_QTY, '物料库存超出安全上限', 400);
       nextSupplies[line.productId] = updatedQty;
     }
+    const supplyDef = (catalog.supplies || []).find(x => x.id === line.productId);
+    const shelfLifeDays = Number.isSafeInteger(supplyDef?.shelfLifeDays) && supplyDef.shelfLifeDays > 0 ? supplyDef.shelfLifeDays : 30;
+    const productionDate = at.slice(0, 10);
+    const expiry = new Date(now.getTime() + shelfLifeDays * 86400000);
+    pendingBatches.push({
+      batchNo: (order.number || order.id) + '-' + line.productId,
+      productId: line.productId,
+      name: supplyDef?.name || line.productId,
+      qty: line.acceptedQty,
+      unit: supplyDef?.unit || '',
+      productionDate,
+      shelfLifeDays,
+      expiryDate: expiry.toISOString().slice(0, 10),
+      receivedAt: at,
+      orderId: order.id,
+      simulated: true,
+    });
     pendingMovements.push({
-      kind: 'supply_receipt',
+      kind,
       orderId: order.id,
       number: order.number,
       productId: line.productId,
@@ -409,8 +431,9 @@ export function acceptProcurementStock(state, order, items, now, catalog = defau
   }
   inventory.riceGrams = nextRice;
   inventory.supplies = nextSupplies;
-  inventory.receipts[order.id] = true;
+  inventory.receipts[key] = true;
   inventory.movements.push(...pendingMovements);
+  inventory.batches.push(...pendingBatches);
   return true;
 }
 
@@ -488,12 +511,17 @@ export function inventoryView(state, storeId, now, catalog = defaultCatalog) {
     ingredients,
     lowStockItems,
     lowStockCount: lowStockItems.length,
+    expiringCount: (r.batches || []).filter(b => { const d = Math.ceil((Date.parse(b.expiryDate + 'T00:00:00Z') - Date.parse(now.toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000); return d <= 3; }).length,
     supplies: catalog.supplies.filter(x => x.id !== 'rice-pho').map(x => ({
       productId: x.id,
       name: x.name,
       qty: r.supplies[x.id] || 0,
       unit: x.unit,
     })),
+    batches: (r.batches || []).map(b => {
+      const daysLeft = Math.ceil((Date.parse(b.expiryDate + 'T00:00:00Z') - Date.parse(now.toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000);
+      return { ...b, daysLeft, expiringSoon: daysLeft >= 0 && daysLeft <= 3, expired: daysLeft < 0 };
+    }).slice(-50).reverse(),
     movements: r.movements.slice(-30).reverse(),
   };
 }
@@ -506,11 +534,13 @@ export function hqLowStockSummary(state, now, catalog = defaultCatalog) {
     soldOutCount: items.filter(x => x.soldOut).length,
     affectedStoreCount: inventories.filter(inv => inv.lowStockCount > 0).length,
     items,
+    expiringBatches: inventories.flatMap(inv => inv.batches.filter(b => b.expiringSoon || b.expired).map(b => ({ storeId: inv.storeId, storeName: inv.storeName, ...b }))),
     byStore: inventories.map(inv => ({
       storeId: inv.storeId,
       storeName: inv.storeName,
       lowStockCount: inv.lowStockCount,
       items: inv.lowStockItems,
+      expiringCount: inv.batches.filter(b => b.expiringSoon || b.expired).length,
     })),
   };
 }

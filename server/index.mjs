@@ -18,6 +18,7 @@ import {
   reserveRetail, consumeRetail, restoreRetail, canRestoreRetailOnRefund,
   migrateLegacyHolds, pendingExpired, acceptProcurementStock,
 } from './inventory.mjs';
+import { buildReportsView, exportReportCsv } from './reports.mjs';
 import { createAuth } from './auth.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -200,6 +201,32 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         requireHQ(who);
         return json(res, hqView(state, searchParams.get('date') || day, activeCatalog));
       }
+      if (pathname === '/api/hq/reports' && method === 'GET') {
+        requireHQ(who);
+        const options = {
+          startDate: searchParams.get('startDate') || undefined,
+          endDate: searchParams.get('endDate') || undefined,
+          storeId: searchParams.get('storeId') || undefined,
+        };
+        return json(res, buildReportsView(state, options, clock, activeCatalog));
+      }
+      if (pathname === '/api/hq/reports/export' && method === 'GET') {
+        requireHQ(who);
+        const type = searchParams.get('type') || '';
+        const options = {
+          startDate: searchParams.get('startDate') || undefined,
+          endDate: searchParams.get('endDate') || undefined,
+          storeId: searchParams.get('storeId') || undefined,
+        };
+        const exported = exportReportCsv(state, type, options, clock, activeCatalog);
+        res.writeHead(200, {
+          'content-type': exported.contentType,
+          'content-disposition': 'attachment; filename="' + exported.filename + '"',
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+        return res.end(exported.csv);
+      }
 
       if (method !== 'POST') throw new Fault('找不到接口', 404);
       const body = await requestBody(req);
@@ -250,8 +277,13 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           if (action === 'pay') result = supplyPayment(next, who.storeId, orderId, body, clock, activeCatalog);
           else if (action === 'cancel') result = supplyCancel(next, who.storeId, orderId, body, clock, activeCatalog);
           else {
-            result = supplyReceipt(next, who.storeId, orderId, body, clock, activeCatalog);
-            if (result.applied) acceptProcurementStock(next, result.order, result.accepted, clock, activeCatalog);
+            result = supplyReceipt(next, who.storeId, orderId, body, clock, activeCatalog, who.username);
+            if (result.applied) {
+              acceptProcurementStock(next, result.order, result.accepted, clock, activeCatalog, {
+                receiptKey: result.receiptKey,
+                movementKind: result.phase === 'reship' ? 'supply_reship_receipt' : 'supply_receipt',
+              });
+            }
           }
         }
       } else if (pathname === '/api/hq/settle') {

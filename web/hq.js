@@ -1,6 +1,6 @@
 'use strict';
 // 浔味总部电脑版 v0.5：桌面宽屏管理软件框架（左侧十二模块导航 + 表格 + 下钻）。
-// 经营总览 / 门店管理 / 库存供应链 / 采购管理 / 订单管理 / 财务结算 复用现有本地 API 真数据（登录后携带会话令牌）；
+// 经营总览 / 门店管理 / 库存供应链 / 采购管理 / 订单管理 / 财务结算 / 经营报表 复用本地 API 真数据（登录后携带会话令牌）；
 // 其余模块为界面原型，页面内以「界面原型 · 未接真实数据」模拟标记明确标注，示例数据不写入任何接口。
 (function initHq(root) {
   const {
@@ -27,13 +27,14 @@
     { id: 'finance', no: '07', name: '财务结算', data: 'live', api: '/api/hq · /api/supply/overview' },
     { id: 'members', no: '08', name: '会员营销', data: 'mixed', api: '/api/hq/banner（仅首页宣传横幅）' },
     { id: 'staff', no: '09', name: '员工权限', data: 'proto' },
-    { id: 'reports', no: '10', name: '经营报表', data: 'proto' },
+    { id: 'reports', no: '10', name: '经营报表', data: 'live', api: '/api/hq/reports' },
     { id: 'settings', no: '11', name: '系统设置', data: 'proto' },
     { id: 'audit', no: '12', name: '审计中心', data: 'proto' }
   ];
   const MODULE_BY_ID = Object.fromEntries(MODULES.map(m => [m.id, m]));
   const SUPPLY_MODULES = new Set(['overview', 'stores', 'inventory', 'purchase', 'finance']);
   const ORDER_MODULES = new Set(['orders']);
+  const REPORT_MODULES = new Set(['reports']);
   const TERMINAL_SUPPLY = ['received', 'completed', 'cancelled', 'canceled', 'partial', 'partially_received', 'received_with_issue'];
 
   let session = null;
@@ -50,12 +51,67 @@
   let activeModule = 'overview';
   let purchaseFilter = 'all';
   const orderFilter = { storeId: '', status: '', channel: '' };
+  const reportFilter = { startDate: '', endDate: '', storeId: '', tab: 'all', compareSort: 'revenue' };
   let busy = false;
   const intents = Object.create(null);
 
   const names = id => stores.find(x => x.id === id)?.name || id;
   const kg = grams => E((Number(grams || 0) / 1000).toFixed(2)) + ' kg';
   const sumFen = (xs, f) => xs.reduce((a, x) => a + (Number.isInteger(f(x)) ? f(x) : 0), 0);
+  const fmtBp = bp => {
+    const n = Number.isInteger(bp) ? bp : 0;
+    const sign = n < 0 ? '-' : '';
+    const abs = Math.abs(n);
+    return sign + Math.floor(abs / 100) + '.' + String(abs % 100).padStart(2, '0') + '%';
+  };
+
+  function reportQueryParams(extra = {}) {
+    const parts = [];
+    const push = (k, v) => {
+      if (v !== undefined && v !== null && v !== '') {
+        parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
+      }
+    };
+    push('startDate', reportFilter.startDate);
+    push('endDate', reportFilter.endDate);
+    push('storeId', reportFilter.storeId);
+    for (const [k, v] of Object.entries(extra)) push(k, v);
+    return parts.length ? '?' + parts.join('&') : '';
+  }
+
+  async function downloadReportCsv(type) {
+    if (!session?.token) throw Object.assign(Error('仅供已登录总部账号导出报表'), { status: 403 });
+    const res = await fetch('/api/hq/reports/export' + reportQueryParams({ type }), {
+      method: 'GET',
+      headers: { Authorization: 'Bearer ' + session.token }
+    });
+    if (!res.ok) {
+      let payload = {};
+      try { payload = await res.json(); } catch {}
+      const err = Error(payload.error || '导出报表 CSV 失败');
+      err.status = res.status;
+      err.code = payload.code;
+      throw err;
+    }
+    const csvText = await res.text();
+    const cd = res.headers?.get?.('content-disposition') || '';
+    const m = cd.match(/filename="([^"]+)"/i);
+    const filename = m ? m[1] : ('xunwei-sim-' + type + '.csv');
+    if (typeof root.Blob === 'function' && root.URL?.createObjectURL && document.createElement) {
+      try {
+        const blob = new root.Blob([csvText], { type: 'text/csv;charset=utf-8' });
+        const url = root.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body?.appendChild?.(a);
+        a.click?.();
+        a.remove?.();
+        root.URL.revokeObjectURL?.(url);
+      } catch {}
+    }
+    return { filename, csvText };
+  }
 
   function readHashModule() {
     try {
@@ -84,6 +140,7 @@
     activeModule = 'overview';
     purchaseFilter = 'all';
     orderFilter.storeId = ''; orderFilter.status = ''; orderFilter.channel = '';
+    reportFilter.startDate = ''; reportFilter.endDate = ''; reportFilter.storeId = ''; reportFilter.tab = 'all'; reportFilter.compareSort = 'revenue';
     for (const k of Object.keys(intents)) delete intents[k];
     if (screen) screen.innerHTML = '';
     writeHashModule(null);
@@ -298,7 +355,8 @@
     const ds = o => o.deliveryStatus || o.delivery?.status;
     const ap = o => o.approvalStatus || 'pending';
     const cancelled = o => ds(o) === 'cancelled' || ds(o) === 'canceled' || o.status === 'cancelled';
-    const openIssue = o => (o.discrepancy && o.discrepancy.status === 'pending') || (o.issue && !o.discrepancy && !o.issueResolution);
+    const openIssue = o => (o.discrepancy && !o.discrepancy.closed && ['pending', 'reship_pending'].includes(o.discrepancy.status))
+      || (o.issue && !o.discrepancy && !o.issueResolution);
     const pendingApproval = o => ap(o) === 'pending' && !cancelled(o);
     const actionable = o => pendingApproval(o)
       || openIssue(o)
@@ -393,6 +451,7 @@
     recipe_debit: '配方配菜扣减',
     recipe_refund: '配方配菜回补',
     supply_receipt: '采购签收入库',
+    supply_reship_receipt: '补发签收入库',
   };
 
   function inventoryModuleView(h, supply) {
@@ -443,6 +502,12 @@
             ]), '暂无低库存提醒。', ' data-table="low-stock"')
           : blank('当前全部门店鲜切河粉与配菜原料库存均高于安全阈值，暂无低库存提醒。')),
         liveBadge('/api/supply/overview · 安全阈值汇总'))
+      + section('批次保质期与临期提醒（模拟）',
+        (() => { const bs = invs.flatMap(x => rowsOf(x.batches).map(b => ({ ...b, storeName: names(x.storeId) })));
+          const alerts = bs.filter(b => b.expiringSoon || b.expired);
+          return (alerts.length ? '<div class="card"><span class="pill pill-accent">临期/过期 ' + E(alerts.length) + ' 批</span></div>' : '')
+            + (bs.length ? table(['门店','品目','批次号','生产日期','保质期','到期','状态'], bs.map(b => ['<b>'+E(b.storeName)+'</b>', E(b.name), E(b.batchNo), E(b.productionDate), E(b.shelfLifeDays)+'天', E(b.expiryDate), '<span class="pill '+(b.expired?'pill-accent':b.expiringSoon?'pill-warn':'pill-open')+'">'+(b.expired?'已过期':b.expiringSoon?'临期 '+E(b.daysLeft)+'天':'剩余 '+E(b.daysLeft)+'天')+'</span>']), '暂无批次。', ' data-table="batches"') : blank('暂无入库批次（模拟），采购签收后自动生成。')); })(),
+        liveBadge('/api/supply/overview · 批次'))
       + section('门店库存总表', table(
         ['门店', '河粉账面库存', '待付款占用', '可销售', '低库存项', ...supplyNames.map(E)],
         invs.map(x => [
@@ -495,13 +560,14 @@
     const apTotals = ap.totals || {};
     const discrepancies = rowsOf(supply?.discrepancies);
     const pendingDiscrepancies = discrepancies.filter(d => d.status === 'pending');
+    const reshipPendingDiscrepancies = discrepancies.filter(d => d.status === 'reship_pending');
 
     return headerCard('采购管理', h, '门店原料采购单（B2B，与顾客收银独立）：总部审批流、按门店应付账款汇总（人民币 RMB）、签收差异闭环与配送调度', { withDate: false })
       + '<div class="grid-4 pad">'
       + kpi('待总部审批', '<span class="' + (b.pending_approval.length ? 'price' : '') + '">' + E(b.pending_approval.length) + ' 单</span>', '<span class="small">未批准不得付款/备货</span>')
       + kpi('采购总额（已批准 · 人民币 RMB）', '<span class="price">' + fmt(apTotals.totalPurchaseFen || 0) + '</span>', '<span class="small">有效采购 ' + E(apTotals.approvedOrderCount || 0) + ' 单</span>')
       + kpi('应付待付（人民币 RMB）', '<span class="price">' + fmt(apTotals.unpaidFen || 0) + '</span>', '<span class="small">净已付 ' + fmt(apTotals.paidFen || 0) + '</span>')
-      + kpi('待处理签收差异', '<span class="' + (pendingDiscrepancies.length ? 'price' : '') + '">' + E(pendingDiscrepancies.length) + ' 单</span>', '<span class="small">差异总额 ' + fmt(apTotals.discrepancyFen || 0) + '</span>')
+      + kpi('待处理签收差异', '<span class="' + (pendingDiscrepancies.length ? 'price' : '') + '">' + E(pendingDiscrepancies.length) + ' 单</span>', '<span class="small">差异总额 ' + fmt(apTotals.discrepancyFen || 0) + (reshipPendingDiscrepancies.length ? ' · 待门店补发签收 ' + E(reshipPendingDiscrepancies.length) + ' 单' : '') + '</span>')
       + '</div>'
       + section('采购审批列表',
         '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>门店采购单提交后默认处于「待总部审批」状态，未经总部批准不得执行模拟付款或工厂备货；驳回时须填写原因并实时向门店展示。</span></div>'
@@ -564,9 +630,10 @@
             '<span class="pill pill-accent">' + discrepancyType(d.type) + '</span>',
             '<span class="small">' + rowsOf(d.items).map(x => E(x.name || x.productId) + ' 差 ' + E(x.diffQty) + ' ' + E(x.unit || '') + '（' + fmt(x.diffFen) + '）').join('、') + '</span>',
             '<span class="num price">' + fmt(d.amountFen) + '</span>',
-            '<span class="pill ' + (d.status === 'pending' ? 'pill-warn' : 'pill-open') + '">' + discrepancyState(d.status) + '</span>',
+            '<span class="pill ' + ((d.status === 'pending' || d.status === 'reship_pending') ? 'pill-warn' : 'pill-open') + '">' + discrepancyState(d.status) + '</span>',
             '<div class="small">门店：' + E(d.note || '—') + '</div>'
-              + (d.resolutionNote ? '<div class="small">总部：' + E(d.resolutionNote) + '</div>' : ''),
+              + (d.resolutionNote ? '<div class="small">总部：' + E(d.resolutionNote) + '</div>' : '')
+              + (d.reshipReceivedAt ? '<div class="small">补发签收：' + E(cnTime(d.reshipReceivedAt)) + (d.reshipReceiptNote ? ' · ' + E(d.reshipReceiptNote) : '') + '</div>' : ''),
             d.status === 'pending'
               ? '<div class="row">'
                 + (d.paymentStatus === 'paid'
@@ -574,12 +641,14 @@
                   : '')
                 + '<button type="button" class="primary" data-supply="reshipped" data-id="' + O(d, 'orderId') + '">已补发</button>'
                 + '</div>'
-              : '<span class="small">已闭环' + (d.resolvedAt ? ' · ' + E(cnTime(d.resolvedAt)) : '') + '</span>'
+              : (d.status === 'reship_pending'
+                ? '<span class="small">已补发 · 待门店签收入库后闭环</span>'
+                : '<span class="small">已闭环' + (d.resolvedAt ? ' · ' + E(cnTime(d.resolvedAt)) : '') + '</span>')
           ]),
           '当前无短少或破损签收差异单。',
           ' data-table="purchase-discrepancies"'
         ),
-        liveBadge('待处理 / 已确认冲销 / 已补发'))
+        liveBadge('待处理 / 已确认冲销 / 已补发待签收 / 补发已签收'))
       + section('全部采购单与配送调度',
         '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>模拟余额/模拟扫码付款（非真实收款；人民币 RMB）。配送节点为模拟时效，完成以门店签收为准。</span></div>'
         + '<div class="row filter-bar" role="tablist" aria-label="采购单筛选">'
@@ -746,19 +815,277 @@
       ) + '<div class="row pad">' + protoButton('新增员工') + protoButton('重置密码') + '</div>');
   }
 
-  function reportsView(h) {
-    const days = [['周一', 128000], ['周二', 116000], ['周三', 142000], ['周四', 109000], ['周五', 168000], ['周六', 196000], ['周日', 184000]];
-    const max = Math.max(...days.map(d => d[1]));
-    return headerCard('经营报表', h, '营收趋势、门店排行、品类结构与采购成本（v0.5 界面原型）', { withDate: false })
-      + protoBanner('经营报表模块为界面原型，图表数字均为示例；真实报表将在 v0.6 数据库与账本落地后按服务端口径生成。')
-      + protoSection('近 7 日营收趋势（示例）',
-        '<div class="card bar-chart" aria-label="示例营收趋势">'
-        + days.map(([d, v]) => '<div class="bar-col"><div class="bar" style="height:' + Math.round(v / max * 100) + '%"></div><span class="small">' + E(d) + '</span><span class="small num">' + fmt(v) + '</span></div>').join('')
-        + '</div>')
-      + protoSection('门店排行（示例）', table(
-        ['排名', '门店', '营收（示例）', '客单价（示例）'],
-        [['1', '示例门店 甲', fmt(512000), fmt(2350)], ['2', '示例门店 乙', fmt(438000), fmt(2180)]].map(r => r.map(E))
-      ) + '<div class="row pad">' + protoButton('导出 Excel') + protoButton('订阅日报') + '</div>');
+  const REPORT_TABS = [
+    ['all', '全部报表'],
+    ['sales', '销售报表'],
+    ['procurement', '采购报表'],
+    ['inventory', '库存报表'],
+    ['comparison', '门店对比']
+  ];
+  const COMPARE_SORTS = [
+    ['revenue', '按营收排行'],
+    ['orders', '按单量排行'],
+    ['avgOrder', '按客单价排行']
+  ];
+
+  function reportsView(h, report) {
+    const r = report || {};
+    const sales = r.sales || { byDate: [], byStore: [], byDateStore: [], totals: {} };
+    const salesTotals = sales.totals || {};
+    const byDate = rowsOf(sales.byDate);
+    const byStore = rowsOf(sales.byStore);
+    const procurement = r.procurement || { stores: [], totals: {} };
+    const procStores = rowsOf(procurement.stores);
+    const procTotals = procurement.totals || {};
+    const inv = r.inventory || { summary: {}, stores: [], items: [], lowStockItems: [] };
+    const invSummary = inv.summary || {};
+    const invItems = rowsOf(inv.items);
+    const lowStockItems = rowsOf(inv.lowStockItems);
+    const comp = r.comparison || { stores: [], rankings: {}, totals: {} };
+    const compTotals = comp.totals || {};
+    const compRows = reportFilter.compareSort === 'orders'
+      ? rowsOf(comp.rankings?.byOrderCount)
+      : reportFilter.compareSort === 'avgOrder'
+        ? rowsOf(comp.rankings?.byAvgOrder)
+        : rowsOf(comp.rankings?.byRevenue || comp.stores);
+
+    const tab = REPORT_TABS.some(([id]) => id === reportFilter.tab) ? reportFilter.tab : 'all';
+    const show = id => tab === 'all' || tab === id;
+    const option = (v, label, cur) => '<option value="' + E(v) + '"' + (v === cur ? ' selected' : '') + '>' + label + '</option>';
+    const exportBtn = (type, label) => '<button type="button" class="ghost" data-export-csv="' + E(type) + '">' + E(label) + '</button>';
+
+    const maxDaily = Math.max(1, ...byDate.map(d => Math.max(0, d.netSalesFen || 0)));
+    const salesTrendHtml = byDate.length
+      ? '<div class="card bar-chart" aria-label="按日净营业额趋势（真实模拟数据）" style="margin-bottom:14px">'
+        + byDate.map(d => {
+          const pct = d.netSalesFen > 0 ? Math.max(6, Math.round((d.netSalesFen / maxDaily) * 100)) : 4;
+          return '<div class="bar-col">'
+            + '<div class="bar bar-live" style="height:' + pct + '%"></div>'
+            + '<span class="small">' + E(d.date) + '</span>'
+            + '<span class="small num">' + fmt(d.netSalesFen) + '</span>'
+            + '</div>';
+        }).join('')
+        + '</div>'
+      : '';
+
+    const salesSection = show('sales')
+      ? section('销售报表（按日 / 按门店 · 人民币 RMB）',
+        '<div class="row-between" style="margin-bottom:12px">'
+        + '<span class="small">口径：付款订单数与营业额按收银账本收款营业日统计，退款按退款营业日统计；客单价 = 营业额 ÷ 付款订单数（四舍五入至整数分）。</span>'
+        + '<div class="row">'
+        + exportBtn('sales_daily', '导出按日销售 CSV')
+        + exportBtn('sales_store', '导出按门店销售 CSV')
+        + exportBtn('sales', '导出按日门店明细 CSV')
+        + '</div>'
+        + '</div>'
+        + salesTrendHtml
+        + '<h3 style="margin:8px 0">按日汇总</h3>'
+        + table(
+          ['营业日期', '付款订单数', '退款单数', '营业额（元）', '退款金额（元）', '净营业额（元）', '客单价（元）'],
+          byDate.map(d => [
+            '<b>' + E(d.date) + '</b>',
+            '<span class="num">' + E(d.orderCount) + ' 单</span>',
+            '<span class="num">' + E(d.refundCount) + ' 单</span>',
+            '<span class="num">' + fmt(d.salesFen) + '</span>',
+            '<span class="num">' + fmt(d.refundsFen) + '</span>',
+            '<span class="num price">' + fmt(d.netSalesFen) + '</span>',
+            '<span class="num">' + fmt(d.avgOrderFen) + '</span>'
+          ]).concat(byDate.length ? [[
+            '<b>合计</b>',
+            '<span class="num"><b>' + E(salesTotals.orderCount || 0) + ' 单</b></span>',
+            '<span class="num"><b>' + E(salesTotals.refundCount || 0) + ' 单</b></span>',
+            '<span class="num"><b>' + fmt(salesTotals.salesFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(salesTotals.refundsFen || 0) + '</b></span>',
+            '<span class="num price"><b>' + fmt(salesTotals.netSalesFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(salesTotals.avgOrderFen || 0) + '</b></span>'
+          ]] : []),
+          '所选筛选条件下暂无按日销售数据。',
+          ' data-table="report-sales-daily"'
+        )
+        + '<h3 style="margin:16px 0 8px">按门店汇总</h3>'
+        + table(
+          ['门店', '类型', '付款订单数', '退款单数', '营业额（元）', '退款金额（元）', '净营业额（元）', '客单价（元）'],
+          byStore.map(s => [
+            '<b>' + E(s.storeName || names(s.storeId)) + '</b>',
+            '<span class="pill">' + E(s.storeKind || '—') + '</span>',
+            '<span class="num">' + E(s.orderCount) + ' 单</span>',
+            '<span class="num">' + E(s.refundCount) + ' 单</span>',
+            '<span class="num">' + fmt(s.salesFen) + '</span>',
+            '<span class="num">' + fmt(s.refundsFen) + '</span>',
+            '<span class="num price">' + fmt(s.netSalesFen) + '</span>',
+            '<span class="num">' + fmt(s.avgOrderFen) + '</span>'
+          ]).concat(byStore.length ? [[
+            '<b>合计</b>',
+            '<span class="pill">人民币 RMB</span>',
+            '<span class="num"><b>' + E(salesTotals.orderCount || 0) + ' 单</b></span>',
+            '<span class="num"><b>' + E(salesTotals.refundCount || 0) + ' 单</b></span>',
+            '<span class="num"><b>' + fmt(salesTotals.salesFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(salesTotals.refundsFen || 0) + '</b></span>',
+            '<span class="num price"><b>' + fmt(salesTotals.netSalesFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(salesTotals.avgOrderFen || 0) + '</b></span>'
+          ]] : []),
+          '暂无门店销售数据。',
+          ' data-table="report-sales-store"'
+        ),
+        liveBadge('/api/hq/reports · 销售口径'))
+      : '';
+
+    const procurementSection = show('procurement')
+      ? section('采购报表（按门店采购额、已付待付、差异 · 人民币 RMB）',
+        '<div class="row-between" style="margin-bottom:12px">'
+        + '<span class="small">口径：仅统计总部已批准且未取消的原料采购单（待审批、已驳回与已取消不计入应付）；净已付 = 累计实付 − 已确认冲销，净应付 = 已付 + 待付。</span>'
+        + '<div class="row">' + exportBtn('procurement', '导出采购报表 CSV') + '</div>'
+        + '</div>'
+        + table(
+          ['门店', '类型', '有效单数', '采购总额（元）', '已付净额（元）', '待付金额（元）', '差异总额（元）', '差异状态明细', '净应付（元）'],
+          procStores.map(p => [
+            '<b>' + E(p.storeName || names(p.storeId)) + '</b>'
+              + (p.pendingApprovalCount > 0 ? '<div class="small">另有待审 ' + E(p.pendingApprovalCount) + ' 单（' + fmt(p.pendingApprovalFen) + '）</div>' : ''),
+            '<span class="pill">' + E(p.storeKind || '—') + '</span>',
+            '<span class="num">' + E(p.approvedOrderCount) + ' 单</span>',
+            '<span class="num price">' + fmt(p.totalPurchaseFen) + '</span>',
+            '<span class="num">' + fmt(p.paidFen) + '</span>',
+            '<span class="num price">' + fmt(p.unpaidFen) + '</span>',
+            '<span class="num">' + fmt(p.discrepancyFen) + '</span>',
+            '<span class="small">待处理 ' + fmt(p.pendingDiscrepancyFen)
+              + ' · 已冲销 ' + fmt(p.offsetConfirmedFen)
+              + ' · 已补发 ' + fmt(p.reshippedDiscrepancyFen) + '</span>',
+            '<span class="num price">' + fmt(p.netPayableFen) + '</span>'
+          ]).concat(procStores.length ? [[
+            '<b>全门店合计</b>',
+            '<span class="pill">人民币 RMB</span>',
+            '<span class="num"><b>' + E(procTotals.approvedOrderCount || 0) + ' 单</b></span>',
+            '<span class="num price"><b>' + fmt(procTotals.totalPurchaseFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(procTotals.paidFen || 0) + '</b></span>',
+            '<span class="num price"><b>' + fmt(procTotals.unpaidFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(procTotals.discrepancyFen || 0) + '</b></span>',
+            '<span class="small">待处理 ' + fmt(procTotals.pendingDiscrepancyFen || 0)
+              + ' · 已冲销 ' + fmt(procTotals.offsetConfirmedFen || 0)
+              + ' · 已补发 ' + fmt(procTotals.reshippedDiscrepancyFen || 0) + '</span>',
+            '<span class="num price"><b>' + fmt(procTotals.netPayableFen || 0) + '</b></span>'
+          ]] : []),
+          '暂无采购报表数据。',
+          ' data-table="report-procurement"'
+        ),
+        liveBadge('/api/hq/reports · B2B 采购应付口径'))
+      : '';
+
+    const inventorySection = show('inventory')
+      ? section('库存报表（原料库存与低库存清单 · 实时快照）',
+        '<div class="row-between" style="margin-bottom:12px">'
+        + '<span class="small">口径：按门店统计鲜切河粉（克）与配菜/配方原料（整数单位）的账面库存、待付款占用、当前可用及安全阈值预警。</span>'
+        + '<div class="row">'
+        + exportBtn('inventory', '导出原料库存 CSV')
+        + exportBtn('low_stock', '导出低库存清单 CSV')
+        + '</div>'
+        + '</div>'
+        + '<div class="grid-4" style="margin-bottom:12px">'
+        + kpi('河粉账面总量', kg(invSummary.totalRiceGrams || 0))
+        + kpi('河粉当前可用', '<span class="price">' + kg(invSummary.totalAvailableRiceGrams || 0) + '</span>')
+        + kpi('低库存预警项', '<span class="' + (lowStockItems.length ? 'price' : '') + '">' + E(invSummary.lowStockCount || 0) + ' 项</span>')
+        + kpi('已售罄 / 涉及门店', E(invSummary.soldOutCount || 0) + ' 项 / ' + E(invSummary.affectedStoreCount || 0) + ' 店')
+        + '</div>'
+        + '<h3 style="margin:8px 0">原料库存明细</h3>'
+        + table(
+          ['门店', '原料类型', '原料名称', '账面库存', '待付款占用', '当前可用', '安全阈值', '状态'],
+          invItems.map(item => [
+            '<b>' + E(item.storeName || names(item.storeId)) + '</b>',
+            item.itemType === 'rice' ? '主料（河粉）' : '配菜/配方原料',
+            E(item.name),
+            '<span class="num">' + formatStockQty(item.stockQty, item.unit, item.itemType) + '</span>',
+            '<span class="num">' + formatStockQty(item.heldQty, item.unit, item.itemType) + '</span>',
+            '<span class="num' + (item.lowStock ? ' price' : '') + '">' + formatStockQty(item.availableQty, item.unit, item.itemType) + '</span>',
+            '<span class="num">' + formatStockQty(item.lowStockThreshold, item.unit, item.itemType) + '</span>',
+            item.soldOut
+              ? '<span class="pill pill-accent">已售罄</span>'
+              : (item.lowStock ? '<span class="pill pill-warn">低库存预警</span>' : '<span class="pill pill-open">正常</span>')
+          ]),
+          '暂无原料库存数据。',
+          ' data-table="report-inventory"'
+        )
+        + '<h3 style="margin:16px 0 8px">低库存预警清单</h3>'
+        + (lowStockItems.length
+          ? table(
+            ['门店', '原料名称', '当前可用', '待付款占用', '安全阈值', '缺口', '预警级别'],
+            lowStockItems.map(item => [
+              '<b>' + E(item.storeName || names(item.storeId)) + '</b>',
+              E(item.name),
+              '<span class="num price">' + formatStockQty(item.availableQty, item.unit, item.itemType) + '</span>',
+              '<span class="num">' + formatStockQty(item.heldQty, item.unit, item.itemType) + '</span>',
+              '<span class="num">' + formatStockQty(item.lowStockThreshold, item.unit, item.itemType) + '</span>',
+              '<span class="num">' + formatStockQty(item.deficitQty, item.unit, item.itemType) + '</span>',
+              '<span class="pill ' + (item.soldOut ? 'pill-accent' : 'pill-warn') + '">' + (item.soldOut ? '已售罄' : '低库存预警') + '</span>'
+            ]),
+            '暂无低库存预警。',
+            ' data-table="report-low-stock"'
+          )
+          : blank('当前所选门店原料库存均高于安全阈值，暂无低库存预警项。')),
+        liveBadge('/api/hq/reports · 实时库存快照'))
+      : '';
+
+    const comparisonSection = show('comparison')
+      ? section('门店对比（营收 / 单量 / 客单价排行 · 人民币 RMB）',
+        '<div class="row-between" style="margin-bottom:12px">'
+        + '<div class="row filter-bar" role="tablist" aria-label="门店排行维度">'
+        + COMPARE_SORTS.map(([id, label]) => '<button type="button" class="' + (reportFilter.compareSort === id ? 'on' : 'ghost') + '" data-compare-sort="' + id + '"' + (reportFilter.compareSort === id ? ' aria-pressed="true"' : '') + '>' + label + '</button>').join('')
+        + '</div>'
+        + '<div class="row">' + exportBtn('comparison', '导出门店对比 CSV') + '</div>'
+        + '</div>'
+        + table(
+          ['营收排行', '单量排行', '客单价排行', '门店', '类型', '净营收（元）', '营业额（元）', '退款（元）', '付款单量', '客单价（元）', '营收占比'],
+          compRows.map(c => [
+            '<span class="pill' + (c.revenueRank === 1 ? ' pill-accent' : '') + '">#' + E(c.revenueRank) + '</span>',
+            '<span class="pill">#' + E(c.orderCountRank) + '</span>',
+            '<span class="pill">#' + E(c.avgOrderRank) + '</span>',
+            '<b>' + E(c.storeName || names(c.storeId)) + '</b>',
+            '<span class="pill">' + E(c.storeKind || '—') + '</span>',
+            '<span class="num price">' + fmt(c.netSalesFen) + '</span>',
+            '<span class="num">' + fmt(c.salesFen) + '</span>',
+            '<span class="num">' + fmt(c.refundsFen) + '</span>',
+            '<span class="num">' + E(c.orderCount) + ' 单</span>',
+            '<span class="num">' + fmt(c.avgOrderFen) + '</span>',
+            '<span class="num">' + E(fmtBp(c.revenueShareBp)) + '</span>'
+          ]).concat(compRows.length ? [[
+            '—', '—', '—',
+            '<b>全门店合计</b>',
+            '<span class="pill">人民币 RMB</span>',
+            '<span class="num price"><b>' + fmt(compTotals.netSalesFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(compTotals.salesFen || 0) + '</b></span>',
+            '<span class="num"><b>' + fmt(compTotals.refundsFen || 0) + '</b></span>',
+            '<span class="num"><b>' + E(compTotals.orderCount || 0) + ' 单</b></span>',
+            '<span class="num"><b>' + fmt(compTotals.avgOrderFen || 0) + '</b></span>',
+            '<span class="num"><b>' + ((compTotals.netSalesFen || 0) > 0 ? '100.00%' : '0.00%') + '</b></span>'
+          ]] : []),
+          '暂无门店对比数据。',
+          ' data-table="report-comparison"'
+        ),
+        liveBadge('/api/hq/reports · 全门店横向对比'))
+      : '';
+
+    return headerCard('经营报表', h, '销售报表、采购报表、库存报表与门店对比排行；全部数据来自本地接口真数据，支持仅总部权限 CSV 导出（人民币 RMB）', { withDate: false })
+      + '<div class="sim-banner pad" role="note">'
+      + '<span class="sim-tag">模拟/演示</span>'
+      + '<span>本报表读取本地模拟账本、B2B 采购应付及实时库存真数据（非真实营收或资金划拨）；所有金额内部以整数分记账、以人民币 RMB（元）展示，导出的 CSV 文件首行附带模拟/演示标记行且仅限已登录总部账号导出。</span>'
+      + '</div>'
+      + '<div class="card row filter-bar">'
+      + '<label class="row" style="margin:0"><span class="soft">开始日期</span><input type="date" id="report-start-date" value="' + E(reportFilter.startDate) + '"></label>'
+      + '<label class="row" style="margin:0"><span class="soft">结束日期</span><input type="date" id="report-end-date" value="' + E(reportFilter.endDate) + '"></label>'
+      + '<label class="row" style="margin:0"><span class="soft">门店</span><select id="report-store-filter">' + option('', '全部门店', reportFilter.storeId) + stores.map(s => option(s.id, E(s.name), reportFilter.storeId)).join('') + '</select></label>'
+      + '<button type="button" class="ghost" id="report-reset-filter">重置筛选</button>'
+      + '<div class="row push" role="tablist" aria-label="报表模块切换">'
+      + REPORT_TABS.map(([id, label]) => '<button type="button" class="' + (tab === id ? 'on' : 'ghost') + '" data-report-tab="' + id + '"' + (tab === id ? ' aria-pressed="true"' : '') + '>' + label + '</button>').join('')
+      + '</div>'
+      + '</div>'
+      + '<div class="grid-4 pad">'
+      + kpi('区间净营业额（人民币 RMB）', '<span class="price">' + fmt(salesTotals.netSalesFen || 0) + '</span>', '<span class="small">收款 ' + fmt(salesTotals.salesFen || 0) + ' · 退款 ' + fmt(salesTotals.refundsFen || 0) + '</span>')
+      + kpi('付款订单数 / 客单价', E(salesTotals.orderCount || 0) + ' 单 / ' + fmt(salesTotals.avgOrderFen || 0), '<span class="small">退款单数 ' + E(salesTotals.refundCount || 0) + ' 单</span>')
+      + kpi('采购总额 / 待付（人民币 RMB）', '<span class="price">' + fmt(procTotals.totalPurchaseFen || 0) + '</span>', '<span class="small">待付 ' + fmt(procTotals.unpaidFen || 0) + ' · 差异 ' + fmt(procTotals.discrepancyFen || 0) + '</span>')
+      + kpi('低库存预警（含售罄）', '<span class="' + (lowStockItems.length ? 'price' : '') + '">' + E(invSummary.lowStockCount || 0) + ' 项</span>', '<span class="small">已售罄 ' + E(invSummary.soldOutCount || 0) + ' 项 · 涉及 ' + E(invSummary.affectedStoreCount || 0) + ' 店</span>')
+      + '</div>'
+      + salesSection
+      + procurementSection
+      + inventorySection
+      + comparisonSection;
   }
 
   function settingsView(h) {
@@ -799,7 +1126,7 @@
 
   // ---------- 视图分发 ----------
 
-  function moduleView(h, supply, ordersRes) {
+  function moduleView(h, supply, ordersRes, reportRes) {
     if (selectedStoreId && (activeModule === 'overview' || activeModule === 'stores')) {
       const activeStore = stores.find(s => s.id === selectedStoreId);
       if (activeStore) return storeDetailView(h, summarizeStore(activeStore, h), supply);
@@ -814,21 +1141,21 @@
       case 'finance': return financeView(h, supply);
       case 'members': return membersView(h);
       case 'staff': return staffView(h);
-      case 'reports': return reportsView(h);
+      case 'reports': return reportsView(h, reportRes);
       case 'settings': return settingsView(h);
       case 'audit': return auditView(h);
       default: return overviewView(h, supply);
     }
   }
 
-  function hqView(h, supply, ordersRes) {
+  function hqView(h, supply, ordersRes, reportRes) {
     stores = rowsOf(h.stores || supply?.stores || stores);
     const m = MODULE_BY_ID[activeModule] || MODULE_BY_ID.overview;
     return '<div class="hq-shell">'
       + navView()
       + '<div class="hq-main" data-module="' + m.id + '" data-data="' + m.data + '">'
       + moduleHead(m)
-      + moduleView(h, supply, ordersRes)
+      + moduleView(h, supply, ordersRes, reportRes)
       + '</div>'
       + '</div>';
   }
@@ -853,12 +1180,13 @@
     }
 
     if (!MODULE_BY_ID[activeModule]) activeModule = 'overview';
-    const [h, s, o] = await Promise.all([
+    const [h, s, o, rep] = await Promise.all([
       api('/hq?date=' + encodeURIComponent(date || cDate())),
       SUPPLY_MODULES.has(activeModule) ? api('/supply/overview') : null,
-      ORDER_MODULES.has(activeModule) ? api('/orders') : null
+      ORDER_MODULES.has(activeModule) ? api('/orders') : null,
+      REPORT_MODULES.has(activeModule) ? api('/hq/reports' + reportQueryParams()) : null
     ]);
-    screen.innerHTML = hqView(h, s, o);
+    screen.innerHTML = hqView(h, s, o, rep);
   }
 
   async function run(f) {
@@ -917,6 +1245,27 @@
     if (d.purchaseFilter) {
       return run(() => { purchaseFilter = PURCHASE_FILTERS.some(([id]) => id === d.purchaseFilter) ? d.purchaseFilter : 'all'; });
     }
+    if (d.reportTab) {
+      return run(() => { reportFilter.tab = REPORT_TABS.some(([id]) => id === d.reportTab) ? d.reportTab : 'all'; });
+    }
+    if (d.compareSort) {
+      return run(() => { reportFilter.compareSort = COMPARE_SORTS.some(([id]) => id === d.compareSort) ? d.compareSort : 'revenue'; });
+    }
+    if (b.id === 'report-reset-filter') {
+      return run(() => {
+        reportFilter.startDate = '';
+        reportFilter.endDate = '';
+        reportFilter.storeId = '';
+        reportFilter.tab = 'all';
+        reportFilter.compareSort = 'revenue';
+      });
+    }
+    if (d.exportCsv) {
+      return run(async () => {
+        const out = await downloadReportCsv(d.exportCsv);
+        return '已导出 CSV 报表（模拟/演示 · 人民币元）：' + out.filename;
+      });
+    }
     if (d.storeDetail) {
       return run(() => {
         if (activeModule !== 'stores') activeModule = 'overview';
@@ -969,7 +1318,9 @@
       if (action === 'offset_confirmed' && !confirm('确认按实收差额执行模拟冲销退款（非真实资金）？')) return;
       return run(async () => {
         await api(rootPath + '/discrepancy', { action, note: String(note).trim() });
-        return action === 'offset_confirmed' ? '差异单已确认冲销（模拟退款已登记）。' : '差异单已标记为已补发。';
+        return action === 'offset_confirmed'
+          ? '差异单已确认冲销（模拟退款已登记）。'
+          : '差异单已标记为已补发（待门店签收入库后闭环）。';
       });
     }
     let note;
@@ -999,6 +1350,8 @@
     if (t?.id === 'date' && t.value) return run(() => { date = t.value; });
     const key = { 'order-store-filter': 'storeId', 'order-status-filter': 'status', 'order-channel-filter': 'channel' }[t?.id];
     if (key) return run(() => { orderFilter[key] = String(t.value || ''); });
+    const repKey = { 'report-start-date': 'startDate', 'report-end-date': 'endDate', 'report-store-filter': 'storeId' }[t?.id];
+    if (repKey) return run(() => { reportFilter[repKey] = String(t.value || ''); });
   });
 
   document.addEventListener('submit', e => {

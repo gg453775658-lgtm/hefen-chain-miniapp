@@ -105,7 +105,8 @@
       "unit": "件 · 10 kg",
       "description": "门店标准规格，演示不承诺保质期",
       "priceFen": 4800,
-      "minimum": 1
+      "minimum": 1,
+      "shelfLifeDays": 3
     },
     {
       "id": "broth-base",
@@ -113,7 +114,8 @@
       "unit": "箱 · 12 包",
       "description": "标准化出品，采购与销售流水独立",
       "priceFen": 16800,
-      "minimum": 1
+      "minimum": 1,
+      "shelfLifeDays": 90
     },
     {
       "id": "pickles",
@@ -121,7 +123,8 @@
       "unit": "箱 · 6 袋",
       "description": "梧州风味拌粉配料",
       "priceFen": 9600,
-      "minimum": 1
+      "minimum": 1,
+      "shelfLifeDays": 30
     },
     {
       "id": "bowls",
@@ -129,7 +132,8 @@
       "unit": "箱 · 100 套",
       "description": "门店包材，含配套碗盖",
       "priceFen": 6900,
-      "minimum": 1
+      "minimum": 1,
+      "shelfLifeDays": 365
     }
   ],
   "inventory": {

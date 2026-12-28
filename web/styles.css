@@ -902,6 +902,7 @@ body.hq-desktop .topbar-inner,body.hq-desktop main,body.hq-desktop footer{max-wi
 .bar-chart{display:flex;align-items:flex-end;gap:14px;height:240px;padding:16px 20px}
 .bar-col{flex:1;height:100%;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px}
 .bar{width:100%;max-width:56px;background:repeating-linear-gradient(45deg,var(--line-strong),var(--line-strong) 6px,var(--line) 6px,var(--line) 12px);border-radius:6px 6px 0 0}
+.bar-live{background:linear-gradient(180deg,var(--seal) 0%,var(--seal-dark) 100%);min-height:4px}
 @media (max-width:960px){
   .hq-shell{grid-template-columns:1fr}
   .hq-nav{position:static;max-height:none;flex-direction:row;flex-wrap:wrap}
