@@ -33,6 +33,7 @@ import {
 } from '../server/db/migrate.mjs';
 import {
   AsyncTransactionError,
+  TransactionControlError,
   TransactionExpiredError,
   getTransactionDepth,
   isInTransaction,
@@ -2290,5 +2291,824 @@ test('PR16 P1-06 目录与文件权限：已有 0755 目录权限不变、新建
     if (dbExisting) dbExisting.close();
     if (dbNewDir) dbNewDir.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// PR16 第二轮 P1-01 ~ P1-04 专项回归测试（记录建立后修改/替换/状态流转防护）
+// ============================================================================
+
+test('PR16 二轮 P1-01 事务句柄禁手动事务控制：tx.exec/tx.run 拒 COMMIT/BEGIN/ROLLBACK/SAVEPOINT/RELEASE 且回滚 manual 记录，放行触发器 BEGIN...END', () => {
+  const db = openDatabase({ path: ':memory:' });
+  try {
+    runMigrations(db);
+    const { org, ts } = seedTwoStores(db);
+    const now = ts.toISOString();
+
+    // 1. tx.exec('COMMIT') 抛错并回滚，manual 记录不在库
+    assert.throws(
+      () =>
+        withTransaction(db, tx => {
+          tx.run(
+            `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ['store-manual-commit', org.id, 'MAN01', '手动提交测试店', 'direct', now, now]
+          );
+          tx.exec('COMMIT');
+        }),
+      err => err instanceof TransactionControlError && err.code === 'ERR_TX_CONTROL_FORBIDDEN'
+    );
+    assert.equal(isInTransaction(db), false);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-manual-commit']), null);
+
+    // 2. tx.run('COMMIT') / SAVEPOINT / RELEASE / ROLLBACK / BEGIN / END 及注释混淆全部拒绝
+    const forbiddenStatements = [
+      ['exec', 'COMMIT;'],
+      ['run', 'COMMIT'],
+      ['get', 'COMMIT'],
+      ['all', 'COMMIT'],
+      ['exec', 'BEGIN IMMEDIATE;'],
+      ['run', 'BEGIN'],
+      ['exec', 'ROLLBACK;'],
+      ['run', 'ROLLBACK TO SAVEPOINT xw_sp_1'],
+      ['exec', 'SAVEPOINT manual_sp;'],
+      ['run', 'SAVEPOINT manual_sp'],
+      ['exec', 'RELEASE manual_sp;'],
+      ['run', 'RELEASE SAVEPOINT manual_sp'],
+      ['exec', 'END TRANSACTION;'],
+      ['exec', '/* leading comment */ COMMIT; -- trailing'],
+      ['exec', '-- line comment\nSAVEPOINT sneaky_sp'],
+      ['exec', 'SELECT 1; /* mid */ RELEASE sneaky_sp;'],
+      ['exec', 'CREATE TRIGGER t_bad AFTER INSERT ON organizations BEGIN COMMIT; END;'],
+      ['exec', 'CREATE TRIGGER t_bad2 AFTER INSERT ON organizations BEGIN SELECT 1; END; COMMIT;'],
+    ];
+
+    for (const [method, sql] of forbiddenStatements) {
+      assert.throws(
+        () =>
+          withTransaction(db, tx => {
+            tx.run(
+              `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ['store-manual-check', org.id, 'MANCK', '禁手控事务测试', 'direct', now, now]
+            );
+            tx[method](sql);
+          }),
+        err => err instanceof TransactionControlError && err.code === 'ERR_TX_CONTROL_FORBIDDEN',
+        `应拒绝 tx.${method}(${JSON.stringify(sql)})`
+      );
+      assert.equal(isInTransaction(db), false);
+      assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-manual-check']), null);
+    }
+
+    // 3. 字符串字面量/注释中的关键字与合法 CREATE TRIGGER ... BEGIN ... END 放行
+    withTransaction(db, tx => {
+      const row = tx.get("/* COMMIT */ SELECT 'BEGIN; COMMIT; ROLLBACK;' AS literal");
+      assert.equal(row.literal, 'BEGIN; COMMIT; ROLLBACK;');
+      tx.exec(`
+        CREATE TRIGGER trg_test_tx_allowed
+        AFTER INSERT ON organizations
+        BEGIN
+          SELECT CASE WHEN NEW.id = '' THEN RAISE(ABORT, 'empty') END;
+        END;
+      `);
+    });
+    assert.notEqual(
+      db.get("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_test_tx_allowed'"),
+      null
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test('PR16 二轮 P1-02 永久幂等防 REPLACE 覆盖与显式业务类型保留策略（payment.refund 过期清理后不可重新 claimed）', () => {
+  const db = openDatabase({ path: ':memory:' });
+  try {
+    runMigrations(db);
+    // 连接层统一启用并验证 PRAGMA recursive_triggers = ON
+    assert.equal(db.getInfo().pragmas.recursiveTriggers, true);
+    assert.equal(db.get('PRAGMA recursive_triggers').recursive_triggers, 1);
+
+    const { org, storeA, ts } = seedTwoStores(db);
+    const now = ts.toISOString();
+    const idemRepo = createIdempotencyRepository(db);
+
+    // 1. payment.refund 识别为资金类（businessType='refund', retentionPolicy='permanent'）
+    const refundOwner = {
+      scope: 'payment.refund',
+      idempotencyKey: 'refund-idem-001',
+      organizationId: org.id,
+      storeId: storeA.id,
+    };
+    const refundExec = idemRepo.executeInTransaction(
+      {
+        ...refundOwner,
+        payload: { orderId: 'ord-1', amountFen: 500 },
+        ttlMs: 1000,
+      },
+      () => ({ responseStatus: 200, responseBody: { refundId: 'ref-001', amountFen: 500 } }),
+      ts
+    );
+    assert.equal(refundExec.replayed, false);
+    assert.equal(refundExec.record.businessType, 'refund');
+    assert.equal(refundExec.record.retentionPolicy, 'permanent');
+
+    // 2. 过期清理后 payment.refund 仍保留，同键不得重新 claimed（只能 replay 原结果）
+    const farFuture = new Date('2030-01-01T00:00:00.000Z');
+    assert.equal(idemRepo.purgeExpired(farFuture), 0);
+    const afterPurge = idemRepo.claimOrReplay(
+      {
+        ...refundOwner,
+        payload: { orderId: 'ord-1', amountFen: 500 },
+      },
+      farFuture
+    );
+    assert.equal(afterPurge.outcome, 'replay');
+    assert.deepEqual(afterPurge.responseBody, { refundId: 'ref-001', amountFen: 500 });
+
+    // 3. INSERT OR REPLACE 覆盖永久记录（按主键 id 或按唯一键 namespace+key）全部拒绝
+    const permRec = refundExec.record;
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO idempotency_keys (
+            id, namespace, scope, business_type, idempotency_key, request_hash, retention_policy,
+            status, response_status, response_body_json,
+            organization_id, store_id, actor_user_id, expires_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            permRec.id,
+            permRec.namespace,
+            permRec.scope,
+            'refund',
+            permRec.idempotencyKey,
+            permRec.requestHash,
+            'permanent',
+            'in_progress',
+            null,
+            null,
+            org.id,
+            storeA.id,
+            null,
+            now,
+            now,
+            now,
+          ]
+        ),
+      /ERR_IDEMPOTENCY_PERMANENT_NO_DELETE/
+    );
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO idempotency_keys (
+            id, namespace, scope, business_type, idempotency_key, request_hash, retention_policy,
+            status, response_status, response_body_json,
+            organization_id, store_id, actor_user_id, expires_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            'new-id-replace-perm',
+            permRec.namespace,
+            permRec.scope,
+            'refund',
+            permRec.idempotencyKey,
+            permRec.requestHash,
+            'permanent',
+            'in_progress',
+            null,
+            null,
+            org.id,
+            storeA.id,
+            null,
+            now,
+            now,
+            now,
+          ]
+        ),
+      /ERR_IDEMPOTENCY_PERMANENT_NO_DELETE/
+    );
+    assert.equal(idemRepo.getKey(refundOwner).status, 'completed');
+
+    // 4. 无法识别的 scope 不得默认可清理（fail-safe 为 financial/permanent），显式传 ephemeral 拒绝
+    const unknownOwner = {
+      scope: 'custom.unlisted.operation',
+      idempotencyKey: 'unknown-001',
+      organizationId: org.id,
+      storeId: storeA.id,
+    };
+    assert.throws(
+      () =>
+        idemRepo.claimOrReplay(
+          { ...unknownOwner, payload: { x: 1 }, retentionPolicy: 'ephemeral' },
+          ts
+        ),
+      RangeError
+    );
+    assert.throws(
+      () =>
+        idemRepo.claimOrReplay(
+          { ...refundOwner, idempotencyKey: 'downgrade-biztype', businessType: 'non_financial', payload: { x: 1 } },
+          ts
+        ),
+      RangeError
+    );
+    const unknownExec = idemRepo.executeInTransaction(
+      { ...unknownOwner, payload: { x: 1 }, ttlMs: 1000 },
+      () => ({ responseStatus: 200, responseBody: { ok: true } }),
+      ts
+    );
+    assert.equal(unknownExec.record.businessType, 'financial');
+    assert.equal(unknownExec.record.retentionPolicy, 'permanent');
+    assert.equal(idemRepo.purgeExpired(farFuture), 0);
+    assert.equal(idemRepo.claimOrReplay({ ...unknownOwner, payload: { x: 1 } }, farFuture).outcome, 'replay');
+
+    // 5. 显式非资金业务类型可设为 ephemeral，但已完成记录同样拒绝 INSERT OR REPLACE 覆盖，仅允许 purgeExpired 清理
+    const ephOwner = {
+      scope: 'custom.store.banner',
+      idempotencyKey: 'banner-001',
+      organizationId: org.id,
+      storeId: storeA.id,
+    };
+    const ephExec = idemRepo.executeInTransaction(
+      { ...ephOwner, businessType: 'catalog_config', payload: { text: '上新' }, ttlMs: 1000 },
+      () => ({ responseStatus: 200, responseBody: { saved: true } }),
+      ts
+    );
+    assert.equal(ephExec.record.businessType, 'catalog_config');
+    assert.equal(ephExec.record.retentionPolicy, 'ephemeral');
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO idempotency_keys (
+            id, namespace, scope, business_type, idempotency_key, request_hash, retention_policy,
+            status, response_status, response_body_json,
+            organization_id, store_id, actor_user_id, expires_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            ephExec.record.id,
+            ephExec.record.namespace,
+            ephExec.record.scope,
+            'catalog_config',
+            ephExec.record.idempotencyKey,
+            ephExec.record.requestHash,
+            'ephemeral',
+            'in_progress',
+            null,
+            null,
+            org.id,
+            storeA.id,
+            null,
+            now,
+            now,
+            now,
+          ]
+        ),
+      /ERR_IDEMPOTENCY_COMPLETED_NO_DELETE/
+    );
+    // 数据库层 CHECK 同样拦截资金业务类型写入 ephemeral
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT INTO idempotency_keys (
+            id, namespace, scope, business_type, idempotency_key, request_hash, retention_policy,
+            status, organization_id, store_id, expires_at, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            'raw-bad-eph',
+            'ns-raw-bad',
+            'payment.refund',
+            'refund',
+            'raw-k1',
+            computeRequestHash({ raw: 1 }),
+            'ephemeral',
+            'in_progress',
+            org.id,
+            storeA.id,
+            now,
+            now,
+            now,
+          ]
+        ),
+      /CHECK constraint failed/i
+    );
+    // 过期后仅清理 ephemeral 记录，permanent 记录全数保留
+    assert.equal(idemRepo.purgeExpired(farFuture), 1);
+    assert.equal(idemRepo.getKey(ephOwner), null);
+    assert.notEqual(idemRepo.getKey(refundOwner), null);
+    assert.notEqual(idemRepo.getKey(unknownOwner), null);
+  } finally {
+    db.close();
+  }
+});
+
+test('PR16 二轮 P1-03 来源关联全生命周期：订单换店/来源删改拒绝、库存多态来源保护、账本 REPLACE 500→999 拒绝', () => {
+  const db = openDatabase({ path: ':memory:' });
+  try {
+    runMigrations(db);
+    const { org, storeA, storeB, ts } = seedTwoStores(db);
+    const now = ts.toISOString();
+    const ledgerRepo = createLedgerRepository(db);
+
+    // 创建一笔不挂 order_items 的裸订单（专测不依赖子表 FK，纯由账本/库存反向触发器拦截换店与删除）
+    db.run(
+      `INSERT INTO orders (
+        id, organization_id, store_id, order_no, business_date, channel, dining_mode,
+        status, payment_status, subtotal_fen, total_fen, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['ord-src-lock', org.id, storeA.id, 'ORD-SRC-LOCK', '2026-12-28', 'mini', 'dine_in', 'paid', 'paid', 500, 500, now, now]
+    );
+    const le500 = ledgerRepo.appendEntry(
+      {
+        id: 'le-500',
+        organizationId: org.id,
+        storeId: storeA.id,
+        accountType: 'retail_revenue',
+        sourceType: 'order',
+        sourceId: 'ord-src-lock',
+        entryType: 'credit',
+        lineNo: 1,
+        amountFen: 500,
+        businessDate: '2026-12-28',
+      },
+      ts
+    );
+    assert.equal(le500.amountFen, 500);
+
+    // 1. 已被账本引用的订单：禁换店、禁改 ID、禁删除、禁 REPLACE；正常状态流转允许
+    assert.throws(
+      () => db.run('UPDATE orders SET store_id = ? WHERE id = ?', [storeB.id, 'ord-src-lock']),
+      /ERR_SOURCE_IDENTITY_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('UPDATE orders SET id = ? WHERE id = ?', ['ord-renamed', 'ord-src-lock']),
+      /ERR_SOURCE_IDENTITY_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('DELETE FROM orders WHERE id = ?', ['ord-src-lock']),
+      /ERR_SOURCE_REFERENCED/
+    );
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO orders (
+            id, organization_id, store_id, order_no, business_date, channel, dining_mode,
+            status, payment_status, subtotal_fen, total_fen, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['ord-src-lock', org.id, storeB.id, 'ORD-SRC-LOCK', '2026-12-28', 'mini', 'dine_in', 'paid', 'paid', 500, 500, now, now]
+        ),
+      /ERR_SOURCE_REFERENCED/
+    );
+    // 正常业务状态流转不受影响
+    db.run("UPDATE orders SET status = 'completed', updated_at = ? WHERE id = ?", [now, 'ord-src-lock']);
+    assert.equal(db.get('SELECT status, store_id FROM orders WHERE id = ?', ['ord-src-lock']).status, 'completed');
+
+    // 2. 账本禁 REPLACE 修改历史（金额 500→999，无论是按 id 冲突还是按唯一业务键冲突）
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO ledger_entries (
+            id, organization_id, store_id, account_type, source_type, source_id,
+            entry_type, line_no, amount_fen, business_date, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['le-500', org.id, storeA.id, 'retail_revenue', 'order', 'ord-src-lock', 'credit', 1, 999, '2026-12-28', now]
+        ),
+      /ERR_LEDGER_DELETE_FORBIDDEN/
+    );
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO ledger_entries (
+            id, organization_id, store_id, account_type, source_type, source_id,
+            entry_type, line_no, amount_fen, business_date, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['le-500-replaced-id', org.id, storeA.id, 'retail_revenue', 'order', 'ord-src-lock', 'credit', 1, 999, '2026-12-28', now]
+        ),
+      /ERR_LEDGER_DELETE_FORBIDDEN/
+    );
+    assert.equal(db.get('SELECT amount_fen FROM ledger_entries WHERE id = ?', ['le-500']).amount_fen, 500);
+
+    // 3. 库存多态来源全生命周期保护（inventory_balances / inventory_batches / purchase_receipts / audit_logs）
+    db.run(
+      `INSERT INTO inventory_balances (
+        id, organization_id, store_id, ingredient_id, on_hand_qty, reserved_qty, available_qty, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['ib-src-1', org.id, storeA.id, 'ing-rice', 1000, 0, 1000, now]
+    );
+    db.run(
+      `INSERT INTO inventory_batches (
+        id, organization_id, store_id, ingredient_id, batch_no, source_type, source_id,
+        initial_qty, remaining_qty, produced_date, expiry_date, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['batch-src-1', org.id, storeA.id, 'ing-rice', 'B-SRC-01', 'initial', 'ib-src-1', 1000, 1000, '2026-12-28', '2026-12-31', now, now]
+    );
+    db.run(
+      `INSERT INTO inventory_movements (
+        id, organization_id, store_id, ingredient_id, movement_type, qty_delta, balance_after,
+        source_type, source_id, business_date, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['im-src-batch', org.id, storeA.id, 'ing-rice', 'stocktake_adjust', -100, 900, 'inventory_batch', 'batch-src-1', '2026-12-28', now]
+    );
+    db.run(
+      `INSERT INTO audit_logs (
+        id, organization_id, store_id, actor_label, action, target_type, target_id, outcome,
+        business_date, occurred_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['al-src-1', org.id, storeA.id, 'hq/admin', 'inventory.adjust', 'ingredient', 'ing-rice', 'success', '2026-12-28', now, now]
+    );
+    db.run(
+      `INSERT INTO inventory_movements (
+        id, organization_id, store_id, ingredient_id, movement_type, qty_delta, balance_after,
+        source_type, source_id, business_date, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['im-src-audit', org.id, storeA.id, 'ing-rice', 'stocktake_adjust', 50, 950, 'audit_log', 'al-src-1', '2026-12-28', now]
+    );
+
+    // inventory_balances 已被 inventory_batches 引用：禁删、禁换店、禁改原料；正常更新余量允许
+    assert.throws(() => db.run('DELETE FROM inventory_balances WHERE id = ?', ['ib-src-1']), /ERR_SOURCE_REFERENCED/);
+    assert.throws(
+      () => db.run('UPDATE inventory_balances SET store_id = ? WHERE id = ?', [storeB.id, 'ib-src-1']),
+      /ERR_SOURCE_IDENTITY_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('UPDATE inventory_balances SET ingredient_id = ? WHERE id = ?', ['ing-beef', 'ib-src-1']),
+      /ERR_SOURCE_IDENTITY_IMMUTABLE/
+    );
+    db.run('UPDATE inventory_balances SET on_hand_qty = 950, available_qty = 950, updated_at = ? WHERE id = ?', [now, 'ib-src-1']);
+
+    // inventory_batches 已被 inventory_movements 引用：禁删、禁换店、禁改原料；正常扣减 remaining_qty 允许
+    assert.throws(() => db.run('DELETE FROM inventory_batches WHERE id = ?', ['batch-src-1']), /ERR_SOURCE_REFERENCED/);
+    assert.throws(
+      () => db.run('UPDATE inventory_batches SET store_id = ? WHERE id = ?', [storeB.id, 'batch-src-1']),
+      /ERR_SOURCE_IDENTITY_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('UPDATE inventory_batches SET ingredient_id = ? WHERE id = ?', ['ing-beef', 'batch-src-1']),
+      /ERR_SOURCE_IDENTITY_IMMUTABLE/
+    );
+    db.run('UPDATE inventory_batches SET remaining_qty = 900, updated_at = ? WHERE id = ?', [now, 'batch-src-1']);
+
+    // audit_logs 已被 inventory_movements 引用：禁删、禁换店
+    assert.throws(() => db.run('DELETE FROM audit_logs WHERE id = ?', ['al-src-1']), /ERR_SOURCE_REFERENCED/);
+    assert.throws(
+      () => db.run('UPDATE audit_logs SET store_id = ? WHERE id = ?', [storeB.id, 'al-src-1']),
+      /ERR_SOURCE_IDENTITY_IMMUTABLE/
+    );
+
+    // purchase_receipts 已被 inventory_batches 引用：禁删、禁改 stage/store_id
+    seedPurchaseOrderWithReceipt(db, {
+      orgId: org.id,
+      storeId: storeA.id,
+      poId: 'po-src-lock',
+      poNo: 'CG-SRC-LOCK',
+      shipmentId: 'ship-src-lock',
+      shipmentNo: 'SH-SRC-LOCK',
+      receiptId: 'rcpt-src-lock',
+      stage: 'initial',
+      now,
+    });
+    db.run(
+      `INSERT INTO inventory_batches (
+        id, organization_id, store_id, ingredient_id, batch_no, source_type, source_id,
+        initial_qty, remaining_qty, produced_date, expiry_date, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['batch-rcpt-1', org.id, storeA.id, 'ing-rice', 'B-RCPT-01', 'purchase_receipt', 'rcpt-src-lock', 500, 500, '2026-12-28', '2026-12-31', now, now]
+    );
+    assert.throws(() => db.run('DELETE FROM purchase_receipts WHERE id = ?', ['rcpt-src-lock']), /ERR_SOURCE_REFERENCED/);
+    assert.throws(
+      () => db.run("UPDATE purchase_receipts SET stage = 'reship' WHERE id = ?", ['rcpt-src-lock']),
+      /ERR_SOURCE_IDENTITY_IMMUTABLE/
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test('PR16 二轮 P1-04 退款/结算状态完整性：GPT 四场景全拒（双成功交易、改金额10分、净额300无明细正式批次、正式批次追加999明细）', () => {
+  const db = openDatabase({ path: ':memory:' });
+  try {
+    runMigrations(db);
+    const { org, storeA, storeB, ts } = seedTwoStores(db);
+    const now = ts.toISOString();
+    const ordersRepo = createOrdersRepository(db);
+    const ledgerRepo = createLedgerRepository(db);
+
+    const order1 = ordersRepo.createOrderWithItems(
+      {
+        id: 'ord-r2-1',
+        organizationId: org.id,
+        storeId: storeA.id,
+        orderNo: 'ORD-R2-1',
+        businessDate: '2026-12-28',
+        subtotalFen: 1800,
+        totalFen: 1800,
+        items: [
+          {
+            productId: 'prod-beef',
+            productNameSnapshot: '招牌鲜汤牛肉河粉',
+            unitPriceFen: 1800,
+            qty: 1,
+            lineTotalFen: 1800,
+          },
+        ],
+      },
+      ts
+    );
+    const order2 = ordersRepo.createOrderWithItems(
+      {
+        id: 'ord-r2-2',
+        organizationId: org.id,
+        storeId: storeA.id,
+        orderNo: 'ORD-R2-2',
+        businessDate: '2026-12-28',
+        subtotalFen: 999,
+        totalFen: 999,
+        items: [
+          {
+            productId: 'prod-beef',
+            productNameSnapshot: '招牌鲜汤牛肉河粉',
+            unitPriceFen: 999,
+            qty: 1,
+            lineTotalFen: 999,
+          },
+        ],
+      },
+      ts
+    );
+
+    db.run(
+      `INSERT INTO payment_intents (
+        id, organization_id, store_id, order_id, biz_type, provider, amount_fen, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['pi-r2-1', org.id, storeA.id, order1.id, 'retail_order', 'simulated', 1800, 'processing', now, now]
+    );
+    // 允许先有失败尝试
+    db.run(
+      `INSERT INTO payment_transactions (
+        id, payment_intent_id, organization_id, store_id, provider, provider_tx_no, amount_fen, status, business_date, paid_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['pt-r2-fail', 'pi-r2-1', org.id, storeA.id, 'simulated', 'TX-R2-FAIL', 1800, 'failed', '2026-12-28', now, now]
+    );
+    // 第一条成功交易
+    db.run(
+      `INSERT INTO payment_transactions (
+        id, payment_intent_id, organization_id, store_id, provider, provider_tx_no, amount_fen, status, business_date, paid_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['pt-r2-ok-1', 'pi-r2-1', org.id, storeA.id, 'simulated', 'TX-R2-OK-1', 1800, 'succeeded', '2026-12-28', now, now]
+    );
+    // 正常将支付意图推进至 succeeded 允许
+    db.run("UPDATE payment_intents SET status = 'succeeded', updated_at = ? WHERE id = ?", [now, 'pi-r2-1']);
+
+    // GPT 场景 1：同一支付意图插入第二条成功交易或将失败交易改为成功 -> 全部拒绝
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT INTO payment_transactions (
+            id, payment_intent_id, organization_id, store_id, provider, provider_tx_no, amount_fen, status, business_date, paid_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['pt-r2-ok-2', 'pi-r2-1', org.id, storeA.id, 'simulated', 'TX-R2-OK-2', 1800, 'succeeded', '2026-12-28', now, now]
+        ),
+      /UNIQUE constraint failed/i
+    );
+    assert.throws(
+      () => db.run("UPDATE payment_transactions SET status = 'succeeded' WHERE id = ?", ['pt-r2-fail']),
+      /UNIQUE constraint failed/i
+    );
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO payment_transactions (
+            id, payment_intent_id, organization_id, store_id, provider, provider_tx_no, amount_fen, status, business_date, paid_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['pt-r2-ok-1', 'pi-r2-1', org.id, storeA.id, 'simulated', 'TX-R2-OK-1', 1800, 'succeeded', '2026-12-28', now, now]
+        ),
+      /ERR_PAYMENT_TX_IMMUTABLE/
+    );
+
+    // GPT 场景 2：已成功交易/支付意图改金额 10 分、改归属/来源，或已成功退款回退状态/改金额 10 分释放额度 -> 全部拒绝
+    assert.throws(
+      () => db.run('UPDATE payment_transactions SET amount_fen = 10 WHERE id = ?', ['pt-r2-ok-1']),
+      /ERR_PAYMENT_TX_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('UPDATE payment_intents SET amount_fen = 10 WHERE id = ?', ['pi-r2-1']),
+      /ERR_PAYMENT_INTENT_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('UPDATE payment_transactions SET store_id = ? WHERE id = ?', [storeB.id, 'pt-r2-ok-1']),
+      /ERR_PAYMENT_TX_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run("UPDATE payment_transactions SET status = 'failed' WHERE id = ?", ['pt-r2-ok-1']),
+      /ERR_PAYMENT_TX_STATUS_INVALID/
+    );
+
+    // 全额退款成功 1800 分后，禁回退为 failed/pending、禁改金额为 10 分、禁删/REPLACE，且仍不可再退
+    db.run(
+      `INSERT INTO refunds (
+        id, organization_id, store_id, order_id, payment_transaction_id, refund_no, amount_fen, status, business_date, refunded_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['ref-r2-full', org.id, storeA.id, order1.id, 'pt-r2-ok-1', 'REF-R2-FULL', 1800, 'succeeded', '2026-12-28', now, now]
+    );
+    assert.throws(
+      () => db.run("UPDATE refunds SET status = 'failed' WHERE id = ?", ['ref-r2-full']),
+      /ERR_REFUND_SUCCEEDED_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run("UPDATE refunds SET status = 'pending' WHERE id = ?", ['ref-r2-full']),
+      /ERR_REFUND_SUCCEEDED_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('UPDATE refunds SET amount_fen = 10 WHERE id = ?', ['ref-r2-full']),
+      /ERR_REFUND_SUCCEEDED_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('DELETE FROM refunds WHERE id = ?', ['ref-r2-full']),
+      /ERR_REFUND_SUCCEEDED_IMMUTABLE/
+    );
+    // REPLACE 试图将已成功退款覆盖为 failed 或 10 分以释放额度 -> 全部拒绝
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO refunds (
+            id, organization_id, store_id, order_id, payment_transaction_id, refund_no, amount_fen, status, business_date, refunded_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['ref-r2-full', org.id, storeA.id, order1.id, 'pt-r2-ok-1', 'REF-R2-FULL', 10, 'failed', '2026-12-28', now, now]
+        ),
+      /ERR_REFUND_SUCCEEDED_IMMUTABLE/
+    );
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO refunds (
+            id, organization_id, store_id, order_id, payment_transaction_id, refund_no, amount_fen, status, business_date, refunded_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['ref-r2-full', org.id, storeA.id, order1.id, 'pt-r2-ok-1', 'REF-R2-FULL', 10, 'succeeded', '2026-12-28', now, now]
+        ),
+      /ERR_REFUND_CUMULATIVE_EXCEEDS_PAYMENT|ERR_REFUND_SUCCEEDED_IMMUTABLE/
+    );
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT INTO refunds (
+            id, organization_id, store_id, order_id, payment_transaction_id, refund_no, amount_fen, status, business_date, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['ref-r2-extra', org.id, storeA.id, order1.id, 'pt-r2-ok-1', 'REF-R2-EXTRA', 100, 'succeeded', '2026-12-28', now]
+        ),
+      /ERR_REFUND_CUMULATIVE_EXCEEDS_PAYMENT/
+    );
+
+    // GPT 场景 3：净额 300 无明细正式批次（直插正式 / 草稿升正式 / 净额 0 无明细升正式）-> 全部拒绝
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT INTO settlement_batches (
+            id, organization_id, store_id, batch_no, settlement_date, period_start_date, period_end_date,
+            gross_fen, refund_fen, fee_fen, net_fen, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['sb-empty-300', org.id, storeA.id, 'SET-EMPTY-300', '2026-12-29', '2026-12-28', '2026-12-28', 300, 0, 0, 300, 'pending_payout', now, now]
+        ),
+      /ERR_SETTLEMENT_MUST_START_DRAFT/
+    );
+    assert.throws(
+      () =>
+        ledgerRepo.createSettlementBatchWithItems(
+          {
+            organizationId: org.id,
+            storeId: storeA.id,
+            batchNo: 'SET-REPO-EMPTY-300',
+            settlementDate: '2026-12-29',
+            periodStartDate: '2026-12-28',
+            periodEndDate: '2026-12-28',
+            grossFen: 300,
+            netFen: 300,
+            status: 'pending_payout',
+            items: [],
+          },
+          ts
+        ),
+      err => err.code === 'ERR_SETTLEMENT_ITEMS_REQUIRED'
+    );
+    // 净额 0 但无明细的草稿批次也禁止转为正式状态
+    db.run(
+      `INSERT INTO settlement_batches (
+        id, organization_id, store_id, batch_no, settlement_date, period_start_date, period_end_date,
+        gross_fen, refund_fen, fee_fen, net_fen, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['sb-empty-zero', org.id, storeA.id, 'SET-EMPTY-0', '2026-12-29', '2026-12-28', '2026-12-28', 0, 0, 0, 0, 'draft', now, now]
+    );
+    assert.throws(
+      () => db.run("UPDATE settlement_batches SET status = 'pending_payout' WHERE id = ?", ['sb-empty-zero']),
+      /ERR_SETTLEMENT_ITEMS_REQUIRED/
+    );
+    assert.throws(
+      () => db.run("UPDATE settlement_batches SET status = 'carry_forward' WHERE id = ?", ['sb-empty-zero']),
+      /ERR_SETTLEMENT_ITEMS_REQUIRED/
+    );
+
+    // GPT 场景 4：正式批次（pending_payout）禁追加 999 明细、禁删除/替换明细、禁退回草稿、禁篡改净额
+    const le1800 = ledgerRepo.appendEntry(
+      {
+        id: 'le-r2-1800',
+        organizationId: org.id,
+        storeId: storeA.id,
+        accountType: 'retail_revenue',
+        sourceType: 'order',
+        sourceId: order1.id,
+        entryType: 'credit',
+        lineNo: 1,
+        amountFen: 1800,
+        businessDate: '2026-12-28',
+      },
+      ts
+    );
+    const le999 = ledgerRepo.appendEntry(
+      {
+        id: 'le-r2-999',
+        organizationId: org.id,
+        storeId: storeA.id,
+        accountType: 'retail_revenue',
+        sourceType: 'order',
+        sourceId: order2.id,
+        entryType: 'credit',
+        lineNo: 1,
+        amountFen: 999,
+        businessDate: '2026-12-28',
+      },
+      ts
+    );
+
+    const formalBatch = ledgerRepo.createSettlementBatchWithItems(
+      {
+        id: 'sb-r2-formal',
+        organizationId: org.id,
+        storeId: storeA.id,
+        batchNo: 'SET-R2-FORMAL',
+        settlementDate: '2026-12-29',
+        periodStartDate: '2026-12-28',
+        periodEndDate: '2026-12-28',
+        grossFen: 1800,
+        netFen: 1800,
+        status: 'pending_payout',
+        items: [{ id: 'si-r2-1800', ledgerEntryId: le1800.id, amountFen: 1800 }],
+      },
+      ts
+    );
+    assert.equal(formalBatch.status, 'pending_payout');
+
+    // 正式批次追加 999 明细 -> 拒绝
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT INTO settlement_items (
+            id, settlement_batch_id, organization_id, store_id, ledger_entry_id, amount_fen, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          ['si-r2-sneak-999', formalBatch.id, org.id, storeA.id, le999.id, 999, now]
+        ),
+      /ERR_SETTLEMENT_BATCH_NOT_DRAFT/
+    );
+    // 正式批次删除/替换明细（包括从草稿批次通过 REPLACE 偷走已归集流水）-> 拒绝
+    assert.throws(
+      () => db.run('DELETE FROM settlement_items WHERE id = ?', ['si-r2-1800']),
+      /ERR_SETTLEMENT_ITEMS_IMMUTABLE/
+    );
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO settlement_items (
+            id, settlement_batch_id, organization_id, store_id, ledger_entry_id, amount_fen, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          ['si-r2-steal', 'sb-empty-zero', org.id, storeA.id, le1800.id, 1800, now]
+        ),
+      /ERR_SETTLEMENT_ITEMS_IMMUTABLE/
+    );
+    // 正式批次禁退回草稿、禁改金额、禁删/REPLACE
+    assert.throws(
+      () => db.run("UPDATE settlement_batches SET status = 'draft' WHERE id = ?", [formalBatch.id]),
+      /ERR_SETTLEMENT_STATUS_TRANSITION_INVALID/
+    );
+    assert.throws(
+      () => db.run('UPDATE settlement_batches SET gross_fen = 2799, net_fen = 2799 WHERE id = ?', [formalBatch.id]),
+      /ERR_SETTLEMENT_BATCH_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('DELETE FROM settlement_batches WHERE id = ?', [formalBatch.id]),
+      /ERR_SETTLEMENT_BATCH_IMMUTABLE/
+    );
+
+    // 合法正向状态机流转：pending_payout -> transferred -> settled，终态不可再回退
+    db.run("UPDATE settlement_batches SET status = 'transferred', updated_at = ? WHERE id = ?", [now, formalBatch.id]);
+    assert.throws(
+      () => db.run("UPDATE settlement_batches SET status = 'pending_payout' WHERE id = ?", [formalBatch.id]),
+      /ERR_SETTLEMENT_STATUS_TRANSITION_INVALID/
+    );
+    db.run("UPDATE settlement_batches SET status = 'settled', settled_at = ?, updated_at = ? WHERE id = ?", [now, now, formalBatch.id]);
+    assert.throws(
+      () => db.run("UPDATE settlement_batches SET status = 'draft' WHERE id = ?", [formalBatch.id]),
+      /ERR_SETTLEMENT_STATUS_TRANSITION_INVALID/
+    );
+    assert.equal(ledgerRepo.getSettlementBatchById(formalBatch.id).status, 'settled');
+    assert.equal(ledgerRepo.getSettlementBatchById(formalBatch.id).items.length, 1);
+  } finally {
+    db.close();
   }
 });

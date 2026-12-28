@@ -2,7 +2,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TransactionRollbackError, withTransaction } from './transaction.mjs';
+import {
+  TransactionRollbackError,
+  findForbiddenTransactionControlStatement,
+  withTransaction,
+} from './transaction.mjs';
 
 export const DEFAULT_MIGRATIONS_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -10,14 +14,6 @@ export const DEFAULT_MIGRATIONS_DIR = resolve(
 );
 
 const MIGRATION_FILE_RE = /^(\d{3})_([a-z0-9_]+)\.sql$/;
-const FORBIDDEN_TX_KEYWORDS = new Set([
-  'BEGIN',
-  'COMMIT',
-  'END',
-  'ROLLBACK',
-  'SAVEPOINT',
-  'RELEASE',
-]);
 
 export class MigrationError extends Error {
   constructor(message, code = 'ERR_MIGRATION_FAILED', details = {}) {
@@ -33,137 +29,18 @@ export function computeMigrationChecksum(content) {
 }
 
 /**
- * 剥离 SQL 注释与字面量/引号标识符，用于准确扫描语句起始关键字，
- * 避免注释或字符串中的 COMMIT/BEGIN/ROLLBACK 造成误报。
- */
-function stripSqlCommentsAndLiterals(sql) {
-  let out = '';
-  const len = sql.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = sql[i];
-    const next = i + 1 < len ? sql[i + 1] : '';
-
-    // 单行注释 -- ...
-    if (ch === '-' && next === '-') {
-      i += 2;
-      while (i < len && sql[i] !== '\n') i++;
-      out += ' ';
-      continue;
-    }
-
-    // 块注释 /* ... */
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
-      i = Math.min(len, i + 2);
-      out += ' ';
-      continue;
-    }
-
-    // 单引号字符串 '...'
-    if (ch === "'") {
-      i++;
-      while (i < len) {
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += "''";
-      continue;
-    }
-
-    // 双引号或反引号标识符
-    if (ch === '"' || ch === '`') {
-      const quote = ch;
-      i++;
-      while (i < len) {
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += '""';
-      continue;
-    }
-
-    // 方括号标识符 [...]
-    if (ch === '[') {
-      i++;
-      while (i < len && sql[i] !== ']') i++;
-      i = Math.min(len, i + 1);
-      out += '""';
-      continue;
-    }
-
-    out += ch;
-    i++;
-  }
-
-  return out;
-}
-
-/**
  * 迁移文件严禁自带事务控制语句（BEGIN/COMMIT/END/ROLLBACK/SAVEPOINT/RELEASE），
  * 防止提前提交外层事务导致错误 SQL 留下半建表或破坏原子性。
  * 同时允许合法的 `CREATE TRIGGER ... BEGIN ... END;` 触发器块语法。
  */
 export function assertNoTransactionControlStatements(sql, filename = '<migration>') {
-  const cleaned = stripSqlCommentsAndLiterals(sql);
-  const parts = cleaned.split(';');
-  let inTrigger = false;
-
-  const checkStatementLead = (stmt, context) => {
-    const trimmed = stmt.trim();
-    if (!trimmed) return;
-    const match = trimmed.match(/^([A-Z_]+)/i);
-    if (!match) return;
-    const keyword = match[1].toUpperCase();
-    if (FORBIDDEN_TX_KEYWORDS.has(keyword)) {
-      throw new MigrationError(
-        `迁移文件 ${filename} 包含禁止的事务控制语句（${keyword}，位置：${context}），迁移事务必须由框架统一管理`,
-        'ERR_MIGRATION_FORBIDDEN_TX_SQL',
-        { filename, keyword, context }
-      );
-    }
-  };
-
-  for (const part of parts) {
-    const stmt = part.trim();
-    if (!stmt) continue;
-
-    if (!inTrigger) {
-      if (/^CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b/i.test(stmt)) {
-        const beginMatch = stmt.match(/\bBEGIN\b/i);
-        if (beginMatch) {
-          inTrigger = true;
-          const tail = stmt.slice(beginMatch.index + beginMatch[0].length).trim();
-          if (tail) {
-            checkStatementLead(tail, 'trigger_body');
-          }
-        }
-        continue;
-      }
-      checkStatementLead(stmt, 'top_level');
-    } else {
-      if (/^END$/i.test(stmt)) {
-        inTrigger = false;
-        continue;
-      }
-      checkStatementLead(stmt, 'trigger_body');
-    }
+  const hit = findForbiddenTransactionControlStatement(sql);
+  if (hit) {
+    throw new MigrationError(
+      `迁移文件 ${filename} 包含禁止的事务控制语句（${hit.keyword}，位置：${hit.context}），迁移事务必须由框架统一管理`,
+      'ERR_MIGRATION_FORBIDDEN_TX_SQL',
+      { filename, keyword: hit.keyword, context: hit.context }
+    );
   }
 }
 

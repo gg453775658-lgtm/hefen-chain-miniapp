@@ -173,19 +173,24 @@ export function createLedgerRepository(db) {
     },
 
     /**
-     * 同事务创建结算批次与明细，并强制校验金额勾稽：
+     * 同事务按“先草稿 → 挂齐明细勾稽 → 流转正式状态”状态机创建结算批次：
      * 1. net_fen = gross_fen - refund_fen - fee_fen
      * 2. 每条明细 amount_fen === 对应 ledger_entries.amount_fen（且同组织同门店）
-     * 3. 批次 net_fen === SUM(settlement_items.amount_fen)
+     * 3. 正式批次至少包含 1 条结算明细，且批次 net_fen === SUM(settlement_items.amount_fen)
      */
     createSettlementBatchWithItems(input, now = new Date()) {
       const batchId = input.id || randomUUID();
       const ts = nowIso(now);
       const items = Array.isArray(input.items) ? input.items : [];
+      const targetStatus = input.status || 'pending_payout';
       const grossFen = assertNonNegSafeInt(input.grossFen ?? 0, 'grossFen');
       const refundFen = assertNonNegSafeInt(input.refundFen ?? 0, 'refundFen');
       const feeFen = assertNonNegSafeInt(input.feeFen ?? 0, 'feeFen');
       const netFen = assertSafeInt(input.netFen ?? 0, 'netFen');
+
+      if (!['draft', 'pending_payout', 'transferred', 'settled', 'carry_forward', 'void'].includes(targetStatus)) {
+        throw new RangeError(`不支持的结算批次状态：${targetStatus}`);
+      }
 
       if (grossFen - refundFen - feeFen !== netFen) {
         const err = new RangeError(
@@ -195,8 +200,9 @@ export function createLedgerRepository(db) {
         throw err;
       }
 
-      if ((grossFen > 0 || refundFen > 0 || feeFen > 0 || netFen !== 0) && items.length === 0) {
-        const err = new RangeError('非零结算批次必须包含至少一条结算明细');
+      const isFormalTarget = ['pending_payout', 'transferred', 'settled', 'carry_forward'].includes(targetStatus);
+      if (isFormalTarget && items.length === 0) {
+        const err = new RangeError('正式结算批次必须包含至少一条结算明细');
         err.code = 'ERR_SETTLEMENT_ITEMS_REQUIRED';
         throw err;
       }
@@ -230,7 +236,7 @@ export function createLedgerRepository(db) {
           }
         }
 
-        if (computedSum !== netFen) {
+        if (isFormalTarget && computedSum !== netFen) {
           const err = new RangeError(
             `结算批次净额(${netFen})与结算明细合计(${computedSum})不一致`
           );
@@ -238,12 +244,13 @@ export function createLedgerRepository(db) {
           throw err;
         }
 
+        // 1. 先以 draft 草稿落库（满足数据库状态机触发器约束）
         tx.run(
           `INSERT INTO settlement_batches (
             id, organization_id, store_id, batch_no, settlement_date, period_start_date, period_end_date,
             gross_fen, refund_fen, fee_fen, net_fen, status, is_simulated,
             created_by_user_id, settled_at, metadata_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, NULL, ?, ?, ?)`,
           [
             batchId,
             input.organizationId,
@@ -256,16 +263,15 @@ export function createLedgerRepository(db) {
             refundFen,
             feeFen,
             netFen,
-            input.status || 'pending_payout',
             input.isSimulated === false ? 0 : 1,
             input.createdByUserId ?? null,
-            input.settledAt ?? null,
             JSON.stringify(input.metadata || {}),
             ts,
             ts,
           ]
         );
 
+        // 2. 写入结算明细
         for (const item of items) {
           tx.run(
             `INSERT INTO settlement_items (
@@ -283,16 +289,53 @@ export function createLedgerRepository(db) {
           );
         }
 
-        const sumRow = tx.get(
-          'SELECT COALESCE(SUM(amount_fen), 0) AS total FROM settlement_items WHERE settlement_batch_id = ?',
-          [batchId]
-        );
-        if (Number(sumRow?.total ?? 0) !== netFen) {
-          const err = new RangeError(
-            `结算批次落库复核失败：明细合计(${sumRow?.total}) !== 批次净额(${netFen})`
+        // 3. 复核明细合计并按状态机推进至目标正式状态（由 DB 触发器兜底校验非空与勾稽）
+        if (isFormalTarget) {
+          const sumRow = tx.get(
+            'SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_fen), 0) AS total FROM settlement_items WHERE settlement_batch_id = ?',
+            [batchId]
           );
-          err.code = 'ERR_SETTLEMENT_NET_MISMATCH';
-          throw err;
+          if (Number(sumRow?.cnt ?? 0) === 0) {
+            const err = new RangeError('正式结算批次落库复核失败：缺少结算明细');
+            err.code = 'ERR_SETTLEMENT_ITEMS_REQUIRED';
+            throw err;
+          }
+          if (Number(sumRow?.total ?? 0) !== netFen) {
+            const err = new RangeError(
+              `结算批次落库复核失败：明细合计(${sumRow?.total}) !== 批次净额(${netFen})`
+            );
+            err.code = 'ERR_SETTLEMENT_NET_MISMATCH';
+            throw err;
+          }
+        }
+
+        if (targetStatus === 'pending_payout' || targetStatus === 'carry_forward' || targetStatus === 'void') {
+          tx.run(
+            'UPDATE settlement_batches SET status = ?, settled_at = ?, updated_at = ? WHERE id = ?',
+            [targetStatus, input.settledAt ?? null, ts, batchId]
+          );
+        } else if (targetStatus === 'transferred') {
+          tx.run(
+            "UPDATE settlement_batches SET status = 'pending_payout', updated_at = ? WHERE id = ?",
+            [ts, batchId]
+          );
+          tx.run(
+            "UPDATE settlement_batches SET status = 'transferred', settled_at = ?, updated_at = ? WHERE id = ?",
+            [input.settledAt ?? null, ts, batchId]
+          );
+        } else if (targetStatus === 'settled') {
+          tx.run(
+            "UPDATE settlement_batches SET status = 'pending_payout', updated_at = ? WHERE id = ?",
+            [ts, batchId]
+          );
+          tx.run(
+            "UPDATE settlement_batches SET status = 'transferred', updated_at = ? WHERE id = ?",
+            [ts, batchId]
+          );
+          tx.run(
+            "UPDATE settlement_batches SET status = 'settled', settled_at = ?, updated_at = ? WHERE id = ?",
+            [input.settledAt ?? ts, ts, batchId]
+          );
         }
 
         return fetchSettlementBatchOnHandle(tx, batchId);

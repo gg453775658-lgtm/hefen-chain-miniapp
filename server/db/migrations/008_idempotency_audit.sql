@@ -4,10 +4,30 @@ CREATE TABLE idempotency_keys (
   id TEXT PRIMARY KEY CHECK (length(id) >= 1),
   namespace TEXT NOT NULL CHECK (length(namespace) >= 1),
   scope TEXT NOT NULL CHECK (length(scope) >= 1),
+  business_type TEXT NOT NULL DEFAULT 'financial' CHECK (business_type IN (
+    'order',
+    'payment',
+    'refund',
+    'settlement',
+    'ledger',
+    'purchase',
+    'wallet',
+    'financial',
+    'store_ops',
+    'catalog_config',
+    'auth_session',
+    'non_financial'
+  )),
   idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) >= 1),
   request_hash TEXT NOT NULL CHECK (length(request_hash) = 64),
-  retention_policy TEXT NOT NULL DEFAULT 'ephemeral' CHECK (retention_policy IN ('ephemeral', 'permanent')),
-  status TEXT NOT NULL DEFAULT 'in_progress' CHECK (status IN ('in_progress', 'completed', 'failed')),
+  retention_policy TEXT NOT NULL DEFAULT 'permanent' CHECK (
+    retention_policy IN ('ephemeral', 'permanent')
+    AND (
+      retention_policy = 'permanent'
+      OR business_type IN ('store_ops', 'catalog_config', 'auth_session', 'non_financial')
+    )
+  ),
+  status TEXT NOT NULL DEFAULT 'in_progress' CHECK (status IN ('in_progress', 'completed', 'failed', 'expired')),
   response_status INTEGER CHECK (response_status IS NULL OR (response_status >= 100 AND response_status <= 599)),
   response_body_json TEXT,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
@@ -24,18 +44,29 @@ CREATE TABLE idempotency_keys (
 CREATE UNIQUE INDEX idx_idempotency_keys_owner_scope_key
   ON idempotency_keys (organization_id, COALESCE(store_id, ''), COALESCE(actor_user_id, ''), scope, idempotency_key);
 
--- 幂等状态机与防覆盖触发器：已完成记录不可覆盖，归属/哈希/保留策略不可篡改，资金永久记录不可删除
+-- 幂等状态机与防覆盖触发器：已完成记录不可覆盖，归属/业务类型/哈希/保留策略不可篡改，永久与已完成记录不可删除或被 REPLACE 覆盖
 CREATE TRIGGER trg_idempotency_keys_immutable_completed
 BEFORE UPDATE ON idempotency_keys
-WHEN OLD.status = 'completed'
+WHEN OLD.status IN ('completed', 'expired')
+  AND NOT (
+    OLD.status = 'completed'
+    AND OLD.retention_policy = 'ephemeral'
+    AND NEW.status = 'expired'
+    AND NEW.response_status IS OLD.response_status
+    AND NEW.response_body_json IS OLD.response_body_json
+    AND NEW.expires_at = OLD.expires_at
+    AND NEW.created_at = OLD.created_at
+  )
 BEGIN
   SELECT RAISE(ABORT, 'ERR_IDEMPOTENCY_ALREADY_COMPLETED: completed idempotency key cannot be overwritten');
 END;
 
 CREATE TRIGGER trg_idempotency_keys_immutable_identity
 BEFORE UPDATE ON idempotency_keys
-WHEN NEW.namespace != OLD.namespace
+WHEN NEW.id != OLD.id
+  OR NEW.namespace != OLD.namespace
   OR NEW.scope != OLD.scope
+  OR NEW.business_type != OLD.business_type
   OR NEW.idempotency_key != OLD.idempotency_key
   OR NEW.request_hash != OLD.request_hash
   OR NEW.organization_id != OLD.organization_id
@@ -43,14 +74,18 @@ WHEN NEW.namespace != OLD.namespace
   OR COALESCE(NEW.actor_user_id, '') != COALESCE(OLD.actor_user_id, '')
   OR NEW.retention_policy != OLD.retention_policy
 BEGIN
-  SELECT RAISE(ABORT, 'ERR_IDEMPOTENCY_IDENTITY_IMMUTABLE: idempotency ownership, scope, hash or retention_policy cannot be modified');
+  SELECT RAISE(ABORT, 'ERR_IDEMPOTENCY_IDENTITY_IMMUTABLE: idempotency ownership, scope, business_type, hash or retention_policy cannot be modified');
 END;
 
 CREATE TRIGGER trg_idempotency_keys_no_delete_permanent
 BEFORE DELETE ON idempotency_keys
-WHEN OLD.retention_policy = 'permanent'
 BEGIN
-  SELECT RAISE(ABORT, 'ERR_IDEMPOTENCY_PERMANENT_NO_DELETE: permanent/financial idempotency record cannot be deleted');
+  SELECT CASE
+    WHEN OLD.retention_policy = 'permanent'
+      THEN RAISE(ABORT, 'ERR_IDEMPOTENCY_PERMANENT_NO_DELETE: permanent/financial idempotency record cannot be deleted or replaced')
+    WHEN OLD.status = 'completed'
+      THEN RAISE(ABORT, 'ERR_IDEMPOTENCY_COMPLETED_NO_DELETE: completed idempotency record cannot be deleted or replaced directly')
+  END;
 END;
 
 CREATE TABLE audit_logs (
@@ -320,7 +355,7 @@ BEGIN
   END;
 END;
 
--- 5. 防止删除已被账本或库存流水引用的来源单据造成孤立记录
+-- 5. 双向保护：已被账本或库存流水/批次引用的来源单据严禁删除、禁换店、禁关键身份/原料/阶段变更
 CREATE TRIGGER trg_orders_no_delete_when_referenced
 BEFORE DELETE ON orders
 BEGIN
@@ -332,12 +367,62 @@ BEGIN
   END;
 END;
 
+CREATE TRIGGER trg_orders_no_identity_change_when_referenced
+BEFORE UPDATE ON orders
+WHEN NEW.id != OLD.id OR NEW.store_id != OLD.store_id OR NEW.organization_id != OLD.organization_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'order' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'order' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'order' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/organization of order referenced by ledger or inventory')
+  END;
+END;
+
 CREATE TRIGGER trg_purchase_orders_no_delete_when_referenced
 BEFORE DELETE ON purchase_orders
 BEGIN
   SELECT CASE
     WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'purchase_order' AND source_id = OLD.id)
-    THEN RAISE(ABORT, 'ERR_SOURCE_REFERENCED: cannot delete purchase_order referenced by ledger')
+      OR EXISTS (
+        SELECT 1 FROM purchase_discrepancies pd
+        JOIN ledger_entries le ON le.source_type = 'discrepancy' AND le.source_id = pd.id
+        WHERE pd.purchase_order_id = OLD.id
+      )
+      OR EXISTS (
+        SELECT 1 FROM purchase_receipts pr
+        WHERE pr.purchase_order_id = OLD.id
+          AND (
+            EXISTS (SELECT 1 FROM inventory_movements WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = pr.id)
+            OR EXISTS (SELECT 1 FROM inventory_batches WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = pr.id)
+            OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = pr.id)
+          )
+      )
+    THEN RAISE(ABORT, 'ERR_SOURCE_REFERENCED: cannot delete purchase_order referenced by ledger or inventory')
+  END;
+END;
+
+CREATE TRIGGER trg_purchase_orders_no_identity_change_when_referenced
+BEFORE UPDATE ON purchase_orders
+WHEN NEW.id != OLD.id OR NEW.store_id != OLD.store_id OR NEW.organization_id != OLD.organization_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'purchase_order' AND source_id = OLD.id)
+      OR EXISTS (
+        SELECT 1 FROM purchase_discrepancies pd
+        JOIN ledger_entries le ON le.source_type = 'discrepancy' AND le.source_id = pd.id
+        WHERE pd.purchase_order_id = OLD.id
+      )
+      OR EXISTS (
+        SELECT 1 FROM purchase_receipts pr
+        WHERE pr.purchase_order_id = OLD.id
+          AND (
+            EXISTS (SELECT 1 FROM inventory_movements WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = pr.id)
+            OR EXISTS (SELECT 1 FROM inventory_batches WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = pr.id)
+            OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = pr.id)
+          )
+      )
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/organization of purchase_order referenced by ledger or inventory')
   END;
 END;
 
@@ -352,6 +437,18 @@ BEGIN
   END;
 END;
 
+CREATE TRIGGER trg_purchase_receipts_no_identity_change_when_referenced
+BEFORE UPDATE ON purchase_receipts
+WHEN NEW.id != OLD.id OR NEW.store_id != OLD.store_id OR NEW.purchase_order_id != OLD.purchase_order_id OR NEW.stage != OLD.stage
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM inventory_movements WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_batches WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type IN ('purchase_receipt', 'reship_receipt') AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/po/stage of purchase_receipt referenced by inventory')
+  END;
+END;
+
 CREATE TRIGGER trg_refunds_no_delete_when_referenced
 BEFORE DELETE ON refunds
 BEGIN
@@ -360,6 +457,22 @@ BEGIN
       OR EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'refund' AND source_id = OLD.id)
       OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'refund' AND source_id = OLD.id)
     THEN RAISE(ABORT, 'ERR_SOURCE_REFERENCED: cannot delete refund referenced by ledger or inventory')
+  END;
+END;
+
+CREATE TRIGGER trg_refunds_no_identity_change_when_referenced
+BEFORE UPDATE ON refunds
+WHEN NEW.id != OLD.id
+  OR NEW.store_id != OLD.store_id
+  OR NEW.organization_id != OLD.organization_id
+  OR NEW.payment_transaction_id != OLD.payment_transaction_id
+  OR NEW.order_id IS NOT OLD.order_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'refund' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'refund' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'refund' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change identity/store/org/source of refund referenced by ledger or inventory')
   END;
 END;
 
@@ -372,6 +485,35 @@ BEGIN
   END;
 END;
 
+CREATE TRIGGER trg_payment_transactions_no_identity_change_when_referenced
+BEFORE UPDATE ON payment_transactions
+WHEN NEW.id != OLD.id
+  OR NEW.store_id != OLD.store_id
+  OR NEW.organization_id != OLD.organization_id
+  OR NEW.payment_intent_id != OLD.payment_intent_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type IN ('payment', 'wallet_adjustment') AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/org/intent of payment_transaction referenced by ledger')
+  END;
+END;
+
+CREATE TRIGGER trg_payment_intents_no_identity_change_when_referenced
+BEFORE UPDATE ON payment_intents
+WHEN NEW.id != OLD.id
+  OR NEW.store_id != OLD.store_id
+  OR NEW.organization_id != OLD.organization_id
+  OR NEW.biz_type != OLD.biz_type
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (
+      SELECT 1 FROM payment_transactions pt
+      JOIN ledger_entries le ON le.source_type IN ('payment', 'wallet_adjustment') AND le.source_id = pt.id
+      WHERE pt.payment_intent_id = OLD.id
+    ) THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/org/biz_type of payment_intent referenced by ledger')
+  END;
+END;
+
 CREATE TRIGGER trg_purchase_discrepancies_no_delete_when_referenced
 BEFORE DELETE ON purchase_discrepancies
 BEGIN
@@ -381,12 +523,109 @@ BEGIN
   END;
 END;
 
+CREATE TRIGGER trg_purchase_discrepancies_no_identity_change_when_referenced
+BEFORE UPDATE ON purchase_discrepancies
+WHEN NEW.id != OLD.id OR NEW.store_id != OLD.store_id OR NEW.purchase_order_id != OLD.purchase_order_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'discrepancy' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/po of purchase_discrepancy referenced by ledger')
+  END;
+END;
+
 CREATE TRIGGER trg_settlement_batches_no_delete_when_referenced
 BEFORE DELETE ON settlement_batches
 BEGIN
   SELECT CASE
     WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'settlement' AND source_id = OLD.id)
     THEN RAISE(ABORT, 'ERR_SOURCE_REFERENCED: cannot delete settlement_batch referenced by ledger')
+  END;
+END;
+
+CREATE TRIGGER trg_settlement_batches_no_identity_change_when_referenced
+BEFORE UPDATE ON settlement_batches
+WHEN NEW.id != OLD.id OR NEW.store_id != OLD.store_id OR NEW.organization_id != OLD.organization_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'settlement' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/org of settlement_batch referenced by ledger')
+  END;
+END;
+
+CREATE TRIGGER trg_inventory_batches_no_delete_when_referenced
+BEFORE DELETE ON inventory_batches
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'inventory_batch' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'inventory_batch' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_REFERENCED: cannot delete inventory_batch referenced by inventory movements')
+  END;
+END;
+
+CREATE TRIGGER trg_inventory_batches_no_identity_change_when_referenced
+BEFORE UPDATE ON inventory_batches
+WHEN NEW.id != OLD.id
+  OR NEW.store_id != OLD.store_id
+  OR NEW.organization_id != OLD.organization_id
+  OR NEW.ingredient_id != OLD.ingredient_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'inventory_batch' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'inventory_batch' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/org/ingredient of inventory_batch referenced by inventory movements')
+  END;
+END;
+
+CREATE TRIGGER trg_inventory_balances_no_delete_when_referenced
+BEFORE DELETE ON inventory_balances
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'inventory_balance' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_batches WHERE source_type IN ('initial', 'manual_adjust') AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'inventory_balance' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_REFERENCED: cannot delete inventory_balance referenced by inventory records')
+  END;
+END;
+
+CREATE TRIGGER trg_inventory_balances_no_identity_change_when_referenced
+BEFORE UPDATE ON inventory_balances
+WHEN NEW.id != OLD.id
+  OR NEW.store_id != OLD.store_id
+  OR NEW.organization_id != OLD.organization_id
+  OR NEW.ingredient_id != OLD.ingredient_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'inventory_balance' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_batches WHERE source_type IN ('initial', 'manual_adjust') AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'inventory_balance' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/org/ingredient of inventory_balance referenced by inventory records')
+  END;
+END;
+
+CREATE TRIGGER trg_audit_logs_no_delete_when_referenced
+BEFORE DELETE ON audit_logs
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'wallet_adjustment' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'audit_log' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_batches WHERE source_type IN ('initial', 'manual_adjust') AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'audit_log' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_REFERENCED: cannot delete audit_log referenced by ledger or inventory records')
+  END;
+END;
+
+CREATE TRIGGER trg_audit_logs_no_identity_change_when_referenced
+BEFORE UPDATE ON audit_logs
+WHEN NEW.id != OLD.id
+  OR NEW.store_id IS NOT OLD.store_id
+  OR NEW.organization_id IS NOT OLD.organization_id
+BEGIN
+  SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM ledger_entries WHERE source_type = 'wallet_adjustment' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_movements WHERE source_type = 'audit_log' AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM inventory_batches WHERE source_type IN ('initial', 'manual_adjust') AND source_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM batch_movements WHERE source_type = 'audit_log' AND source_id = OLD.id)
+    THEN RAISE(ABORT, 'ERR_SOURCE_IDENTITY_IMMUTABLE: cannot change id/store/org of audit_log referenced by ledger or inventory records')
   END;
 END;
 

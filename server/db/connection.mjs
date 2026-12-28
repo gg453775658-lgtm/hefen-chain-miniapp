@@ -128,6 +128,7 @@ function restrictDbFilePermissions(dbPath) {
 export function readDatabasePragmas(rawDb) {
   const journalModeRow = rawDb.prepare('PRAGMA journal_mode').get();
   const foreignKeysRow = rawDb.prepare('PRAGMA foreign_keys').get();
+  const recursiveTriggersRow = rawDb.prepare('PRAGMA recursive_triggers').get();
   const synchronousRow = rawDb.prepare('PRAGMA synchronous').get();
   const busyTimeoutRow = rawDb.prepare('PRAGMA busy_timeout').get();
   const versionRow = rawDb.prepare('SELECT sqlite_version() AS version').get();
@@ -139,6 +140,7 @@ export function readDatabasePragmas(rawDb) {
     sqliteVersion: String(versionRow?.version || ''),
     journalMode: String(journalModeRow?.journal_mode || '').toLowerCase(),
     foreignKeys: Number(foreignKeysRow?.foreign_keys ?? 0) === 1,
+    recursiveTriggers: Number(recursiveTriggersRow?.recursive_triggers ?? 0) === 1,
     synchronous: synchronousNames[synchronousCode] || String(synchronousCode),
     synchronousCode,
     busyTimeoutMs: Number(busyTimeoutRow?.timeout ?? busyTimeoutRow?.busy_timeout ?? 0),
@@ -185,6 +187,7 @@ export function openDatabase(options = {}) {
   try {
     rawDb.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
     rawDb.exec('PRAGMA foreign_keys = ON;');
+    rawDb.exec('PRAGMA recursive_triggers = ON;');
     rawDb.exec('PRAGMA synchronous = FULL;');
     rawDb.exec('PRAGMA journal_mode = WAL;');
 
@@ -192,6 +195,9 @@ export function openDatabase(options = {}) {
 
     if (!pragmas.foreignKeys) {
       throw new Error('SQLite PRAGMA foreign_keys 未成功开启');
+    }
+    if (!pragmas.recursiveTriggers) {
+      throw new Error('SQLite PRAGMA recursive_triggers 未成功开启');
     }
     if (pragmas.synchronousCode !== 2) {
       throw new Error(`SQLite PRAGMA synchronous 未成功设为 FULL（当前：${pragmas.synchronous}）`);
@@ -267,6 +273,7 @@ export function openDatabase(options = {}) {
           pragmas: {
             journalMode: current.journalMode,
             foreignKeys: current.foreignKeys,
+            recursiveTriggers: current.recursiveTriggers,
             synchronous: current.synchronous,
             synchronousCode: current.synchronousCode,
             busyTimeoutMs: current.busyTimeoutMs,

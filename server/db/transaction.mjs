@@ -17,6 +17,15 @@ import { isAsyncFunction } from 'node:util/types';
 const txStateByDb = new WeakMap();
 const txHandleMeta = new WeakMap();
 
+const FORBIDDEN_TX_KEYWORDS = new Set([
+  'BEGIN',
+  'COMMIT',
+  'END',
+  'ROLLBACK',
+  'SAVEPOINT',
+  'RELEASE',
+]);
+
 function getTxState(rootDb) {
   let state = txStateByDb.get(rootDb);
   if (!state) {
@@ -24,6 +33,165 @@ function getTxState(rootDb) {
     txStateByDb.set(rootDb, state);
   }
   return state;
+}
+
+/**
+ * 词法剥离 SQL 注释与字面量/引号标识符，用于准确扫描语句起始关键字，
+ * 避免注释或字符串字面量中的事务关键字导致误报或绕过。
+ */
+export function stripSqlCommentsAndLiterals(sql) {
+  let out = '';
+  const len = sql.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : '';
+
+    // 单行注释 -- ...
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') i++;
+      out += ' ';
+      continue;
+    }
+
+    // 块注释 /* ... */
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i = Math.min(len, i + 2);
+      out += ' ';
+      continue;
+    }
+
+    // 单引号字符串 '...'
+    if (ch === "'") {
+      i++;
+      while (i < len) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += "''";
+      continue;
+    }
+
+    // 双引号或反引号标识符
+    if (ch === '"' || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < len) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += '""';
+      continue;
+    }
+
+    // 方括号标识符 [...]
+    if (ch === '[') {
+      i++;
+      while (i < len && sql[i] !== ']') i++;
+      i = Math.min(len, i + 1);
+      out += '""';
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+/**
+ * 扫描 SQL 中是否包含手动事务控制语句（BEGIN/COMMIT/END/ROLLBACK/SAVEPOINT/RELEASE），
+ * 同时放行合法的 `CREATE TRIGGER ... BEGIN ... END;` 触发器定义块。
+ * 若命中则返回 `{ keyword, context }`，否则返回 `null`。
+ */
+export function findForbiddenTransactionControlStatement(sql) {
+  if (typeof sql !== 'string') {
+    throw new TypeError('SQL 语句必须为字符串');
+  }
+  const cleaned = stripSqlCommentsAndLiterals(sql);
+  const parts = cleaned.split(';');
+  let inTrigger = false;
+
+  const inspectLead = (stmt, context) => {
+    const trimmed = stmt.trim();
+    if (!trimmed) return null;
+    const match = trimmed.match(/^([A-Z_]+)/i);
+    if (!match) return null;
+    const keyword = match[1].toUpperCase();
+    if (FORBIDDEN_TX_KEYWORDS.has(keyword)) {
+      return { keyword, context };
+    }
+    return null;
+  };
+
+  for (const part of parts) {
+    const stmt = part.trim();
+    if (!stmt) continue;
+
+    if (!inTrigger) {
+      if (/^CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b/i.test(stmt)) {
+        const beginMatch = stmt.match(/\bBEGIN\b/i);
+        if (beginMatch) {
+          inTrigger = true;
+          const tail = stmt.slice(beginMatch.index + beginMatch[0].length).trim();
+          if (tail) {
+            const hit = inspectLead(tail, 'trigger_body');
+            if (hit) return hit;
+          }
+        }
+        continue;
+      }
+      const hit = inspectLead(stmt, 'top_level');
+      if (hit) return hit;
+    } else {
+      if (/^END$/i.test(stmt)) {
+        inTrigger = false;
+        continue;
+      }
+      const hit = inspectLead(stmt, 'trigger_body');
+      if (hit) return hit;
+    }
+  }
+
+  return null;
+}
+
+export class TransactionControlError extends Error {
+  constructor(message = '事务句柄禁止手动执行事务控制语句（BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE），事务边界由框架统一持有', details = {}) {
+    super(message);
+    this.name = 'TransactionControlError';
+    this.code = 'ERR_TX_CONTROL_FORBIDDEN';
+    this.details = details;
+  }
+}
+
+export function assertNoManualTransactionControl(sql, methodName = 'tx') {
+  const hit = findForbiddenTransactionControlStatement(sql);
+  if (hit) {
+    throw new TransactionControlError(
+      `事务句柄 ${methodName} 禁止手动执行事务控制语句（${hit.keyword}，位置：${hit.context}），事务边界由框架内部统一持有`,
+      { method: methodName, keyword: hit.keyword, context: hit.context }
+    );
+  }
 }
 
 export class AsyncTransactionError extends Error {
@@ -117,21 +285,25 @@ function createScopedTxHandle(rootDb, isActive) {
 
     get(sql, params) {
       assertActive();
+      assertNoManualTransactionControl(sql, 'tx.get');
       return rootDb.get(sql, params);
     },
 
     all(sql, params) {
       assertActive();
+      assertNoManualTransactionControl(sql, 'tx.all');
       return rootDb.all(sql, params);
     },
 
     run(sql, params) {
       assertActive();
+      assertNoManualTransactionControl(sql, 'tx.run');
       return rootDb.run(sql, params);
     },
 
     exec(sql) {
       assertActive();
+      assertNoManualTransactionControl(sql, 'tx.exec');
       return rootDb.exec(sql);
     },
 

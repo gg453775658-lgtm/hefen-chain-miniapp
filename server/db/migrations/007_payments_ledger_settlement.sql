@@ -53,6 +53,11 @@ CREATE TABLE payment_transactions (
   UNIQUE (id, store_id, organization_id)
 ) STRICT;
 
+-- 全额模型：同一支付意图仅允许存在一条成功交易回执
+CREATE UNIQUE INDEX idx_payment_transactions_intent_succeeded
+  ON payment_transactions (payment_intent_id)
+  WHERE status = 'succeeded';
+
 CREATE TABLE refunds (
   id TEXT PRIMARY KEY CHECK (length(id) >= 1),
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
@@ -174,6 +179,31 @@ CREATE TRIGGER trg_payment_intents_amount_update
 BEFORE UPDATE ON payment_intents
 BEGIN
   SELECT CASE
+    WHEN (
+      OLD.status = 'succeeded'
+      OR EXISTS (
+        SELECT 1 FROM payment_transactions pt
+        WHERE pt.payment_intent_id = OLD.id AND pt.status = 'succeeded'
+      )
+    ) AND (
+      NEW.id != OLD.id
+      OR NEW.organization_id != OLD.organization_id
+      OR NEW.store_id != OLD.store_id
+      OR NEW.order_id IS NOT OLD.order_id
+      OR NEW.purchase_order_id IS NOT OLD.purchase_order_id
+      OR NEW.biz_type != OLD.biz_type
+      OR NEW.provider != OLD.provider
+      OR NEW.amount_fen != OLD.amount_fen
+      OR NEW.currency != OLD.currency
+      OR NEW.is_simulated != OLD.is_simulated
+    ) THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_IMMUTABLE: succeeded payment_intent amount, ownership, source or provider cannot be modified')
+    WHEN OLD.status = 'succeeded' AND NEW.status != 'succeeded'
+      THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_STATUS_INVALID: succeeded payment_intent cannot transition to another status')
+    WHEN EXISTS (
+      SELECT 1 FROM payment_transactions pt
+      WHERE pt.payment_intent_id = OLD.id AND pt.status = 'succeeded'
+    ) AND NEW.status NOT IN ('succeeded', OLD.status)
+      THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_STATUS_INVALID: payment_intent with succeeded transaction cannot revert status')
     WHEN NEW.biz_type = 'retail_order' AND NEW.amount_fen > (
       SELECT total_fen FROM orders WHERE id = NEW.order_id
     ) THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_AMOUNT_EXCEEDS_ORDER: payment intent exceeds order total_fen')
@@ -181,6 +211,17 @@ BEGIN
       SELECT total_fen FROM purchase_orders WHERE id = NEW.purchase_order_id
     ) THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_AMOUNT_EXCEEDS_PO: payment intent exceeds purchase_order total_fen')
   END;
+END;
+
+CREATE TRIGGER trg_payment_intents_no_delete_succeeded
+BEFORE DELETE ON payment_intents
+WHEN OLD.status = 'succeeded'
+  OR EXISTS (
+    SELECT 1 FROM payment_transactions pt
+    WHERE pt.payment_intent_id = OLD.id AND pt.status = 'succeeded'
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'ERR_PAYMENT_INTENT_IMMUTABLE: succeeded payment_intent cannot be deleted or replaced');
 END;
 
 -- 支付交易回执金额与渠道必须与支付意图一致
@@ -195,10 +236,37 @@ BEGIN
   END;
 END;
 
+CREATE TRIGGER trg_payment_transactions_no_delete_succeeded
+BEFORE DELETE ON payment_transactions
+WHEN OLD.status = 'succeeded'
+BEGIN
+  SELECT RAISE(ABORT, 'ERR_PAYMENT_TX_IMMUTABLE: succeeded payment_transaction cannot be deleted or replaced');
+END;
+
+-- 更新交易回执：先锁定已成功交易金额/归属/来源/渠道与合法状态流转，再校验与支付意图一致
 CREATE TRIGGER trg_payment_transactions_match_intent_update
 BEFORE UPDATE ON payment_transactions
 BEGIN
   SELECT CASE
+    WHEN OLD.status = 'succeeded' AND (
+      NEW.id != OLD.id
+      OR NEW.payment_intent_id != OLD.payment_intent_id
+      OR NEW.organization_id != OLD.organization_id
+      OR NEW.store_id != OLD.store_id
+      OR NEW.provider != OLD.provider
+      OR NEW.provider_tx_no != OLD.provider_tx_no
+      OR NEW.amount_fen != OLD.amount_fen
+      OR NEW.is_simulated != OLD.is_simulated
+      OR NEW.business_date != OLD.business_date
+      OR NEW.paid_at != OLD.paid_at
+      OR NEW.created_at != OLD.created_at
+    ) THEN RAISE(ABORT, 'ERR_PAYMENT_TX_IMMUTABLE: succeeded payment_transaction amount, ownership, source or provider cannot be modified')
+    WHEN OLD.status = 'succeeded' AND NEW.status = 'failed'
+      THEN RAISE(ABORT, 'ERR_PAYMENT_TX_STATUS_INVALID: succeeded payment_transaction cannot revert to failed')
+    WHEN OLD.status = 'succeeded' AND NEW.status = 'reversed' AND EXISTS (
+      SELECT 1 FROM refunds r
+      WHERE r.payment_transaction_id = OLD.id AND r.status IN ('pending', 'succeeded')
+    ) THEN RAISE(ABORT, 'ERR_PAYMENT_TX_HAS_REFUNDS: cannot reverse payment_transaction with active or succeeded refunds')
     WHEN NEW.amount_fen != (SELECT amount_fen FROM payment_intents WHERE id = NEW.payment_intent_id)
       THEN RAISE(ABORT, 'ERR_PAYMENT_TX_AMOUNT_MISMATCH: payment_transactions.amount_fen must match payment_intents.amount_fen')
     WHEN NEW.provider != (SELECT provider FROM payment_intents WHERE id = NEW.payment_intent_id)
@@ -252,6 +320,20 @@ CREATE TRIGGER trg_refunds_integrity_update
 BEFORE UPDATE ON refunds
 BEGIN
   SELECT CASE
+    WHEN OLD.status = 'succeeded' AND NEW.status != 'succeeded'
+      THEN RAISE(ABORT, 'ERR_REFUND_SUCCEEDED_IMMUTABLE: succeeded refund cannot revert status to release quota')
+    WHEN OLD.status = 'succeeded' AND (
+      NEW.id != OLD.id
+      OR NEW.organization_id != OLD.organization_id
+      OR NEW.store_id != OLD.store_id
+      OR NEW.order_id IS NOT OLD.order_id
+      OR NEW.payment_transaction_id != OLD.payment_transaction_id
+      OR NEW.refund_no != OLD.refund_no
+      OR NEW.amount_fen != OLD.amount_fen
+      OR NEW.is_simulated != OLD.is_simulated
+      OR NEW.business_date != OLD.business_date
+      OR NEW.created_at != OLD.created_at
+    ) THEN RAISE(ABORT, 'ERR_REFUND_SUCCEEDED_IMMUTABLE: succeeded refund amount, ownership or source cannot be modified')
     WHEN (SELECT status FROM payment_transactions WHERE id = NEW.payment_transaction_id) != 'succeeded'
       THEN RAISE(ABORT, 'ERR_REFUND_TX_NOT_SUCCEEDED: can only refund a succeeded payment_transaction')
     WHEN (
@@ -290,7 +372,14 @@ BEGIN
   END;
 END;
 
--- 账本流水只追加、禁止修改与普通删除（冲销走新记录）
+CREATE TRIGGER trg_refunds_no_delete_succeeded
+BEFORE DELETE ON refunds
+WHEN OLD.status = 'succeeded'
+BEGIN
+  SELECT RAISE(ABORT, 'ERR_REFUND_SUCCEEDED_IMMUTABLE: succeeded refund cannot be deleted or replaced');
+END;
+
+-- 账本流水只追加、禁止修改与普通删除（冲销走新记录；启用 recursive_triggers 后同步拦截 INSERT OR REPLACE）
 CREATE TRIGGER trg_ledger_entries_no_update
 BEFORE UPDATE ON ledger_entries
 BEGIN
@@ -303,31 +392,76 @@ BEGIN
   SELECT RAISE(ABORT, 'ERR_LEDGER_DELETE_FORBIDDEN: ledger_entries cannot be deleted; append a reversal entry instead');
 END;
 
--- 结算批次净额与明细合计勾稽（正式状态更新时强制校验）
+-- 结算批次状态机：必须先以 draft 创建，挂齐明细勾稽后方可流转为正式状态；正式批次禁退回草稿/篡改金额/删除替换
+CREATE TRIGGER trg_settlement_batches_insert_must_be_draft
+BEFORE INSERT ON settlement_batches
+WHEN NEW.status != 'draft'
+BEGIN
+  SELECT RAISE(ABORT, 'ERR_SETTLEMENT_MUST_START_DRAFT: settlement batch must be created in draft status before adding items and finalizing');
+END;
+
+-- 结算批次状态机 + 金额与明细勾稽（单触发器按确定顺序校验：状态流转 → 非草稿不可篡改 → 正式状态净额勾稽 → 正式状态非空明细）
 CREATE TRIGGER trg_settlement_batches_reconcile_update
 BEFORE UPDATE ON settlement_batches
-WHEN NEW.status IN ('pending_payout', 'transferred', 'settled', 'carry_forward')
 BEGIN
   SELECT CASE
-    WHEN (
+    WHEN OLD.status = 'draft' AND NEW.status NOT IN ('draft', 'pending_payout', 'carry_forward', 'void')
+      THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: draft settlement batch may only transition to pending_payout, carry_forward or void')
+    WHEN OLD.status = 'pending_payout' AND NEW.status NOT IN ('pending_payout', 'transferred', 'settled', 'void')
+      THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: pending_payout settlement batch cannot revert to draft or carry_forward')
+    WHEN OLD.status = 'transferred' AND NEW.status NOT IN ('transferred', 'settled')
+      THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: transferred settlement batch may only transition to settled')
+    WHEN OLD.status IN ('settled', 'carry_forward', 'void') AND NEW.status != OLD.status
+      THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: terminal settlement batch status cannot be changed')
+    WHEN OLD.status != 'draft' AND (
+      NEW.id != OLD.id
+      OR NEW.organization_id != OLD.organization_id
+      OR NEW.store_id != OLD.store_id
+      OR NEW.batch_no != OLD.batch_no
+      OR NEW.settlement_date != OLD.settlement_date
+      OR NEW.period_start_date != OLD.period_start_date
+      OR NEW.period_end_date != OLD.period_end_date
+      OR NEW.gross_fen != OLD.gross_fen
+      OR NEW.refund_fen != OLD.refund_fen
+      OR NEW.fee_fen != OLD.fee_fen
+      OR NEW.net_fen != OLD.net_fen
+      OR NEW.is_simulated != OLD.is_simulated
+      OR NEW.created_at != OLD.created_at
+    ) THEN RAISE(ABORT, 'ERR_SETTLEMENT_BATCH_IMMUTABLE: non-draft settlement batch amounts and identity cannot be modified')
+    WHEN NEW.status IN ('pending_payout', 'transferred', 'settled', 'carry_forward') AND (
       SELECT COALESCE(SUM(amount_fen), 0)
       FROM settlement_items
       WHERE settlement_batch_id = NEW.id
     ) != NEW.net_fen
-    THEN RAISE(ABORT, 'ERR_SETTLEMENT_NET_MISMATCH: settlement_batches.net_fen must equal sum of settlement_items')
+      THEN RAISE(ABORT, 'ERR_SETTLEMENT_NET_MISMATCH: settlement_batches.net_fen must equal sum of settlement_items')
+    WHEN NEW.status IN ('pending_payout', 'transferred', 'settled', 'carry_forward') AND (
+      SELECT COUNT(*)
+      FROM settlement_items
+      WHERE settlement_batch_id = NEW.id
+    ) = 0
+      THEN RAISE(ABORT, 'ERR_SETTLEMENT_ITEMS_REQUIRED: formal settlement batch must contain at least one settlement_item')
   END;
 END;
 
-CREATE TRIGGER trg_settlement_items_no_insert_finalized
-BEFORE INSERT ON settlement_items
-WHEN (SELECT status FROM settlement_batches WHERE id = NEW.settlement_batch_id) IN ('transferred', 'settled', 'void')
+CREATE TRIGGER trg_settlement_batches_no_delete_non_draft
+BEFORE DELETE ON settlement_batches
+WHEN OLD.status != 'draft'
 BEGIN
-  SELECT RAISE(ABORT, 'ERR_SETTLEMENT_BATCH_FINALIZED: cannot add items to a finalized or void settlement batch');
+  SELECT RAISE(ABORT, 'ERR_SETTLEMENT_BATCH_IMMUTABLE: non-draft settlement batch cannot be deleted or replaced');
+END;
+
+-- 正式/非草稿批次严禁追加、修改、删除或替换结算明细
+CREATE TRIGGER trg_settlement_items_no_insert_non_draft
+BEFORE INSERT ON settlement_items
+WHEN (SELECT status FROM settlement_batches WHERE id = NEW.settlement_batch_id) != 'draft'
+BEGIN
+  SELECT RAISE(ABORT, 'ERR_SETTLEMENT_BATCH_NOT_DRAFT: cannot add items to a non-draft settlement batch');
 END;
 
 CREATE TRIGGER trg_settlement_items_no_update_non_draft
 BEFORE UPDATE ON settlement_items
 WHEN (SELECT status FROM settlement_batches WHERE id = OLD.settlement_batch_id) != 'draft'
+  OR (SELECT status FROM settlement_batches WHERE id = NEW.settlement_batch_id) != 'draft'
 BEGIN
   SELECT RAISE(ABORT, 'ERR_SETTLEMENT_ITEMS_IMMUTABLE: cannot update items of a non-draft settlement batch');
 END;
@@ -336,7 +470,7 @@ CREATE TRIGGER trg_settlement_items_no_delete_non_draft
 BEFORE DELETE ON settlement_items
 WHEN (SELECT status FROM settlement_batches WHERE id = OLD.settlement_batch_id) != 'draft'
 BEGIN
-  SELECT RAISE(ABORT, 'ERR_SETTLEMENT_ITEMS_IMMUTABLE: cannot delete items of a non-draft settlement batch');
+  SELECT RAISE(ABORT, 'ERR_SETTLEMENT_ITEMS_IMMUTABLE: cannot delete or replace items of a non-draft settlement batch');
 END;
 
 CREATE INDEX idx_payment_intents_store_status ON payment_intents (store_id, status);

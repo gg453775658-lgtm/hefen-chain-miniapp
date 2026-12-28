@@ -9,13 +9,62 @@ import {
 export const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
- * 资金类幂等作用域识别规则：
- * 资金类幂等记录强制使用 `retention_policy = 'permanent'` 永久保留（不参与 purgeExpired 清理，
- * 数据库层另有 BEFORE DELETE 触发器兜底拦截），确保历史支付/退款/结算/采购资金操作
- * 不会因过期清理而被重复执行。
+ * 幂等业务类型与保留策略映射表（显式枚举，不依赖易漏判的 scope 字符串正则）：
+ * - 资金/交易相关业务类型强制使用 `retention_policy = 'permanent'` 永久保留；
+ * - 仅显式声明的非资金业务类型允许使用 `retention_policy = 'ephemeral'`；
+ * - 未声明 businessType 且不在已知非资金白名单内的任何作用域，一律默认按资金类 `permanent` 永久保留（fail-safe）。
  */
-const FINANCIAL_SCOPE_RE =
-  /(?:^|[:/_-])(pay|payment|payments|refund|refunds|settle|settlement|settlements|ledger|wallet|payout|offset|recharge|topup|order|orders|purchase)(?:$|[:/_-])/i;
+export const IDEMPOTENCY_BUSINESS_TYPES = Object.freeze({
+  order: 'permanent',
+  payment: 'permanent',
+  refund: 'permanent',
+  settlement: 'permanent',
+  ledger: 'permanent',
+  purchase: 'permanent',
+  wallet: 'permanent',
+  financial: 'permanent',
+  store_ops: 'ephemeral',
+  catalog_config: 'ephemeral',
+  auth_session: 'ephemeral',
+  non_financial: 'ephemeral',
+});
+
+/**
+ * 已知路由/操作名到显式业务类型的精确映射表（无正则，按规范化小写精确匹配）。
+ * 任何未登记的操作均不默认归入非资金可清理类。
+ */
+const SCOPE_BUSINESS_TYPE_REGISTRY = Object.freeze({
+  'post:/api/orders': 'order',
+  'order.create': 'order',
+  'orders.create': 'order',
+  'post:/api/orders/refund': 'refund',
+  'order.refund': 'refund',
+  'payment.refund': 'refund',
+  'payments.refund': 'refund',
+  'post:/api/refunds': 'refund',
+  'refund.create': 'refund',
+  'post:/api/payments': 'payment',
+  'payment.create': 'payment',
+  'payment.pay': 'payment',
+  'post:/api/hq/settle': 'settlement',
+  'hq.settle': 'settlement',
+  'settlement.create': 'settlement',
+  'settlement.payout': 'settlement',
+  'post:/api/supply/orders': 'purchase',
+  'purchase.create': 'purchase',
+  'purchase.pay': 'purchase',
+  'purchase.offset': 'purchase',
+  'wallet.topup': 'wallet',
+  'wallet.adjust': 'wallet',
+  'ledger.append': 'ledger',
+  'post:/api/store/status': 'store_ops',
+  'store.status': 'store_ops',
+  'store.status.change': 'store_ops',
+  'post:/api/home-config': 'catalog_config',
+  'catalog.config': 'catalog_config',
+  'auth.login': 'auth_session',
+  'auth.logout': 'auth_session',
+});
 
 export class IdempotencyConflictError extends Error {
   constructor(message, code = 'ERR_IDEMPOTENCY_CONFLICT', details = {}) {
@@ -79,28 +128,97 @@ function normalizeOwnerContext(input) {
   return { scope, idempotencyKey, organizationId, storeId, actorUserId, namespace };
 }
 
-export function isFinancialScope(scope) {
-  return typeof scope === 'string' && FINANCIAL_SCOPE_RE.test(scope);
+function lookupRegisteredBusinessType(scope) {
+  if (typeof scope !== 'string') return null;
+  const key = scope.trim().toLowerCase();
+  return Object.hasOwn(SCOPE_BUSINESS_TYPE_REGISTRY, key)
+    ? SCOPE_BUSINESS_TYPE_REGISTRY[key]
+    : null;
 }
 
-export function resolveRetentionPolicy({ scope, isFinancial, retentionPolicy } = {}) {
-  const financialByScope = isFinancialScope(scope);
+export function isFinancialBusinessType(businessType) {
+  if (typeof businessType !== 'string' || !Object.hasOwn(IDEMPOTENCY_BUSINESS_TYPES, businessType)) {
+    return true;
+  }
+  return IDEMPOTENCY_BUSINESS_TYPES[businessType] === 'permanent';
+}
+
+export function isFinancialScope(scope) {
+  const registered = lookupRegisteredBusinessType(scope);
+  if (!registered) {
+    // fail-safe：无法识别的作用域一律视为资金/永久保留，严禁默认可清理
+    return true;
+  }
+  return IDEMPOTENCY_BUSINESS_TYPES[registered] === 'permanent';
+}
+
+export function resolveBusinessTypeAndRetention({
+  businessType,
+  scope,
+  isFinancial,
+  retentionPolicy,
+} = {}) {
+  const registered = lookupRegisteredBusinessType(scope);
+  let resolvedBusinessType;
+
+  if (businessType !== undefined && businessType !== null) {
+    if (
+      typeof businessType !== 'string' ||
+      !Object.hasOwn(IDEMPOTENCY_BUSINESS_TYPES, businessType)
+    ) {
+      throw new RangeError(`不支持的 businessType：${businessType}`);
+    }
+    if (
+      registered &&
+      IDEMPOTENCY_BUSINESS_TYPES[registered] === 'permanent' &&
+      IDEMPOTENCY_BUSINESS_TYPES[businessType] !== 'permanent'
+    ) {
+      throw new RangeError(
+        `已知资金作用域 ${scope}（${registered}）禁止声明为非资金业务类型 ${businessType}`
+      );
+    }
+    resolvedBusinessType = businessType;
+  } else if (registered) {
+    resolvedBusinessType = registered;
+  } else {
+    // 未显式声明 businessType 且不在已知非资金白名单内：fail-safe 归类为 financial/permanent
+    if (retentionPolicy === 'ephemeral' || isFinancial === false) {
+      throw new RangeError(
+        `未识别的幂等作用域 ${scope || '<unknown>'} 缺少显式非资金 businessType，禁止设为 ephemeral 可清理策略`
+      );
+    }
+    resolvedBusinessType = 'financial';
+  }
+
+  const basePolicy = IDEMPOTENCY_BUSINESS_TYPES[resolvedBusinessType];
+
   if (retentionPolicy !== undefined && retentionPolicy !== null) {
     if (retentionPolicy !== 'ephemeral' && retentionPolicy !== 'permanent') {
       throw new RangeError(`不支持的 retentionPolicy：${retentionPolicy}`);
     }
-    if (retentionPolicy === 'ephemeral' && (financialByScope || isFinancial === true)) {
-      throw new RangeError(`资金类幂等作用域 ${scope} 禁止降级为 ephemeral 清理策略`);
+    if (retentionPolicy === 'ephemeral' && (basePolicy === 'permanent' || isFinancial === true)) {
+      throw new RangeError(
+        `资金业务类型 ${resolvedBusinessType}（作用域 ${scope || '<unknown>'}）禁止降级为 ephemeral 清理策略`
+      );
     }
-    return retentionPolicy;
+    return { businessType: resolvedBusinessType, retentionPolicy };
   }
-  if (isFinancial === false && financialByScope) {
-    throw new RangeError(`资金类幂等作用域 ${scope} 禁止关闭永久保留策略`);
+
+  if (isFinancial === false && basePolicy === 'permanent') {
+    throw new RangeError(
+      `资金业务类型 ${resolvedBusinessType}（作用域 ${scope || '<unknown>'}）禁止关闭永久保留策略`
+    );
   }
-  if (isFinancial === true || financialByScope) {
-    return 'permanent';
+
+  if (isFinancial === true || basePolicy === 'permanent') {
+    return { businessType: resolvedBusinessType, retentionPolicy: 'permanent' };
   }
-  return 'ephemeral';
+
+  return { businessType: resolvedBusinessType, retentionPolicy: 'ephemeral' };
+}
+
+export function resolveRetentionPolicy(options = {}) {
+  return resolveBusinessTypeAndRetention(options).retentionPolicy;
 }
 
 /**
@@ -179,6 +297,7 @@ function mapRecord(row) {
     id: row.id,
     namespace: row.namespace,
     scope: row.scope,
+    businessType: row.business_type,
     idempotencyKey: row.idempotency_key,
     requestHash: row.request_hash,
     retentionPolicy: row.retention_policy,
@@ -229,6 +348,7 @@ export function createIdempotencyRepository(db) {
       requestHash: explicitHash,
       ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS,
       retryFailed = false,
+      businessType,
       isFinancial,
       retentionPolicy,
     } = input;
@@ -237,11 +357,13 @@ export function createIdempotencyRepository(db) {
       throw new RangeError('ttlMs 必须为正安全整数毫秒值');
     }
 
-    const resolvedRetention = resolveRetentionPolicy({
-      scope: owner.scope,
-      isFinancial,
-      retentionPolicy,
-    });
+    const { businessType: resolvedBusinessType, retentionPolicy: resolvedRetention } =
+      resolveBusinessTypeAndRetention({
+        businessType,
+        scope: owner.scope,
+        isFinancial,
+        retentionPolicy,
+      });
     const requestHash = explicitHash || computeRequestHash(payload);
     const ts = now.toISOString();
     const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
@@ -303,19 +425,27 @@ export function createIdempotencyRepository(db) {
           record: existing,
         };
       }
+      if (existing.status === 'expired') {
+        throw new IdempotencyConflictError(
+          `幂等键 ${owner.scope}:${owner.idempotencyKey} 已标记过期等待清理，不可直接复用`,
+          'ERR_IDEMPOTENCY_EXPIRED',
+          { scope: owner.scope, idempotencyKey: owner.idempotencyKey }
+        );
+      }
     }
 
     const id = randomUUID();
     tx.run(
       `INSERT INTO idempotency_keys (
-        id, namespace, scope, idempotency_key, request_hash, retention_policy,
+        id, namespace, scope, business_type, idempotency_key, request_hash, retention_policy,
         status, response_status, response_body_json,
         organization_id, store_id, actor_user_id, expires_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'in_progress', NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'in_progress', NULL, NULL, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         owner.namespace,
         owner.scope,
+        resolvedBusinessType,
         owner.idempotencyKey,
         requestHash,
         resolvedRetention,
@@ -453,15 +583,30 @@ export function createIdempotencyRepository(db) {
     },
 
     /**
-     * 仅清理非资金类（retention_policy = 'ephemeral'）的已过期幂等记录；
-     * 资金类（retention_policy = 'permanent'）记录永久保留，防止历史资金操作过期后被重复执行。
+     * 仅清理显式非资金类（retention_policy = 'ephemeral'）的已过期幂等记录；
+     * 先在同事务内将已过期 ephemeral 记录流转为 expired 再删除，确保已完成记录不受直删/REPLACE 绕过；
+     * 资金类及未识别默认类（retention_policy = 'permanent'）记录永久保留，永不清理。
      */
     purgeExpired(now = new Date()) {
-      const res = db.run(
-        "DELETE FROM idempotency_keys WHERE retention_policy = 'ephemeral' AND expires_at <= ?",
-        [now.toISOString()]
-      );
-      return res.changes;
+      const cutoff = (now instanceof Date ? now : new Date(now)).toISOString();
+      return withTransaction(db, tx => {
+        tx.run(
+          `UPDATE idempotency_keys
+              SET status = 'expired', updated_at = ?
+            WHERE retention_policy = 'ephemeral'
+              AND expires_at <= ?
+              AND status != 'expired'`,
+          [cutoff, cutoff]
+        );
+        const res = tx.run(
+          `DELETE FROM idempotency_keys
+            WHERE retention_policy = 'ephemeral'
+              AND status = 'expired'
+              AND expires_at <= ?`,
+          [cutoff]
+        );
+        return res.changes;
+      });
     },
   };
 }

@@ -15,8 +15,12 @@ export {
 
 export {
   AsyncTransactionError,
+  TransactionControlError,
   TransactionExpiredError,
   TransactionRollbackError,
+  stripSqlCommentsAndLiterals,
+  findForbiddenTransactionControlStatement,
+  assertNoManualTransactionControl,
   isThenable,
   assertSyncCallback,
   withTransaction,
@@ -42,9 +46,12 @@ export { createOrdersRepository } from './repositories/orders.mjs';
 export { createLedgerRepository } from './repositories/ledger.mjs';
 export {
   DEFAULT_IDEMPOTENCY_TTL_MS,
+  IDEMPOTENCY_BUSINESS_TYPES,
   IdempotencyConflictError,
   buildIdempotencyNamespace,
+  isFinancialBusinessType,
   isFinancialScope,
+  resolveBusinessTypeAndRetention,
   resolveRetentionPolicy,
   computeRequestHash,
   createIdempotencyRepository,
