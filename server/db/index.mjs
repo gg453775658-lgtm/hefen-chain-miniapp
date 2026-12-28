@@ -83,10 +83,17 @@ export {
 } from './store-service.mjs';
 export {
   STORAGE_BACKENDS,
+  STORAGE_STATE_FILENAME,
+  STORAGE_STATE_SCHEMA_VERSION,
   RollbackGateError,
+  StorageConfigError,
+  deriveStorageStatePath,
+  readStorageManifest,
+  writeStorageManifest,
   resolveStorageBackend,
   inspectRollbackGate,
   assertJsonRollbackAllowed,
   summarizeDomainState,
+  extractDomainDetails,
   compareJsonAndSqlite,
 } from './dual-read.mjs';

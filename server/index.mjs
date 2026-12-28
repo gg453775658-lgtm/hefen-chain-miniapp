@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -29,6 +30,10 @@ import {
   IdempotencyConflictError,
   createSqliteStoreService,
   STORAGE_BACKENDS,
+  StorageConfigError,
+  deriveStorageStatePath,
+  readStorageManifest,
+  writeStorageManifest,
   resolveStorageBackend,
   inspectRollbackGate,
   assertJsonRollbackAllowed,
@@ -140,58 +145,28 @@ export function createDemoServer({
   const resolvedBackend = resolveStorageBackend(storageBackend, env);
   const resolvedDbPath = typeof db === 'string' ? resolve(db) : null;
 
-  let resolvedSqlitePath = null;
-  if (resolvedBackend === STORAGE_BACKENDS.SQLITE) {
-    if (sqlitePath !== undefined && sqlitePath !== null && String(sqlitePath).trim() !== '') {
-      resolvedSqlitePath = String(sqlitePath).trim() === ':memory:' ? ':memory:' : resolve(String(sqlitePath).trim());
-    } else if ((env?.XUNWEI_DB_PATH && env.XUNWEI_DB_PATH.trim()) || (env?.SQLITE_DB_PATH && env.SQLITE_DB_PATH.trim())) {
-      resolvedSqlitePath = resolveDatabasePath(undefined, env);
-    } else if (resolvedDbPath === null) {
-      resolvedSqlitePath = ':memory:';
-    } else {
-      resolvedSqlitePath = resolve(dirname(resolvedDbPath), 'xunwei.sqlite');
-    }
-  } else {
-    // JSON 模式：推导潜在关联 SQLite 路径用于回滚闸门检查与双读校验
-    if (sqlitePath !== undefined && sqlitePath !== null && String(sqlitePath).trim() !== '') {
-      resolvedSqlitePath = String(sqlitePath).trim() === ':memory:' ? null : resolve(String(sqlitePath).trim());
-    } else if ((env?.XUNWEI_DB_PATH && env.XUNWEI_DB_PATH.trim()) || (env?.SQLITE_DB_PATH && env.SQLITE_DB_PATH.trim())) {
-      const candidate = resolveDatabasePath(undefined, env);
-      resolvedSqlitePath = candidate === ':memory:' ? null : candidate;
-    } else if (resolvedDbPath) {
-      const sibling = resolve(dirname(resolvedDbPath), 'xunwei.sqlite');
-      if (existsSync(sibling)) {
-        resolvedSqlitePath = sibling;
-      }
-    }
+  let configuredSqlitePath = null;
+  if (sqlitePath !== undefined && sqlitePath !== null && String(sqlitePath).trim() !== '') {
+    const trimmed = String(sqlitePath).trim();
+    configuredSqlitePath = trimmed === ':memory:' ? ':memory:' : resolve(trimmed);
+  } else if ((env?.XUNWEI_DB_PATH && env.XUNWEI_DB_PATH.trim()) || (env?.SQLITE_DB_PATH && env.SQLITE_DB_PATH.trim())) {
+    configuredSqlitePath = resolveDatabasePath(undefined, env);
   }
 
-  // JSON 回滚闸门：若关联 SQLite 已产生业务写入，默认拒绝回退至 JSON 写入路径
-  if (resolvedBackend === STORAGE_BACKENDS.JSON && resolvedSqlitePath) {
-    assertJsonRollbackAllowed(resolvedSqlitePath, env);
+  if (resolvedBackend === STORAGE_BACKENDS.JSON && configuredSqlitePath === ':memory:') {
+    throw new StorageConfigError(
+      'JSON 模式下禁止配置 sqlitePath=:memory:（存储配置不一致），默认拒绝启动',
+      { backend: resolvedBackend, sqlitePath: configuredSqlitePath }
+    );
   }
 
-  const lockSourcePath = resolvedBackend === STORAGE_BACKENDS.SQLITE
-    ? (resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null)
-    : resolvedDbPath;
-  const resolvedLockPath = lockSourcePath ? deriveServerLockPath(lockSourcePath) : null;
+  let resolvedSqlitePath = resolvedBackend === STORAGE_BACKENDS.SQLITE
+    ? (configuredSqlitePath ?? (resolvedDbPath === null ? ':memory:' : resolve(dirname(resolvedDbPath), 'xunwei.sqlite')))
+    : configuredSqlitePath;
 
-  // 服务启动先独占获取数据目录锁，再加载数据与监听，杜绝双实例同库或恢复期并发启动。
-  let lockHandle = null;
-  if (resolvedLockPath) {
-    lockHandle = acquireExclusiveLock(resolvedLockPath, {
-      owner: 'server',
-      meta: { dbPath: lockSourcePath, backend: resolvedBackend },
-      now,
-      timeoutMs: 0,
-      onConflictMessage: existing => (
-        existing.owner === 'restore'
-          ? `检测到数据恢复任务正在执行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝启动服务，请等待恢复完成后再启动！`
-          : `检测到同一数据文件已有存活服务实例在运行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝重复启动！`
-      ),
-    });
-  }
-
+  // 统一业务排他锁：先按锁路径字典序独占获取所有涉及目录的 server.lock，
+  // 取锁后再读取持久化切流状态清单并校验配置一致性与回滚闸门（彻底消除锁前竞态窗口）。
+  const lockHandles = new Map();
   let sqliteDb = null;
   let sqliteService = null;
 
@@ -201,11 +176,51 @@ export function createDemoServer({
       try { sqliteDb.close(); } catch { /* ignore */ }
       sqliteDb = null;
     }
-    if (lockHandle) {
-      lockHandle.release();
+    for (const handle of [...lockHandles.values()].reverse()) {
+      handle.release();
+    }
+    lockHandles.clear();
+  }
+
+  function acquireDirLock(targetFilePath) {
+    if (!targetFilePath || targetFilePath === ':memory:') return null;
+    const lockFilePath = deriveServerLockPath(targetFilePath);
+    if (lockHandles.has(lockFilePath)) return lockHandles.get(lockFilePath);
+    const handle = acquireExclusiveLock(lockFilePath, {
+      owner: 'server',
+      meta: { dbPath: targetFilePath, backend: resolvedBackend },
+      now,
+      timeoutMs: 0,
+      onConflictMessage: existing => (
+        existing.owner === 'restore'
+          ? `检测到数据恢复任务正在执行（锁文件 ${lockFilePath}，PID=${existing.pid}），拒绝启动服务，请等待恢复完成后再启动！`
+          : `检测到同一数据文件已有存活服务实例在运行（锁文件 ${lockFilePath}，PID=${existing.pid}），拒绝重复启动！`
+      ),
+    });
+    lockHandles.set(lockFilePath, handle);
+    return handle;
+  }
+
+  const initialLockTargets = new Map();
+  if (resolvedDbPath) {
+    initialLockTargets.set(deriveServerLockPath(resolvedDbPath), resolvedDbPath);
+  }
+  if (resolvedSqlitePath && resolvedSqlitePath !== ':memory:') {
+    const sqLock = deriveServerLockPath(resolvedSqlitePath);
+    if (!initialLockTargets.has(sqLock)) {
+      initialLockTargets.set(sqLock, resolvedSqlitePath);
     }
   }
-  if (lockHandle) {
+  try {
+    for (const lockFilePath of [...initialLockTargets.keys()].sort()) {
+      acquireDirLock(initialLockTargets.get(lockFilePath));
+    }
+  } catch (err) {
+    cleanupResources();
+    throw err;
+  }
+
+  if (lockHandles.size > 0) {
     process.on('exit', cleanupResources);
   }
 
@@ -215,7 +230,226 @@ export function createDemoServer({
   let state = null;
   let auth;
   let audit;
+  let storageId = null;
+  let manifestTargets = [];
+  let storageManifestState = null;
+
+  function persistStorageManifest(patch = {}) {
+    if (manifestTargets.length === 0 || !storageManifestState) return;
+    const nextWriteCount = Number.isSafeInteger(patch.businessWriteCount)
+      ? Math.max(storageManifestState.businessWriteCount, patch.businessWriteCount)
+      : storageManifestState.businessWriteCount;
+    storageManifestState = {
+      ...storageManifestState,
+      ...patch,
+      businessWriteCount: nextWriteCount,
+      cutoverLocked: Boolean(storageManifestState.cutoverLocked || patch.cutoverLocked || nextWriteCount > 0),
+      updatedAt: patch.updatedAt || now().toISOString(),
+    };
+    for (const target of manifestTargets) {
+      writeStorageManifest(target, storageManifestState);
+    }
+  }
+
   try {
+    // 1) 在持有统一排他锁的前提下，读取 JSON/SQLite 目录的持久化存储身份与切流状态清单
+    const dbManifestPath = resolvedDbPath ? deriveStorageStatePath(resolvedDbPath) : null;
+    const dbManifest = dbManifestPath ? readStorageManifest(dbManifestPath) : null;
+    if (dbManifest?.sqlitePath) {
+      acquireDirLock(dbManifest.sqlitePath);
+    }
+
+    const sqliteManifestPath = resolvedSqlitePath && resolvedSqlitePath !== ':memory:'
+      ? deriveStorageStatePath(resolvedSqlitePath)
+      : null;
+    const sqliteManifest = sqliteManifestPath && sqliteManifestPath !== dbManifestPath
+      ? readStorageManifest(sqliteManifestPath)
+      : null;
+    if (sqliteManifest?.jsonPath) {
+      acquireDirLock(sqliteManifest.jsonPath);
+    }
+    if (sqliteManifest?.sqlitePath) {
+      acquireDirLock(sqliteManifest.sqlitePath);
+    }
+
+    const boundSqliteManifestPath = dbManifest?.sqlitePath
+      ? deriveStorageStatePath(dbManifest.sqlitePath)
+      : null;
+    const boundSqliteManifest = boundSqliteManifestPath &&
+      boundSqliteManifestPath !== dbManifestPath &&
+      boundSqliteManifestPath !== sqliteManifestPath
+      ? readStorageManifest(boundSqliteManifestPath)
+      : null;
+
+    // 2) 配置一致性校验（任何路径/存储身份不一致一律默认拒绝，防止异路径绕过回滚闸门或脑裂）
+    if (dbManifest) {
+      if (dbManifest.jsonPath !== null && resolvedDbPath !== dbManifest.jsonPath) {
+        throw new StorageConfigError(
+          `数据目录已绑定 JSON 路径 ${dbManifest.jsonPath}，与当前配置 ${resolvedDbPath ?? '<none>'} 不一致，默认拒绝启动`,
+          { expectedJsonPath: dbManifest.jsonPath, actualJsonPath: resolvedDbPath, storageId: dbManifest.storageId }
+        );
+      }
+      if (dbManifest.sqlitePath !== null) {
+        if (resolvedBackend === STORAGE_BACKENDS.SQLITE && resolvedSqlitePath !== dbManifest.sqlitePath) {
+          throw new StorageConfigError(
+            `数据目录已绑定 SQLite 路径 ${dbManifest.sqlitePath}，与当前配置 ${resolvedSqlitePath ?? '<none>'} 不一致，默认拒绝启动`,
+            { expectedSqlitePath: dbManifest.sqlitePath, actualSqlitePath: resolvedSqlitePath, storageId: dbManifest.storageId }
+          );
+        }
+        if (resolvedBackend === STORAGE_BACKENDS.JSON && configuredSqlitePath && configuredSqlitePath !== dbManifest.sqlitePath) {
+          throw new StorageConfigError(
+            `数据目录已绑定 SQLite 路径 ${dbManifest.sqlitePath}，与当前配置 ${configuredSqlitePath} 不一致，默认拒绝启动`,
+            { expectedSqlitePath: dbManifest.sqlitePath, actualSqlitePath: configuredSqlitePath, storageId: dbManifest.storageId }
+          );
+        }
+      }
+    }
+
+    if (sqliteManifest) {
+      if (sqliteManifest.sqlitePath !== null && resolvedSqlitePath && resolvedSqlitePath !== ':memory:' && sqliteManifest.sqlitePath !== resolvedSqlitePath) {
+        throw new StorageConfigError(
+          `SQLite 目录已绑定数据库路径 ${sqliteManifest.sqlitePath}，与当前配置 ${resolvedSqlitePath} 不一致，默认拒绝启动`,
+          { expectedSqlitePath: sqliteManifest.sqlitePath, actualSqlitePath: resolvedSqlitePath, storageId: sqliteManifest.storageId }
+        );
+      }
+      if (sqliteManifest.jsonPath !== null && resolvedDbPath !== sqliteManifest.jsonPath) {
+        throw new StorageConfigError(
+          `SQLite 目录已绑定 JSON 数据路径 ${sqliteManifest.jsonPath}，与当前配置 ${resolvedDbPath ?? '<none>'} 不一致，默认拒绝启动`,
+          { expectedJsonPath: sqliteManifest.jsonPath, actualJsonPath: resolvedDbPath, storageId: sqliteManifest.storageId }
+        );
+      }
+      if (dbManifest && dbManifest.storageId !== sqliteManifest.storageId) {
+        throw new StorageConfigError(
+          `JSON 目录与 SQLite 目录存储身份 storageId 不一致（${dbManifest.storageId} !== ${sqliteManifest.storageId}），默认拒绝启动`,
+          { jsonStorageId: dbManifest.storageId, sqliteStorageId: sqliteManifest.storageId }
+        );
+      }
+    }
+
+    if (boundSqliteManifest && dbManifest && boundSqliteManifest.storageId !== dbManifest.storageId) {
+      throw new StorageConfigError(
+        `数据目录与已绑定 SQLite 目录的 storageId 不一致（${dbManifest.storageId} !== ${boundSqliteManifest.storageId}），默认拒绝启动`,
+        { jsonStorageId: dbManifest.storageId, sqliteStorageId: boundSqliteManifest.storageId }
+      );
+    }
+
+    // JSON 模式下自动关联清单绑定的 SQLite 路径或同目录默认 xunwei.sqlite，并防止通过异路径空库绕过同目录已写入库
+    const siblingSqlite = resolvedDbPath ? resolve(dirname(resolvedDbPath), 'xunwei.sqlite') : null;
+    if (resolvedBackend === STORAGE_BACKENDS.JSON) {
+      if (!resolvedSqlitePath && dbManifest?.sqlitePath) {
+        resolvedSqlitePath = dbManifest.sqlitePath;
+      } else if (!resolvedSqlitePath && siblingSqlite && existsSync(siblingSqlite)) {
+        resolvedSqlitePath = siblingSqlite;
+      }
+    }
+
+    if (siblingSqlite && resolvedSqlitePath && resolvedSqlitePath !== ':memory:' && siblingSqlite !== resolvedSqlitePath && existsSync(siblingSqlite)) {
+      const siblingGate = inspectRollbackGate(siblingSqlite);
+      const knownStorageId = dbManifest?.storageId || sqliteManifest?.storageId || null;
+      if (
+        siblingGate.locked ||
+        (siblingGate.boundJsonPath && siblingGate.boundJsonPath === resolvedDbPath) ||
+        (knownStorageId && siblingGate.storageId && siblingGate.storageId !== knownStorageId)
+      ) {
+        throw new StorageConfigError(
+          `同目录已存在关联或已写入的 SQLite 数据库 ${siblingSqlite}，与当前配置路径 ${resolvedSqlitePath} 不一致，默认拒绝启动`,
+          { siblingSqlitePath: siblingSqlite, configuredSqlitePath: resolvedSqlitePath }
+        );
+      }
+    }
+
+    // 3) 检查目标 SQLite 元数据与清单一致性
+    const sqliteGate = resolvedSqlitePath && resolvedSqlitePath !== ':memory:'
+      ? inspectRollbackGate(resolvedSqlitePath)
+      : null;
+
+    if (sqliteGate && sqliteGate.exists) {
+      if (sqliteGate.storageId) {
+        if (dbManifest && dbManifest.storageId !== sqliteGate.storageId) {
+          throw new StorageConfigError(
+            `SQLite 数据库存储身份 storageId（${sqliteGate.storageId}）与 JSON 目录状态（${dbManifest.storageId}）不一致，默认拒绝启动`,
+            { dbStorageId: sqliteGate.storageId, manifestStorageId: dbManifest.storageId }
+          );
+        }
+        if (sqliteManifest && sqliteManifest.storageId !== sqliteGate.storageId) {
+          throw new StorageConfigError(
+            `SQLite 数据库存储身份 storageId（${sqliteGate.storageId}）与目录状态（${sqliteManifest.storageId}）不一致，默认拒绝启动`,
+            { dbStorageId: sqliteGate.storageId, manifestStorageId: sqliteManifest.storageId }
+          );
+        }
+      }
+      if (sqliteGate.boundJsonPath !== null && resolvedDbPath !== sqliteGate.boundJsonPath) {
+        throw new StorageConfigError(
+          `SQLite 数据库已绑定 JSON 数据路径 ${sqliteGate.boundJsonPath}，与当前配置 ${resolvedDbPath ?? '<none>'} 不一致，默认拒绝启动`,
+          { expectedJsonPath: sqliteGate.boundJsonPath, actualJsonPath: resolvedDbPath }
+        );
+      }
+      if (sqliteGate.boundSqlitePath !== null && resolvedSqlitePath !== sqliteGate.boundSqlitePath) {
+        throw new StorageConfigError(
+          `SQLite 数据库已绑定路径 ${sqliteGate.boundSqlitePath}，与当前路径 ${resolvedSqlitePath} 不一致，默认拒绝启动`,
+          { expectedSqlitePath: sqliteGate.boundSqlitePath, actualSqlitePath: resolvedSqlitePath }
+        );
+      }
+    }
+
+    const manifests = [dbManifest, sqliteManifest, boundSqliteManifest].filter(Boolean);
+    storageId = manifests[0]?.storageId || sqliteGate?.storageId || randomUUID();
+    const mergedBusinessWriteCount = Math.max(
+      sqliteGate?.businessWriteCount || 0,
+      ...manifests.map(m => m.businessWriteCount || 0)
+    );
+    const mergedCutoverLocked = Boolean(
+      sqliteGate?.locked ||
+      manifests.some(m => m.cutoverLocked) ||
+      mergedBusinessWriteCount > 0
+    );
+    const mergedLastWriteAt =
+      sqliteGate?.lastBusinessWriteAt ||
+      manifests.find(m => m.lastBusinessWriteAt)?.lastBusinessWriteAt ||
+      null;
+    const mergedLastWriteAction =
+      sqliteGate?.lastBusinessWriteAction ||
+      manifests.find(m => m.lastBusinessWriteAction)?.lastBusinessWriteAction ||
+      null;
+
+    // 4) 持锁状态下执行 JSON 回滚闸门判定：SQLite 已产生业务写入后，无论同路径还是异路径，默认拒绝回退至 JSON
+    if (resolvedBackend === STORAGE_BACKENDS.JSON && mergedCutoverLocked) {
+      assertJsonRollbackAllowed(resolvedSqlitePath, env, {
+        precomputedGate: {
+          exists: Boolean(sqliteGate?.exists),
+          locked: true,
+          rollbackAllowed: false,
+          storageId,
+          boundJsonPath: resolvedDbPath,
+          boundSqlitePath: resolvedSqlitePath,
+          businessWriteCount: mergedBusinessWriteCount,
+          lastBusinessWriteAt: mergedLastWriteAt,
+          lastBusinessWriteAction: mergedLastWriteAction,
+          sqlitePath: resolvedSqlitePath,
+          reason: sqliteGate?.locked
+            ? sqliteGate.reason
+            : `持久化存储状态（storageId=${storageId}）已锁定 SQLite 业务写入（共 ${mergedBusinessWriteCount} 次，目标库：${resolvedSqlitePath || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`,
+        },
+      });
+    }
+
+    manifestTargets = [...new Set([
+      resolvedDbPath ? deriveStorageStatePath(resolvedDbPath) : null,
+      resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? deriveStorageStatePath(resolvedSqlitePath) : null,
+    ].filter(Boolean))];
+    storageManifestState = {
+      schema: 1,
+      storageId,
+      activeBackend: resolvedBackend,
+      jsonPath: resolvedDbPath,
+      sqlitePath: resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null,
+      cutoverLocked: mergedCutoverLocked,
+      businessWriteCount: mergedBusinessWriteCount,
+      lastBusinessWriteAt: mergedLastWriteAt,
+      lastBusinessWriteAction: mergedLastWriteAction,
+      updatedAt: now().toISOString(),
+    };
+
     activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
     ({ stores, products } = activeCatalog);
 
@@ -226,12 +460,29 @@ export function createDemoServer({
         catalog: activeCatalog,
         now,
         seed,
+        storageBinding: {
+          storageId,
+          jsonPath: resolvedDbPath,
+          sqlitePath: resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null,
+        },
+        onBusinessWrite: meta => {
+          persistStorageManifest({
+            activeBackend: STORAGE_BACKENDS.SQLITE,
+            cutoverLocked: true,
+            businessWriteCount: meta.businessWriteCount,
+            lastBusinessWriteAt: meta.lastBusinessWriteAt,
+            lastBusinessWriteAction: meta.lastBusinessWriteAction,
+          });
+        },
       });
     } else {
       state = load(resolvedDbPath, now(), activeCatalog);
     }
 
     auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
+    const lockSourcePath = resolvedBackend === STORAGE_BACKENDS.SQLITE
+      ? (resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null)
+      : resolvedDbPath;
     const defaultAuditDirPath = lockSourcePath
       ? resolve(dirname(lockSourcePath), 'audit.log')
       : (resolvedDbPath ? resolve(dirname(resolvedDbPath), 'audit.log') : null);
@@ -239,6 +490,9 @@ export function createDemoServer({
       ? auditLogPath
       : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : defaultAuditDirPath);
     audit = createAuditLogger({ filePath: resolvedAuditPath, now });
+
+    // 数据与认证初始化全部通过后再落盘持久化存储身份与切流状态，避免损坏启动残留脏清单
+    persistStorageManifest({ activeBackend: resolvedBackend });
   } catch (err) {
     cleanupResources();
     throw err;
@@ -369,6 +623,7 @@ export function createDemoServer({
           const info = sqliteDb.getInfo();
           return json(res, {
             backend: resolvedBackend,
+            storageId,
             inMemory: info.inMemory,
             sqliteVersion: info.sqliteVersion,
             pragmas: info.pragmas,
@@ -379,6 +634,7 @@ export function createDemoServer({
         }
         return json(res, {
           backend: resolvedBackend,
+          storageId,
           inMemory: resolvedDbPath === null,
           sqliteVersion: null,
           pragmas: null,
@@ -800,6 +1056,7 @@ export function createDemoServer({
   });
 
   server.storageBackend = resolvedBackend;
+  server.storageId = storageId;
   server.sqliteService = sqliteService;
 
   server.on('error', () => {

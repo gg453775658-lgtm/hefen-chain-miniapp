@@ -611,6 +611,8 @@ export function createSqliteStoreService({
   now = () => new Date(),
   seed = true,
   orgId = DEFAULT_ORG_ID,
+  storageBinding = null,
+  onBusinessWrite = null,
 } = {}) {
   if (!db) {
     throw new TypeError('createSqliteStoreService 需要有效的数据库连接对象');
@@ -618,7 +620,8 @@ export function createSqliteStoreService({
 
   const migrationResult = runMigrations(db, { now });
 
-  // 初始化基础主数据（组织/门店/商品/原料/配方/初始余额/钱包）及可选演示种子数据
+  // 初始化基础主数据（组织/门店/商品/原料/配方/初始余额/钱包）、持久化存储身份绑定及可选演示种子数据
+  let lastNotifiedWriteCount = 0;
   withTransaction(db, tx => {
     const catRepo = createCatalogRepository(tx);
     const invRepo = createInventoryRepository(tx);
@@ -630,6 +633,28 @@ export function createSqliteStoreService({
       payRepo.ensureStoreWalletSeeded(orgId, store.id, now());
     }
 
+    if (storageBinding && typeof storageBinding === 'object') {
+      const meta = catRepo.getOrganizationMetadata(orgId);
+      const patch = {};
+      if (storageBinding.storageId && !meta.storageId) {
+        patch.storageId = storageBinding.storageId;
+      }
+      if (storageBinding.jsonPath !== undefined && storageBinding.jsonPath !== null && !meta.boundJsonPath) {
+        patch.boundJsonPath = storageBinding.jsonPath;
+      }
+      if (
+        storageBinding.sqlitePath !== undefined &&
+        storageBinding.sqlitePath !== null &&
+        storageBinding.sqlitePath !== ':memory:' &&
+        !meta.boundSqlitePath
+      ) {
+        patch.boundSqlitePath = storageBinding.sqlitePath;
+      }
+      if (Object.keys(patch).length > 0) {
+        catRepo.updateOrganizationMetadata(orgId, patch, now());
+      }
+    }
+
     if (seed) {
       const orderCount = Number(tx.get('SELECT COUNT(*) AS cnt FROM orders')?.cnt ?? 0);
       const poCount = Number(tx.get('SELECT COUNT(*) AS cnt FROM purchase_orders')?.cnt ?? 0);
@@ -639,7 +664,31 @@ export function createSqliteStoreService({
         catRepo.updateOrganizationMetadata(orgId, { seededDemoData: true }, now());
       }
     }
+
+    const finalMeta = catRepo.getOrganizationMetadata(orgId);
+    lastNotifiedWriteCount = Number.isSafeInteger(finalMeta.businessWriteCount) ? finalMeta.businessWriteCount : 0;
   });
+
+  function syncBusinessWriteIfNeeded() {
+    if (typeof onBusinessWrite !== 'function') return;
+    const meta = createCatalogRepository(db).getOrganizationMetadata(orgId);
+    const count = Number.isSafeInteger(meta.businessWriteCount) ? meta.businessWriteCount : 0;
+    if (count > lastNotifiedWriteCount) {
+      lastNotifiedWriteCount = count;
+      onBusinessWrite({
+        storageId: meta.storageId || storageBinding?.storageId || null,
+        businessWriteCount: count,
+        lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
+        lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
+      });
+    }
+  }
+
+  function runServiceTx(fn) {
+    const out = withTransaction(db, fn);
+    syncBusinessWriteIfNeeded();
+    return out;
+  }
 
   function seedInitialDemoRecords(tx, organizationId, activeCatalog, clock) {
     const ordersRepo = createOrdersRepository(tx);
@@ -651,94 +700,105 @@ export function createSqliteStoreService({
 
     for (const [i, store] of (activeCatalog.stores || []).entries()) {
       const preferredProductId = i ? 'tomato-pho' : 'beef-pho';
-      const product = activeCatalog.products.find(p => p.id === preferredProductId) || activeCatalog.products[i % activeCatalog.products.length];
-      const size = product.sizes.find(s => s.id === 'regular') || product.sizes[0];
-      const toppingIds = product.toppings.some(t => t.id === 'egg') ? ['egg'] : [];
-      const qty = i ? 3 : 2;
-      const items = validateRetailItems([{ productId: product.id, sizeId: size.id, toppingIds, qty }], activeCatalog);
-      const totalFen = safeSum(items.map(x => x.totalFen), '种子订单总金额');
-      const orderNo = `HF${yesterday.slice(2).replaceAll('-', '')}-${String(i + 1).padStart(4, '0')}`;
-      const pickupNo = 'A001';
-      const orderId = randomUUID();
+      const positiveProduct = p => p.priceFen > 0 || (p.sizes || []).some(s => s.priceFen > 0);
+      const product = activeCatalog.products.find(p => p.id === preferredProductId && positiveProduct(p))
+        || activeCatalog.products.find(positiveProduct)
+        || null;
+      if (product) {
+        const size = product.sizes.find(s => s.id === 'regular' && (product.priceFen + s.priceFen) > 0)
+          || product.sizes.find(s => (product.priceFen + s.priceFen) > 0)
+          || product.sizes[0];
+        const toppingIds = product.toppings.some(t => t.id === 'egg') ? ['egg'] : [];
+        const qty = i ? 3 : 2;
+        const items = validateRetailItems([{ productId: product.id, sizeId: size.id, toppingIds, qty }], activeCatalog);
+        const totalFen = safeSum(items.map(x => x.totalFen), '种子订单总金额');
+        const orderNo = `HF${yesterday.slice(2).replaceAll('-', '')}-${String(i + 1).padStart(4, '0')}`;
+        const pickupNo = 'A001';
+        const orderId = randomUUID();
 
-      const created = ordersRepo.createOrderWithItems({
-        id: orderId,
-        organizationId,
-        storeId: store.id,
-        orderNo,
-        businessDate: yesterday,
-        pickupNo,
-        channel: 'mini',
-        diningMode: 'takeaway',
-        status: 'completed',
-        paymentStatus: 'paid',
-        subtotalFen: totalFen,
-        discountFen: 0,
-        totalFen,
-        paidFen: totalFen,
-        refundedFen: 0,
-        isSimulated: true,
-        paidAt: seedIso,
-        completedAt: seedIso,
-        ext: {
-          clientId: 'demo-seed-' + store.id,
-          requestId: 'demo-seed-order-' + store.id,
-          diningType: 'pickup',
-          tableNo: null,
-          note: '',
-          paidBusinessDate: yesterday,
-          seed: true,
-        },
-        items: items.map((item, idx) => ({
-          lineNo: idx + 1,
-          productId: item.productId,
-          variantId: `${item.productId}:size:${item.sizeId}`,
-          productNameSnapshot: item.name,
-          variantNameSnapshot: item.sizeName,
-          unitPriceFen: item.unitFen,
-          qty: item.qty,
-          lineTotalFen: item.totalFen,
-          optionsSnapshot: {
-            sizeId: item.sizeId,
-            sizeName: item.sizeName,
-            toppingIds: item.toppingIds,
-            toppingNames: item.toppingNames,
-          },
-        })),
-      }, seedAt);
-
-      payRepo.recordRetailPayment(organizationId, store.id, created, seedAt);
-
-      if (i === 0) {
-        const supply = activeCatalog.supplies.find(s => s.id === 'rice-pho') || activeCatalog.supplies[0];
-        const poItems = validateSupplyItems([{ productId: supply.id, qty: Math.max(2, supply.minimum) }], activeCatalog);
-        const poTotalFen = safeSum(poItems.map(x => x.totalFen), '种子采购总金额');
-        const quote = supplyQuote(store.id, seedAt, activeCatalog);
-        const po = procRepo.createPurchaseOrder({
+        const created = ordersRepo.createOrderWithItems({
+          id: orderId,
           organizationId,
           storeId: store.id,
+          orderNo,
           businessDate: yesterday,
-          deliveryDate: quote.deliveryDate,
-          approvalStatus: 'pending',
-          paymentStatus: 'unpaid',
-          deliveryStatus: 'await_pay',
-          totalFen: poTotalFen,
-          items: poItems,
-          snapshot: {
-            requestId: 'demo-seed-procurement',
-            ...quote,
-            deliveryAddress: store.address,
-            apiDeliveryStatus: 'await_pay',
-            events: [{ type: 'placed', at: seedIso, nodeId: null, note: '' }],
+          pickupNo,
+          channel: 'mini',
+          diningMode: 'takeaway',
+          status: 'completed',
+          paymentStatus: 'paid',
+          subtotalFen: totalFen,
+          discountFen: 0,
+          totalFen,
+          paidFen: totalFen,
+          refundedFen: 0,
+          isSimulated: true,
+          paidAt: seedIso,
+          completedAt: seedIso,
+          ext: {
+            clientId: 'demo-seed-' + store.id,
+            requestId: 'demo-seed-order-' + store.id,
+            diningType: 'pickup',
+            tableNo: null,
+            note: '',
+            paidBusinessDate: yesterday,
             seed: true,
           },
+          items: items.map((item, idx) => ({
+            lineNo: idx + 1,
+            productId: item.productId,
+            variantId: `${item.productId}:size:${item.sizeId}`,
+            productNameSnapshot: item.name,
+            variantNameSnapshot: item.sizeName,
+            unitPriceFen: item.unitFen,
+            qty: item.qty,
+            lineTotalFen: item.totalFen,
+            optionsSnapshot: {
+              sizeId: item.sizeId,
+              sizeName: item.sizeName,
+              toppingIds: item.toppingIds,
+              toppingNames: item.toppingNames,
+            },
+          })),
         }, seedAt);
-        procRepo.ensureShipment(po.id, store.id, po.poNo, 'initial', {
-          status: 'scheduled',
-          plannedStart: quote.plannedStart,
-          plannedEnd: quote.plannedEnd,
-          routeSnapshot: quote.nodes,
-        }, seedAt);
+
+        payRepo.recordRetailPayment(organizationId, store.id, created, seedAt);
+      }
+
+      if (i === 0) {
+        const supply = activeCatalog.supplies.find(s => s.id === 'rice-pho' && s.priceFen > 0)
+          || activeCatalog.supplies.find(s => s.priceFen > 0)
+          || null;
+        if (supply) {
+          const poItems = validateSupplyItems([{ productId: supply.id, qty: Math.max(2, supply.minimum) }], activeCatalog);
+          const poTotalFen = safeSum(poItems.map(x => x.totalFen), '种子采购总金额');
+          const quote = supplyQuote(store.id, seedAt, activeCatalog);
+          const po = procRepo.createPurchaseOrder({
+            organizationId,
+            storeId: store.id,
+            businessDate: yesterday,
+            deliveryDate: quote.deliveryDate,
+            approvalStatus: 'pending',
+            paymentStatus: 'unpaid',
+            deliveryStatus: 'await_pay',
+            totalFen: poTotalFen,
+            items: poItems,
+            snapshot: {
+              requestId: 'demo-seed-procurement',
+              ...quote,
+              deliveryAddress: store.address,
+              apiDeliveryStatus: 'await_pay',
+              events: [{ type: 'placed', at: seedIso, nodeId: null, note: '' }],
+              seed: true,
+            },
+          }, seedAt);
+          procRepo.ensureShipment(po.id, store.id, po.poNo, 'initial', {
+            status: 'scheduled',
+            plannedStart: quote.plannedStart,
+            plannedEnd: quote.plannedEnd,
+            routeSnapshot: quote.nodes,
+          }, seedAt);
+        }
       }
     }
   }
@@ -847,6 +907,9 @@ export function createSqliteStoreService({
       return {
         locked,
         rollbackAllowed: !locked,
+        storageId: meta.storageId || storageBinding?.storageId || null,
+        boundJsonPath: meta.boundJsonPath ?? storageBinding?.jsonPath ?? null,
+        boundSqlitePath: meta.boundSqlitePath ?? storageBinding?.sqlitePath ?? null,
         businessWriteCount,
         lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
         lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
@@ -977,13 +1040,14 @@ export function createSqliteStoreService({
       const items = validateRetailItems(body.items, catalog);
       const noteText = shortText(note, 120);
       const totalFen = safeSum(items.map(i => i.totalFen), '订单总金额');
+      requireThat(totalFen > 0, '本阶段不支持零金额订单，订单总金额必须大于 0 分', 400, 'ZERO_AMOUNT_NOT_ALLOWED');
       requireThat(totalFen <= MAX_ORDER_TOTAL_FEN, '订单总金额超出安全上限', 400);
 
       const explicitKey = normalizeOptionalKey(idempotencyKey);
       const day = bizDate(clock);
       const expiresAtIso = new Date(clock.getTime() + HOLD_MS).toISOString();
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const auditRepo = createAuditRepository(tx);
         const catRepo = createCatalogRepository(tx);
         const ordersRepo = createOrdersRepository(tx);
@@ -1011,8 +1075,6 @@ export function createSqliteStoreService({
         };
 
         const executed = idemRepo.executeInTransaction(idemInput, innerTx => {
-          expireTimedOutOrdersOnTx(innerTx, clock, { storeId });
-
           // 若显式幂等键不同但 (clientId, requestId) 已被既有订单占用，按 JSON 兼容契约复核同参重放/异参 409
           const existingByReq = innerTx.get(
             `SELECT id FROM orders
@@ -1035,6 +1097,8 @@ export function createSqliteStoreService({
             );
             return { responseStatus: 200, responseBody: existingApi };
           }
+
+          expireTimedOutOrdersOnTx(innerTx, clock, { storeId });
 
           const validProductIds = new Set(catalog.products.map(p => p.id));
           const ops = catRepo.getStoreOps(storeId, validProductIds);
@@ -1124,6 +1188,11 @@ export function createSqliteStoreService({
           return { responseStatus: 200, responseBody: apiOrder };
         }, clock);
 
+        // 未传显式幂等键的旧客户端重放下单：不重复写入，返回订单当前最新持久化状态（如 paid / refunded）
+        if (!explicitKey && executed.replayed && executed.responseBody?.id) {
+          const latest = ordersRepo.getOrderById(executed.responseBody.id);
+          if (latest) return toApiOrder(latest);
+        }
         return executed.responseBody;
       });
     },
@@ -1153,7 +1222,7 @@ export function createSqliteStoreService({
         });
       }
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const ordersRepo = createOrdersRepository(tx);
         const invRepo = createInventoryRepository(tx);
         const payRepo = createPaymentsRepository(tx);
@@ -1272,7 +1341,7 @@ export function createSqliteStoreService({
       requireThat(who.role === 'hq' || who.role === 'store', '无权操作门店订单', 403);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const ordersRepo = createOrdersRepository(tx);
         const invRepo = createInventoryRepository(tx);
         const payRepo = createPaymentsRepository(tx);
@@ -1461,7 +1530,7 @@ export function createSqliteStoreService({
 
     changeOrderStatus(who, orderId, body = {}, clock = now(), { session = null } = {}) {
       requireThat(who.role === 'hq' || who.role === 'store', '无权操作门店订单', 403);
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const ordersRepo = createOrdersRepository(tx);
         const auditRepo = createAuditRepository(tx);
         const catRepo = createCatalogRepository(tx);
@@ -1515,7 +1584,7 @@ export function createSqliteStoreService({
       storeById(who.storeId, catalog);
       requireThat(body && typeof body.isOpen === 'boolean', '请选择有效的营业状态（营业中或已打烊）', 400);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const catRepo = createCatalogRepository(tx);
         const auditRepo = createAuditRepository(tx);
         const validProductIds = new Set(catalog.products.map(p => p.id));
@@ -1552,7 +1621,7 @@ export function createSqliteStoreService({
       const product = catalog.products.find(p => p.id === body.productId);
       requireThat(product, '商品不存在或已下架', 404);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const catRepo = createCatalogRepository(tx);
         const auditRepo = createAuditRepository(tx);
         const nextOps = catRepo.setProductSoldOut(who.storeId, product.id, body.soldOut, who.username, clock, orgId);
@@ -1583,10 +1652,11 @@ export function createSqliteStoreService({
       requireThat(validId(body.requestId), '请求编号无效', 400);
       const items = validateSupplyItems(body.items, catalog);
       const totalFen = safeSum(items.map(i => i.totalFen), '采购单总金额');
+      requireThat(totalFen > 0, '本阶段不支持零金额采购单，采购单总金额必须大于 0 分', 400, 'ZERO_AMOUNT_NOT_ALLOWED');
       requireThat(totalFen <= MAX_ORDER_TOTAL_FEN, '采购单总金额超出安全上限', 400);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
         const auditRepo = createAuditRepository(tx);
         const catRepo = createCatalogRepository(tx);
@@ -1667,6 +1737,11 @@ export function createSqliteStoreService({
           return { responseStatus: 200, responseBody: apiPo };
         }, clock);
 
+        // 未传显式幂等键的旧客户端重放采购创建：不重复写入，返回采购单当前最新状态（如已批准/已付款/已签收）
+        if (!explicitKey && executed.replayed && executed.responseBody?.id) {
+          const latest = procRepo.getById(executed.responseBody.id, storeId);
+          if (latest) return toApiPurchaseOrder(latest, clock, catalog);
+        }
         return executed.responseBody;
       });
     },
@@ -1677,7 +1752,7 @@ export function createSqliteStoreService({
       requireThat(action === 'approve' || action === 'reject', '审批操作仅支持批准（approve）或驳回（reject）', 400);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
         const auditRepo = createAuditRepository(tx);
         const catRepo = createCatalogRepository(tx);
@@ -1803,7 +1878,7 @@ export function createSqliteStoreService({
       const method = action === 'wallet' ? 'wallet' : 'qr';
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
         const payRepo = createPaymentsRepository(tx);
         const auditRepo = createAuditRepository(tx);
@@ -1941,7 +2016,7 @@ export function createSqliteStoreService({
       const note = shortText(body.note ?? '', 120);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
         const payRepo = createPaymentsRepository(tx);
         const auditRepo = createAuditRepository(tx);
@@ -2027,7 +2102,7 @@ export function createSqliteStoreService({
       requireThat(who.role === 'hq', '仅供已登录总部账号操作', 403);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
         const payRepo = createPaymentsRepository(tx);
         const auditRepo = createAuditRepository(tx);
@@ -2077,7 +2152,7 @@ export function createSqliteStoreService({
       const note = shortText(body?.note ?? '', 120);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      const apiResult = withTransaction(db, tx => {
+      const apiResult = runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
         const payRepo = createPaymentsRepository(tx);
         const auditRepo = createAuditRepository(tx);
@@ -2278,7 +2353,7 @@ export function createSqliteStoreService({
       const note = shortText(body?.note ?? '', 120);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
         const invRepo = createInventoryRepository(tx);
         const auditRepo = createAuditRepository(tx);
@@ -2627,7 +2702,7 @@ export function createSqliteStoreService({
       requireThat(settleDate === day, '模拟结算只允许执行北京时间今日，历史日期仅供查看', 409);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const auditRepo = createAuditRepository(tx);
         const catRepo = createCatalogRepository(tx);
         const idemRepo = createIdempotencyRepository(tx);
@@ -2827,7 +2902,7 @@ export function createSqliteStoreService({
         cta: shortText(body.cta, 16, false),
         active: body.active,
       };
-      return withTransaction(db, tx => {
+      return runServiceTx(tx => {
         const catRepo = createCatalogRepository(tx);
         const auditRepo = createAuditRepository(tx);
         const actorUserId = auditRepo.ensureActorUser(orgId, who, clock);

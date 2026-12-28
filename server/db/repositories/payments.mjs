@@ -93,48 +93,47 @@ export function createPaymentsRepository(db) {
     },
 
     recordRetailPayment(orgId, storeId, order, now = new Date(), { idempotencyKey = null } = {}) {
+      if (!Number.isSafeInteger(order.totalFen) || order.totalFen <= 0) {
+        throw new Fault('本阶段不支持零金额订单支付，订单总金额必须大于 0 分', 400, 'ZERO_AMOUNT_NOT_ALLOWED');
+      }
       const ts = nowIso(now);
       const day = bizDate(now);
       const intentId = randomUUID();
       const txId = randomUUID();
 
-      if (order.totalFen > 0) {
-        db.run(
-          `INSERT INTO payment_intents (
-            id, organization_id, store_id, order_id, purchase_order_id, biz_type, provider,
-            amount_fen, currency, status, is_simulated, idempotency_key, expires_at, metadata_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, NULL, 'retail_order', 'simulated', ?, 'CNY', 'succeeded', 1, ?, NULL, ?, ?, ?)`,
-          [intentId, orgId, storeId, order.id, order.totalFen, idempotencyKey, JSON.stringify({ orderNo: order.orderNo }), ts, ts]
-        );
-        db.run(
-          `INSERT INTO payment_transactions (
-            id, payment_intent_id, organization_id, store_id, provider, provider_tx_no,
-            amount_fen, status, is_simulated, business_date, paid_at, raw_receipt_json, created_at
-          ) VALUES (?, ?, ?, ?, 'simulated', ?, ?, 'succeeded', 1, ?, ?, ?, ?)`,
-          [txId, intentId, orgId, storeId, `SIM-PAY-${txId}`, order.totalFen, day, ts, JSON.stringify({ simulated: true, orderId: order.id }), ts]
-        );
-      }
+      db.run(
+        `INSERT INTO payment_intents (
+          id, organization_id, store_id, order_id, purchase_order_id, biz_type, provider,
+          amount_fen, currency, status, is_simulated, idempotency_key, expires_at, metadata_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, NULL, 'retail_order', 'simulated', ?, 'CNY', 'succeeded', 1, ?, NULL, ?, ?, ?)`,
+        [intentId, orgId, storeId, order.id, order.totalFen, idempotencyKey, JSON.stringify({ orderNo: order.orderNo }), ts, ts]
+      );
+      db.run(
+        `INSERT INTO payment_transactions (
+          id, payment_intent_id, organization_id, store_id, provider, provider_tx_no,
+          amount_fen, status, is_simulated, business_date, paid_at, raw_receipt_json, created_at
+        ) VALUES (?, ?, ?, ?, 'simulated', ?, ?, 'succeeded', 1, ?, ?, ?, ?)`,
+        [txId, intentId, orgId, storeId, `SIM-PAY-${txId}`, order.totalFen, day, ts, JSON.stringify({ simulated: true, orderId: order.id }), ts]
+      );
 
       const ledgerId = randomUUID();
-      if (order.totalFen > 0) {
-        db.run(
-          `INSERT INTO ledger_entries (
-            id, organization_id, store_id, account_type, source_type, source_id,
-            entry_type, line_no, amount_fen, business_date, is_simulated, description, snapshot_json, created_at
-          ) VALUES (?, ?, ?, 'retail_revenue', 'order', ?, 'credit', 1, ?, ?, 1, ?, ?, ?)`,
-          [
-            ledgerId,
-            orgId,
-            storeId,
-            order.id,
-            order.totalFen,
-            day,
-            `零售订单模拟收款 ${order.orderNo}`,
-            JSON.stringify({ orderId: order.id, orderNumber: order.orderNo, type: 'sale' }),
-            ts,
-          ]
-        );
-      }
+      db.run(
+        `INSERT INTO ledger_entries (
+          id, organization_id, store_id, account_type, source_type, source_id,
+          entry_type, line_no, amount_fen, business_date, is_simulated, description, snapshot_json, created_at
+        ) VALUES (?, ?, ?, 'retail_revenue', 'order', ?, 'credit', 1, ?, ?, 1, ?, ?, ?)`,
+        [
+          ledgerId,
+          orgId,
+          storeId,
+          order.id,
+          order.totalFen,
+          day,
+          `零售订单模拟收款 ${order.orderNo}`,
+          JSON.stringify({ orderId: order.id, orderNumber: order.orderNo, type: 'sale' }),
+          ts,
+        ]
+      );
 
       return { paymentIntentId: intentId, paymentTransactionId: txId, ledgerEntryId: ledgerId };
     },
@@ -205,6 +204,9 @@ export function createPaymentsRepository(db) {
     },
 
     createPurchaseQrIntent(orgId, storeId, po, now = new Date()) {
+      if (!Number.isSafeInteger(po.totalFen) || po.totalFen <= 0) {
+        throw new Fault('本阶段不支持零金额采购单支付，采购单总金额必须大于 0 分', 400, 'ZERO_AMOUNT_NOT_ALLOWED');
+      }
       const existing = db.get(
         `SELECT * FROM payment_intents
           WHERE purchase_order_id = ? AND store_id = ? AND biz_type = 'purchase_order' AND provider = 'simulated' AND status = 'created'
@@ -225,6 +227,9 @@ export function createPaymentsRepository(db) {
     },
 
     confirmPurchasePayment(orgId, storeId, po, { method, intentId = null }, now = new Date()) {
+      if (!Number.isSafeInteger(po.totalFen) || po.totalFen <= 0) {
+        throw new Fault('本阶段不支持零金额采购单支付，采购单总金额必须大于 0 分', 400, 'ZERO_AMOUNT_NOT_ALLOWED');
+      }
       const ts = nowIso(now);
       const day = bizDate(now);
       const provider = method === 'wallet' ? 'store_wallet' : 'simulated';
