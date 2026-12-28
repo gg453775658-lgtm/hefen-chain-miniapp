@@ -3,6 +3,8 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCatalog } from './catalog.mjs';
+import { validateDemoData } from './state-validate.mjs';
+import { acquireExclusiveLock, deriveServerLockPath } from './locks.mjs';
 import {
   Fault, requireThat, bizDate, storeById, seedState,
   createOrder, payOrder, refundOrder, changeStatus, settle,
@@ -20,6 +22,7 @@ import {
 } from './inventory.mjs';
 import { buildReportsView, exportReportCsv } from './reports.mjs';
 import { createAuth } from './auth.mjs';
+import { createAuditLogger, maskIdentifier } from './audit.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const defaultDb = resolve(root, '.data/demo.json');
@@ -47,8 +50,7 @@ function load(db, now, catalog) {
   let raw;
   try { raw = readFileSync(db, 'utf8'); }
   catch (error) { if (error.code === 'ENOENT') return seedState(now, catalog); throw error; }
-  const state = JSON.parse(raw);
-  if (state.schema !== 1) throw Error('Unsupported demo file schema');
+  const state = validateDemoData(raw, { catalog });
   // 升级兼容：将旧版未含配方字段的待付款占用迁移为完整占用，无法满足配方库存时直接失效以便重下单。
   migrateLegacyHolds(state, now, catalog);
   return state;
@@ -91,13 +93,67 @@ function publicLogistics(order) {
   };
 }
 
-export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog } = {}) {
-  const activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
-  const { stores, products } = activeCatalog;
-  let state = load(db, now(), activeCatalog);
-  const auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
+export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog, auditLogPath, lockPath } = {}) {
+  if (lockPath !== undefined) {
+    throw new Error('禁止自定义服务锁路径（lockPath），服务锁路径固定由数据文件路径推导');
+  }
+  if (env && Object.prototype.hasOwnProperty.call(env, 'SERVER_LOCK_PATH') && env.SERVER_LOCK_PATH !== undefined) {
+    throw new Error('禁止通过环境变量 SERVER_LOCK_PATH 自定义服务锁路径，服务锁路径固定由数据文件路径推导');
+  }
+  if (db !== null && (typeof db !== 'string' || db.trim() === '')) {
+    throw new Error('数据文件路径 db 无效');
+  }
 
-  return createServer(async (req, res) => {
+  const resolvedDbPath = typeof db === 'string' ? resolve(db) : null;
+  const resolvedLockPath = resolvedDbPath ? deriveServerLockPath(resolvedDbPath) : null;
+
+  // 服务启动先独占获取数据目录锁，再加载数据与监听，杜绝双实例同库或恢复期并发启动。
+  let lockHandle = null;
+  if (resolvedLockPath) {
+    lockHandle = acquireExclusiveLock(resolvedLockPath, {
+      owner: 'server',
+      meta: { dbPath: resolvedDbPath },
+      now,
+      timeoutMs: 0,
+      onConflictMessage: existing => (
+        existing.owner === 'restore'
+          ? `检测到数据恢复任务正在执行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝启动服务，请等待恢复完成后再启动！`
+          : `检测到同一数据文件已有存活服务实例在运行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝重复启动！`
+      ),
+    });
+  }
+
+  function releaseServerLock() {
+    process.off('exit', releaseServerLock);
+    if (lockHandle) {
+      lockHandle.release();
+    }
+  }
+  if (lockHandle) {
+    process.on('exit', releaseServerLock);
+  }
+
+  let activeCatalog;
+  let stores;
+  let products;
+  let state;
+  let auth;
+  let audit;
+  try {
+    activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
+    ({ stores, products } = activeCatalog);
+    state = load(resolvedDbPath, now(), activeCatalog);
+    auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
+    const resolvedAuditPath = auditLogPath !== undefined
+      ? auditLogPath
+      : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : (resolvedDbPath ? resolve(dirname(resolvedDbPath), 'audit.log') : null));
+    audit = createAuditLogger({ filePath: resolvedAuditPath, now });
+  } catch (err) {
+    releaseServerLock();
+    throw err;
+  }
+
+  const server = createServer(async (req, res) => {
     try {
       requireThat(isLoopbackIP(req.socket.remoteAddress), '仅允许在本机使用演示服务', 403);
       requireThat(/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host || ''), '仅接受本机地址', 403);
@@ -113,7 +169,13 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
 
       const clock = now(), day = bizDate(clock), method = req.method;
 
-      if (pathname === '/api/health' && method === 'GET') return json(res, { mode: 'simulation', businessDate: day });
+      if (pathname === '/api/health' && method === 'GET') {
+        return json(res, {
+          mode: 'simulation',
+          businessDate: day,
+          audit: audit.getHealth(),
+        });
+      }
       if (pathname === '/api/stores' && method === 'GET') return json(res, { stores });
       if (pathname === '/api/catalog' && method === 'GET') {
         const store = storeById(searchParams.get('storeId') || stores[0].id, activeCatalog);
@@ -125,20 +187,73 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         return json(res, { authenticated: true, ...session });
       }
       if (pathname === '/api/auth/logout' && method === 'POST') {
-        return json(res, auth.logout(req));
+        const session = auth.resolveSession(req);
+        const logoutResult = auth.logout(req);
+        audit.log({
+          session,
+          action: 'auth.logout',
+          target: session?.storeId ? `store:${session.storeId}` : (session ? `role:${session.role}` : 'session'),
+          detail: {
+            hadSession: Boolean(session),
+            role: session?.role || null,
+            storeId: session?.storeId || null,
+          },
+        });
+        return json(res, logoutResult);
       }
       if (method === 'POST' && ['/api/auth/login', '/api/auth/store/login', '/api/auth/hq/login', '/api/auth/logistics/login'].includes(pathname)) {
-        const body = await requestBody(req);
-        const role = pathname === '/api/auth/store/login'
+        const existingSession = auth.resolveSession(req);
+        const pathRole = pathname === '/api/auth/store/login'
           ? 'store'
           : pathname === '/api/auth/hq/login'
             ? 'hq'
             : pathname === '/api/auth/logistics/login'
               ? 'logistics'
-              : body.role;
-        return json(res, auth.login(role, body));
+              : null;
+        let role = pathRole;
+        let attemptedUsername = null;
+        let attemptedStoreId = null;
+        try {
+          const body = await requestBody(req);
+          role = pathRole ?? (typeof body.role === 'string' ? body.role.trim() : null);
+          attemptedUsername = typeof body.username === 'string' && body.username.trim() ? body.username.trim() : null;
+          attemptedStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+          const issued = auth.login(role, body);
+          audit.log({
+            session: { role: issued.role, username: issued.username, storeId: issued.storeId },
+            action: 'auth.login.success',
+            target: issued.storeId ? `store:${issued.storeId}` : `role:${issued.role}`,
+            detail: {
+              role: issued.role,
+              storeId: issued.storeId || null,
+              outcome: 'success',
+            },
+          });
+          return json(res, issued);
+        } catch (err) {
+          const safeRole = ['store', 'hq', 'logistics'].includes(role) ? role : 'unknown';
+          const safeStoreId = attemptedStoreId
+            ? (stores.some(s => s.id === attemptedStoreId) ? attemptedStoreId : maskIdentifier(attemptedStoreId))
+            : null;
+          audit.log({
+            session: existingSession,
+            action: 'auth.login.failure',
+            target: safeStoreId ? `store:${safeStoreId}` : `role:${safeRole}`,
+            detail: {
+              role: safeRole === 'unknown' ? null : safeRole,
+              usernameDigest: maskIdentifier(attemptedUsername),
+              storeId: safeStoreId,
+              status: err instanceof Fault ? err.status : 500,
+              code: err instanceof Fault && err.code ? err.code : null,
+              reason: err instanceof Fault ? err.message : '登录异常',
+              outcome: 'failure',
+            },
+          });
+          throw err;
+        }
       }
 
+      const session = auth.resolveSession(req);
       const who = auth.actor(req);
 
       if (pathname === '/api/orders' && method === 'GET') {
@@ -232,6 +347,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       const body = await requestBody(req);
       const next = structuredClone(state);
       let result;
+      let auditEntry = null;
 
       if (pathname === '/api/orders') {
         requireThat(who.role !== 'logistics', '配送角色不能创建门店订单', 403);
@@ -252,7 +368,18 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       } else if (pathname === '/api/store/status') {
         requireThat(who.role === 'store', '营业状态开关仅供已登录本店账号操作', 403);
         if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的营业状态', 403);
+        const previousIsOpen = getStoreOps(next, who.storeId, activeCatalog).isOpen;
         result = setStoreBusinessStatus(next, who.storeId, body, clock, activeCatalog, who.username);
+        auditEntry = {
+          session,
+          action: 'store.status.change',
+          target: `store:${result.storeId}`,
+          detail: {
+            storeId: result.storeId,
+            previousIsOpen,
+            isOpen: result.isOpen,
+          },
+        };
       } else if (pathname === '/api/store/sold-out') {
         requireThat(who.role === 'store', '商品手动售罄仅供已登录本店账号操作', 403);
         if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的商品售罄状态', 403);
@@ -264,6 +391,21 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         if (action === 'approval') {
           requireHQ(who);
           result = supplyApproval(next, orderId, body, clock, activeCatalog, who.username);
+          auditEntry = {
+            session,
+            action: body.action === 'approve' ? 'supply.approval.approve' : 'supply.approval.reject',
+            target: `supply_order:${result.id}`,
+            detail: {
+              orderId: result.id,
+              orderNumber: result.number,
+              storeId: result.storeId,
+              decision: body.action,
+              approvalStatus: result.approvalStatus,
+              hasReason: Boolean(result.approvalReason),
+              reasonLength: typeof result.approvalReason === 'string' ? result.approvalReason.length : 0,
+              totalFen: result.totalFen,
+            },
+          };
         } else if (action === 'discrepancy') {
           requireHQ(who);
           result = supplyResolveDiscrepancy(next, orderId, body, clock, activeCatalog, who.username);
@@ -290,7 +432,20 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         }
       } else if (pathname === '/api/hq/settle') {
         requireHQ(who);
-        result = { batches: settle(next, body.date ?? day, clock, activeCatalog) };
+        const settleDate = body.date ?? day;
+        result = { batches: settle(next, settleDate, clock, activeCatalog) };
+        auditEntry = {
+          session,
+          action: 'hq.settle',
+          target: `settlement:${settleDate}`,
+          detail: {
+            date: settleDate,
+            batchCount: result.batches.length,
+            batchIds: result.batches.map(b => b.id),
+            totalNetFen: result.batches.reduce((sum, b) => sum + b.netFen, 0),
+            simulated: true,
+          },
+        };
       } else if (pathname === '/api/hq/banner') {
         requireHQ(who);
         result = updateBanner(next, body);
@@ -329,13 +484,29 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
                 ? 'unmade_auto_restored'
                 : (canRestoreRetailOnRefund(result, priorStatus) ? 'no_inventory_debit' : 'prepared_no_auto_restore');
             }
+            auditEntry = {
+              session,
+              action: 'order.refund',
+              target: `order:${result.id}`,
+              detail: {
+                orderId: result.id,
+                orderNumber: result.number,
+                storeId: result.storeId,
+                totalFen: result.totalFen,
+                priorStatus,
+                alreadyRefunded: wasAlreadyRefunded,
+                inventoryRestored: Boolean(result.inventoryRestored),
+                inventoryReturnReason: result.inventoryReturnReason || null,
+              },
+            };
           } else {
             result = changeStatus(order, body.status, clock);
           }
         }
       }
 
-      persist(db, next); state = next;
+      persist(resolvedDbPath, next); state = next;
+      if (auditEntry) audit.log(auditEntry);
       return json(res, result);
     } catch (error) {
       const status = error instanceof Fault ? error.status : 500;
@@ -345,15 +516,38 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       }
     }
   });
+
+  server.on('error', () => {
+    if (!server.listening) releaseServerLock();
+  });
+  server.on('close', releaseServerLock);
+  return server;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const port = Number(process.env.PORT || 8787);
-  const server = createDemoServer();
+  const port = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8787;
+  const cliDb = process.env.DEMO_DB_PATH ? resolve(process.env.DEMO_DB_PATH) : defaultDb;
+  let server;
+  try {
+    server = createDemoServer({ db: cliDb });
+  } catch (err) {
+    console.error(`启动失败: ${err.message}`);
+    process.exit(1);
+  }
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  server.on('error', err => {
+    console.error(`服务监听失败: ${err.message}`);
+    process.exit(1);
+  });
   server.listen(port, '127.0.0.1', () => {
+    const actualPort = server.address()?.port ?? port;
     console.log('河粉工厂｜本地模拟已启动：');
-    console.log('  顾客点单：http://127.0.0.1:' + port + '/');
-    console.log('  门店工作台：http://127.0.0.1:' + port + '/store');
-    console.log('  总部运营：http://127.0.0.1:' + port + '/hq');
+    console.log('  顾客点单：http://127.0.0.1:' + actualPort + '/');
+    console.log('  门店工作台：http://127.0.0.1:' + actualPort + '/store');
+    console.log('  总部运营：http://127.0.0.1:' + actualPort + '/hq');
   });
 }
