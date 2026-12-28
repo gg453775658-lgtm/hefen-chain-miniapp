@@ -22,6 +22,7 @@ import {
   SqliteUnavailableError,
   assertSqliteAvailable,
   getSqliteEngineVersion,
+  isRawDbInTransaction,
   openDatabase,
 } from '../server/db/connection.mjs';
 import {
@@ -3108,6 +3109,574 @@ test('PR16 二轮 P1-04 退款/结算状态完整性：GPT 四场景全拒（双
     );
     assert.equal(ledgerRepo.getSettlementBatchById(formalBatch.id).status, 'settled');
     assert.equal(ledgerRepo.getSettlementBatchById(formalBatch.id).items.length, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('PR16 三轮 P1-01 隐式回滚后禁止事务外写入：OR ROLLBACK/ON CONFLICT ROLLBACK/RAISE(ROLLBACK) 及嵌套保存点下 before 与 escaped 均不持久化', () => {
+  const db = openDatabase({ path: ':memory:' });
+  try {
+    runMigrations(db);
+    const { org, ts } = seedTwoStores(db);
+    const now = ts.toISOString();
+
+    assert.equal(db.isTransaction, false);
+
+    // 1. GPT 精确复现：INSERT OR ROLLBACK 约束冲突 + 业务 catch 后再写 escaped -> before 与 escaped 均不持久化
+    let innerConflictErr = null;
+    let escapedErr = null;
+    assert.throws(
+      () =>
+        withTransaction(db, tx => {
+          assert.equal(db.isTransaction, true);
+          assert.equal(tx.isTransaction, true);
+          tx.run(
+            `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ['store-before-r3', org.id, 'BEF01', '隐式回滚前写入', 'direct', now, now]
+          );
+          try {
+            tx.run(
+              `INSERT OR ROLLBACK INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ['store-before-r3', org.id, 'BEF01', '冲突触发OR_ROLLBACK', 'direct', now, now]
+            );
+          } catch (e) {
+            innerConflictErr = e;
+          }
+          assert.equal(isInTransaction(tx), false);
+          assert.equal(tx.isTransaction, false);
+          try {
+            tx.run(
+              `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ['store-escaped-r3', org.id, 'ESC01', '试图逃逸事务外写入', 'direct', now, now]
+            );
+          } catch (e) {
+            escapedErr = e;
+            throw e;
+          }
+        }),
+      err => err instanceof TransactionExpiredError && err.code === 'ERR_TRANSACTION_EXPIRED'
+    );
+    assert.equal(innerConflictErr instanceof TransactionControlError, true);
+    assert.equal(innerConflictErr.code, 'ERR_TX_CONTROL_FORBIDDEN');
+    assert.equal(escapedErr instanceof TransactionExpiredError, true);
+    assert.equal(db.isTransaction, false);
+    assert.equal(isInTransaction(db), false);
+    assert.equal(getTransactionDepth(db), 0);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-before-r3']), null);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-escaped-r3']), null);
+
+    // 即使调用方把所有异常全部吞掉并返回正常值，仍不得提交 before 或写入 escaped
+    assert.throws(
+      () =>
+        withTransaction(db, tx => {
+          tx.run(
+            `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ['store-before-swallow', org.id, 'SWL01', '全吞异常前写入', 'direct', now, now]
+          );
+          try {
+            tx.run(
+              `INSERT OR ROLLBACK INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ['store-before-swallow', org.id, 'SWL01', '冲突', 'direct', now, now]
+            );
+          } catch {
+            // swallow
+          }
+          try {
+            tx.run(
+              `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ['store-escaped-swallow', org.id, 'SWL02', '全吞异常逃逸写入', 'direct', now, now]
+            );
+          } catch {
+            // swallow
+          }
+          return 'pretend-ok';
+        }),
+      err => err instanceof TransactionControlError && err.code === 'ERR_TX_CONTROL_FORBIDDEN'
+    );
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-before-swallow']), null);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-escaped-swallow']), null);
+
+    // 2. 其余可终止事务的冲突处理语句（UPDATE OR ROLLBACK / 注释混淆 / CTE / ON CONFLICT ROLLBACK / RAISE(ROLLBACK)）全部拒绝
+    const forbiddenConflictSqls = [
+      "UPDATE OR ROLLBACK stores SET name = 'x' WHERE id = 'store-longxu'",
+      "INSERT /* c */ OR /* c */ ROLLBACK INTO stores (id, organization_id, code, name, store_type, created_at, updated_at) VALUES ('s', 'o', 'c', 'n', 'direct', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+      "WITH x AS (SELECT 1) INSERT OR ROLLBACK INTO stores (id, organization_id, code, name, store_type, created_at, updated_at) VALUES ('s', 'o', 'c', 'n', 'direct', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+      'CREATE TABLE tmp_rb_ddl (id TEXT PRIMARY KEY ON CONFLICT ROLLBACK) STRICT',
+      "CREATE TRIGGER trg_bad_rb BEFORE INSERT ON organizations BEGIN SELECT RAISE(ROLLBACK, 'boom'); END;",
+    ];
+    for (const sql of forbiddenConflictSqls) {
+      assert.throws(
+        () =>
+          withTransaction(db, tx => {
+            tx.exec(sql);
+          }),
+        err => err instanceof TransactionControlError && err.code === 'ERR_TX_CONTROL_FORBIDDEN',
+        `应拒绝事务句柄执行：${sql}`
+      );
+      assert.equal(db.isTransaction, false);
+      assert.equal(getTransactionDepth(db), 0);
+    }
+
+    // 3. 真实底层隐式回滚检测（表级 ON CONFLICT ROLLBACK 与触发器 RAISE(ROLLBACK)，经由原生 db.exec 建表/建触发器，
+    //    在 tx 内仅执行普通 INSERT 触发 SQLite 隐式回滚）：检测 db.isTransaction === false 立即失效句柄，阻止 escaped 落库
+    db.exec('CREATE TABLE tmp_implicit_rb (id TEXT PRIMARY KEY ON CONFLICT ROLLBACK) STRICT;');
+    db.run('INSERT INTO tmp_implicit_rb (id) VALUES (?)', ['existing-key']);
+
+    let nativeRbEscapedErr = null;
+    assert.throws(
+      () =>
+        withTransaction(db, tx => {
+          tx.run(
+            `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ['store-before-native-rb', org.id, 'NRB01', '底层隐式回滚前写入', 'direct', now, now]
+          );
+          try {
+            // 普通 INSERT 命中表级 ON CONFLICT ROLLBACK，SQLite 底层静默回滚整个事务
+            tx.run('INSERT INTO tmp_implicit_rb (id) VALUES (?)', ['existing-key']);
+          } catch (e) {
+            assert.match(e.message, /UNIQUE constraint failed/i);
+          }
+          // 底层事务已结束：tx 与 db 状态均立即反映非事务态
+          assert.equal(db.isTransaction, false);
+          assert.equal(tx.isTransaction, false);
+          assert.equal(isInTransaction(tx), false);
+          assert.equal(isInTransaction(db), false);
+          try {
+            tx.run(
+              `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ['store-escaped-native-rb', org.id, 'NRB02', '底层隐式回滚后逃逸写入', 'direct', now, now]
+            );
+          } catch (e) {
+            nativeRbEscapedErr = e;
+          }
+          // 即使吞掉全部异常，withTransaction 也绝不静默成功
+          return 'should-not-succeed';
+        }),
+      err => err instanceof TransactionExpiredError && err.code === 'ERR_TRANSACTION_EXPIRED'
+    );
+    assert.equal(nativeRbEscapedErr instanceof TransactionExpiredError, true);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-before-native-rb']), null);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-escaped-native-rb']), null);
+    assert.equal(getTransactionDepth(db), 0);
+
+    // 4. 嵌套保存点同规：内层触发触发器 RAISE(ROLLBACK) 导致整个外层事务隐式回滚时，内层与外层句柄同步失效，
+    //    外层即使捕获内层异常也不能继续写入 escaped 或开启新保存点，before 与 escaped 均不持久化
+    db.exec('CREATE TABLE tmp_trigger_rb (val INTEGER NOT NULL) STRICT;');
+    db.exec(
+      "CREATE TRIGGER trg_tmp_implicit_rb BEFORE INSERT ON tmp_trigger_rb WHEN NEW.val < 0 BEGIN SELECT RAISE(ROLLBACK, 'forced_rollback'); END;"
+    );
+
+    let outerAfterInnerErr = null;
+    let nestedAfterImplicitErr = null;
+    assert.throws(
+      () =>
+        withTransaction(db, txOuter => {
+          txOuter.run(
+            `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ['store-nested-before', org.id, 'NST01', '嵌套外层前写入', 'direct', now, now]
+          );
+          try {
+            withTransaction(txOuter, txInner => {
+              assert.equal(getTransactionDepth(txInner), 2);
+              txInner.run('INSERT INTO tmp_trigger_rb (val) VALUES (-1)');
+            });
+          } catch (e) {
+            assert.match(e.message, /forced_rollback/);
+          }
+          assert.equal(db.isTransaction, false);
+          assert.equal(txOuter.isTransaction, false);
+          assert.equal(isInTransaction(txOuter), false);
+          try {
+            txOuter.run(
+              `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              ['store-nested-escaped', org.id, 'NST02', '嵌套外层逃逸写入', 'direct', now, now]
+            );
+          } catch (e) {
+            outerAfterInnerErr = e;
+          }
+          try {
+            withTransaction(db, () => {});
+          } catch (e) {
+            nestedAfterImplicitErr = e;
+          }
+        }),
+      err => err instanceof TransactionExpiredError && err.code === 'ERR_TRANSACTION_EXPIRED'
+    );
+    assert.equal(outerAfterInnerErr instanceof TransactionExpiredError, true);
+    assert.equal(nestedAfterImplicitErr instanceof TransactionExpiredError, true);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-nested-before']), null);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-nested-escaped']), null);
+    assert.equal(getTransactionDepth(db), 0);
+
+    // 嵌套保存点内尝试 INSERT OR ROLLBACK 被拦截后，外层同样失效且 before/escaped 均不持久化
+    assert.throws(
+      () =>
+        withTransaction(db, txOuter => {
+          txOuter.run(
+            `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ['store-nested-or-before', org.id, 'NOR01', '嵌套OR_ROLLBACK前', 'direct', now, now]
+          );
+          try {
+            withTransaction(txOuter, txInner => {
+              txInner.run(
+                `INSERT OR ROLLBACK INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                ['store-nested-or-before', org.id, 'NOR01', '冲突', 'direct', now, now]
+              );
+            });
+          } catch {
+            // swallow
+          }
+          txOuter.run(
+            `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ['store-nested-or-escaped', org.id, 'NOR02', '嵌套OR_ROLLBACK逃逸', 'direct', now, now]
+          );
+        }),
+      err => err instanceof TransactionExpiredError && err.code === 'ERR_TRANSACTION_EXPIRED'
+    );
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-nested-or-before']), null);
+    assert.equal(db.get('SELECT id FROM stores WHERE id = ?', ['store-nested-or-escaped']), null);
+
+    // 5. 故障恢复后数据库连接仍可正常开启并提交新事务
+    withTransaction(db, tx => {
+      tx.run(
+        `INSERT INTO stores (id, organization_id, code, name, store_type, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ['store-after-recovery', org.id, 'REC01', '恢复后正常提交门店', 'direct', now, now]
+      );
+    });
+    assert.notEqual(db.get('SELECT id FROM stores WHERE id = ?', ['store-after-recovery']), null);
+
+    // 6. 兼容 Node 22.13–22.15（无原生 isTransaction 属性）的无锁 BEGIN DEFERRED 探测回退验证
+    const legacyShim = { exec: sql => db.exec(sql) };
+    assert.equal(isRawDbInTransaction(legacyShim), false);
+    withTransaction(db, () => {
+      assert.equal(isRawDbInTransaction(legacyShim), true);
+    });
+    assert.equal(isRawDbInTransaction(legacyShim), false);
+  } finally {
+    db.close();
+  }
+});
+
+test('PR16 三轮 P1-04A 支付冲正历史保护：succeeded→reversed 后同意图再建成功交易拒绝、删原交易拒绝、曾成功核心字段不可篡改', () => {
+  const db = openDatabase({ path: ':memory:' });
+  try {
+    runMigrations(db);
+    const { org, storeA, storeB, ts } = seedTwoStores(db);
+    const now = ts.toISOString();
+    const ordersRepo = createOrdersRepository(db);
+
+    const order = ordersRepo.createOrderWithItems(
+      {
+        id: 'ord-r3-rev',
+        organizationId: org.id,
+        storeId: storeA.id,
+        orderNo: 'ORD-R3-REV',
+        businessDate: '2026-12-28',
+        subtotalFen: 1800,
+        totalFen: 1800,
+        items: [
+          {
+            productId: 'prod-beef',
+            productNameSnapshot: '招牌鲜汤牛肉河粉',
+            unitPriceFen: 1800,
+            qty: 1,
+            lineTotalFen: 1800,
+          },
+        ],
+      },
+      ts
+    );
+
+    db.run(
+      `INSERT INTO payment_intents (
+        id, organization_id, store_id, order_id, biz_type, provider, amount_fen, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['pi-r3-rev', org.id, storeA.id, order.id, 'retail_order', 'simulated', 1800, 'processing', now, now]
+    );
+    // 先有一笔失败尝试
+    db.run(
+      `INSERT INTO payment_transactions (
+        id, payment_intent_id, organization_id, store_id, provider, provider_tx_no, amount_fen, status, business_date, paid_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['pt-r3-fail', 'pi-r3-rev', org.id, storeA.id, 'simulated', 'TX-R3-FAIL', 1800, 'failed', '2026-12-28', now, now]
+    );
+    // 失败交易不允许直接流转为 reversed
+    assert.throws(
+      () => db.run("UPDATE payment_transactions SET status = 'reversed' WHERE id = ?", ['pt-r3-fail']),
+      /ERR_PAYMENT_TX_STATUS_INVALID/
+    );
+
+    // 写入成功交易并合法冲正（无退款时允许 succeeded -> reversed）
+    db.run(
+      `INSERT INTO payment_transactions (
+        id, payment_intent_id, organization_id, store_id, provider, provider_tx_no, amount_fen, status, business_date, paid_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ['pt-r3-ok', 'pi-r3-rev', org.id, storeA.id, 'simulated', 'TX-R3-OK', 1800, 'succeeded', '2026-12-28', now, now]
+    );
+    db.run("UPDATE payment_transactions SET status = 'reversed' WHERE id = ?", ['pt-r3-ok']);
+    assert.equal(db.get('SELECT status FROM payment_transactions WHERE id = ?', ['pt-r3-ok']).status, 'reversed');
+
+    // 场景 1：succeeded→reversed 后，同一支付意图再建成功交易（新插入或将旧失败交易改为 succeeded）-> 全部拒绝
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT INTO payment_transactions (
+            id, payment_intent_id, organization_id, store_id, provider, provider_tx_no, amount_fen, status, business_date, paid_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['pt-r3-ok-2', 'pi-r3-rev', org.id, storeA.id, 'simulated', 'TX-R3-OK-2', 1800, 'succeeded', '2026-12-28', now, now]
+        ),
+      /UNIQUE constraint failed/i
+    );
+    assert.throws(
+      () => db.run("UPDATE payment_transactions SET status = 'succeeded' WHERE id = ?", ['pt-r3-fail']),
+      /UNIQUE constraint failed/i
+    );
+
+    // 场景 2：succeeded→reversed 后，删除原交易或通过 INSERT OR REPLACE 替换原交易 -> 全部拒绝
+    assert.throws(
+      () => db.run('DELETE FROM payment_transactions WHERE id = ?', ['pt-r3-ok']),
+      /ERR_PAYMENT_TX_IMMUTABLE/
+    );
+    assert.throws(
+      () =>
+        db.run(
+          `INSERT OR REPLACE INTO payment_transactions (
+            id, payment_intent_id, organization_id, store_id, provider, provider_tx_no, amount_fen, status, business_date, paid_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ['pt-r3-ok', 'pi-r3-rev', org.id, storeA.id, 'simulated', 'TX-R3-OK', 1800, 'failed', '2026-12-28', now, now]
+        ),
+      /ERR_PAYMENT_TX_IMMUTABLE/
+    );
+
+    // 曾成功交易（reversed 态）核心字段不可篡改且状态终态不可逆转
+    assert.throws(
+      () => db.run('UPDATE payment_transactions SET amount_fen = 10 WHERE id = ?', ['pt-r3-ok']),
+      /ERR_PAYMENT_TX_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('UPDATE payment_transactions SET store_id = ? WHERE id = ?', [storeB.id, 'pt-r3-ok']),
+      /ERR_PAYMENT_TX_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run("UPDATE payment_transactions SET provider_tx_no = 'TX-TAMPER' WHERE id = ?", ['pt-r3-ok']),
+      /ERR_PAYMENT_TX_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run("UPDATE payment_transactions SET status = 'failed' WHERE id = ?", ['pt-r3-ok']),
+      /ERR_PAYMENT_TX_STATUS_INVALID/
+    );
+    assert.throws(
+      () => db.run("UPDATE payment_transactions SET status = 'succeeded' WHERE id = ?", ['pt-r3-ok']),
+      /ERR_PAYMENT_TX_STATUS_INVALID/
+    );
+
+    // 含已冲正交易的支付意图同样受历史成功保护：禁删、禁改金额/归属、禁状态回退
+    assert.throws(
+      () => db.run('DELETE FROM payment_intents WHERE id = ?', ['pi-r3-rev']),
+      /ERR_PAYMENT_INTENT_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run('UPDATE payment_intents SET amount_fen = 10 WHERE id = ?', ['pi-r3-rev']),
+      /ERR_PAYMENT_INTENT_IMMUTABLE/
+    );
+    assert.throws(
+      () => db.run("UPDATE payment_intents SET status = 'cancelled' WHERE id = ?", ['pi-r3-rev']),
+      /ERR_PAYMENT_INTENT_STATUS_INVALID/
+    );
+
+    // 原冲正交易完整保留在库
+    const kept = db.get('SELECT id, amount_fen, status, provider_tx_no FROM payment_transactions WHERE id = ?', ['pt-r3-ok']);
+    assert.deepEqual(kept, {
+      id: 'pt-r3-ok',
+      amount_fen: 1800,
+      status: 'reversed',
+      provider_tx_no: 'TX-R3-OK',
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test('PR16 三轮 P1-04B 结算作废流水占用（方案 A）：pending_payout 正式批次 void 拒绝，流水仍在待结算原批次；含明细草稿禁 void，空草稿可 void', () => {
+  const db = openDatabase({ path: ':memory:' });
+  try {
+    runMigrations(db);
+    const { org, storeA, ts } = seedTwoStores(db);
+    const now = ts.toISOString();
+    const ordersRepo = createOrdersRepository(db);
+    const ledgerRepo = createLedgerRepository(db);
+
+    const order1 = ordersRepo.createOrderWithItems(
+      {
+        id: 'ord-r3-set-1',
+        organizationId: org.id,
+        storeId: storeA.id,
+        orderNo: 'ORD-R3-SET-1',
+        businessDate: '2026-12-28',
+        subtotalFen: 1800,
+        totalFen: 1800,
+        items: [
+          {
+            productId: 'prod-beef',
+            productNameSnapshot: '招牌鲜汤牛肉河粉',
+            unitPriceFen: 1800,
+            qty: 1,
+            lineTotalFen: 1800,
+          },
+        ],
+      },
+      ts
+    );
+    const order2 = ordersRepo.createOrderWithItems(
+      {
+        id: 'ord-r3-set-2',
+        organizationId: org.id,
+        storeId: storeA.id,
+        orderNo: 'ORD-R3-SET-2',
+        businessDate: '2026-12-28',
+        subtotalFen: 1200,
+        totalFen: 1200,
+        items: [
+          {
+            productId: 'prod-beef',
+            productNameSnapshot: '招牌鲜汤牛肉河粉',
+            unitPriceFen: 1200,
+            qty: 1,
+            lineTotalFen: 1200,
+          },
+        ],
+      },
+      ts
+    );
+
+    const le1 = ledgerRepo.appendEntry(
+      {
+        id: 'le-r3-set-1',
+        organizationId: org.id,
+        storeId: storeA.id,
+        accountType: 'retail_revenue',
+        sourceType: 'order',
+        sourceId: order1.id,
+        entryType: 'credit',
+        lineNo: 1,
+        amountFen: 1800,
+        businessDate: '2026-12-28',
+      },
+      ts
+    );
+    const le2 = ledgerRepo.appendEntry(
+      {
+        id: 'le-r3-set-2',
+        organizationId: org.id,
+        storeId: storeA.id,
+        accountType: 'retail_revenue',
+        sourceType: 'order',
+        sourceId: order2.id,
+        entryType: 'credit',
+        lineNo: 1,
+        amountFen: 1200,
+        businessDate: '2026-12-28',
+      },
+      ts
+    );
+
+    // 1. 建立已归集流水的 pending_payout 正式批次
+    const pendingBatch = ledgerRepo.createSettlementBatchWithItems(
+      {
+        id: 'sb-r3-pending',
+        organizationId: org.id,
+        storeId: storeA.id,
+        batchNo: 'SET-R3-PENDING',
+        settlementDate: '2026-12-29',
+        periodStartDate: '2026-12-28',
+        periodEndDate: '2026-12-28',
+        grossFen: 1800,
+        netFen: 1800,
+        status: 'pending_payout',
+        items: [{ id: 'si-r3-1', ledgerEntryId: le1.id, amountFen: 1800 }],
+      },
+      ts
+    );
+    assert.equal(pendingBatch.status, 'pending_payout');
+
+    // 2. 禁止对 pending_payout 正式批次直接 void
+    assert.throws(
+      () => db.run("UPDATE settlement_batches SET status = 'void', updated_at = ? WHERE id = ?", [now, pendingBatch.id]),
+      /ERR_SETTLEMENT_STATUS_TRANSITION_INVALID/
+    );
+
+    // 验证原批次仍为 pending_payout（待结算状态），且流水仍完整归属于原批次（未被 void 批次锁死）
+    const stillPending = ledgerRepo.getSettlementBatchById(pendingBatch.id);
+    assert.equal(stillPending.status, 'pending_payout');
+    assert.equal(stillPending.items.length, 1);
+    assert.equal(stillPending.items[0].ledgerEntryId, le1.id);
+    assert.equal(
+      db.get('SELECT settlement_batch_id FROM settlement_items WHERE ledger_entry_id = ?', [le1.id]).settlement_batch_id,
+      pendingBatch.id
+    );
+
+    // 3. 含明细的草稿批次同样禁止直接 void（必须先清理草稿明细或通过仓储拒绝），防止流水被 void 批次锁死
+    assert.throws(
+      () =>
+        ledgerRepo.createSettlementBatchWithItems(
+          {
+            id: 'sb-r3-void-with-items',
+            organizationId: org.id,
+            storeId: storeA.id,
+            batchNo: 'SET-R3-VOID-ITEMS',
+            settlementDate: '2026-12-30',
+            periodStartDate: '2026-12-28',
+            periodEndDate: '2026-12-28',
+            grossFen: 1200,
+            netFen: 1200,
+            status: 'void',
+            items: [{ id: 'si-r3-2', ledgerEntryId: le2.id, amountFen: 1200 }],
+          },
+          ts
+        ),
+      err => err.code === 'ERR_SETTLEMENT_VOID_HAS_ITEMS'
+    );
+    const draftWithItem = ledgerRepo.createSettlementBatchWithItems(
+      {
+        id: 'sb-r3-draft-item',
+        organizationId: org.id,
+        storeId: storeA.id,
+        batchNo: 'SET-R3-DRAFT-ITEM',
+        settlementDate: '2026-12-30',
+        periodStartDate: '2026-12-28',
+        periodEndDate: '2026-12-28',
+        grossFen: 1200,
+        netFen: 1200,
+        status: 'draft',
+        items: [{ id: 'si-r3-draft-2', ledgerEntryId: le2.id, amountFen: 1200 }],
+      },
+      ts
+    );
+    assert.throws(
+      () => db.run("UPDATE settlement_batches SET status = 'void', updated_at = ? WHERE id = ?", [now, draftWithItem.id]),
+      /ERR_SETTLEMENT_VOID_HAS_ITEMS/
+    );
+    // 移除草稿明细后（释放流水回待结算池），空草稿批次可正常作废，且 le2 仍处于未结池中
+    db.run('DELETE FROM settlement_items WHERE settlement_batch_id = ?', [draftWithItem.id]);
+    db.run("UPDATE settlement_batches SET status = 'void', updated_at = ? WHERE id = ?", [now, draftWithItem.id]);
+    assert.equal(ledgerRepo.getSettlementBatchById(draftWithItem.id).status, 'void');
+    const unsettled = ledgerRepo.listUnsettledEntriesByStore(storeA.id, '2026-12-28');
+    assert.deepEqual(unsettled.map(e => e.id), [le2.id]);
   } finally {
     db.close();
   }

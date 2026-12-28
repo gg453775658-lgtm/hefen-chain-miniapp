@@ -229,10 +229,10 @@ XUNWEI_DB_PATH=.data/xunwei.sqlite npm run db:init
   - 业务表统一携带 `organization_id` / `store_id`；通过组合唯一键 + 组合外键（如 `orders(id, store_id)` → `order_items`/`order_events`、`inventory_batches(id, store_id, ingredient_id)` → `batch_movements`、`shipments(id, purchase_order_id, store_id, stage)` → `purchase_receipts`、`settlement_batches(id, store_id, organization_id)` + `ledger_entries(id, store_id, organization_id, amount_fen)` → `settlement_items`）从数据库约束层杜绝跨店串写、错原料与发运/签收阶段错配。
   - `ledger_entries`、`inventory_movements`、`inventory_batches`、`batch_movements` 均配备双向多态来源完整性触发器：写入时校验来源存在且组织/门店/阶段/原料一致，来源建立后已被引用的单据（含订单、采购单、签收单、退款、支付交易、差异单、结算批次、库存余额/批次、审计日志）严禁删除、禁换店、禁改关键身份/原料/阶段；`ledger_entries` 在数据库触发器（配合 `recursive_triggers = ON`）与仓储层双重禁止 `DELETE`/`UPDATE`/`REPLACE`，冲销一律追加红字新流水。
 - **资金与单据金额勾稽约束**：
-  - `payment_intents` 强约束 `biz_type` 与 `order_id`/`purchase_order_id` 严格匹配，且金额不超过对应单据总额；全额模型下同一支付意图仅允许一条成功交易（部分唯一索引 `payment_transactions(payment_intent_id) WHERE status = 'succeeded'`），已成功交易/支付意图金额、归属、来源与渠道不可修改或替换。
+  - `payment_intents` 强约束 `biz_type` 与 `order_id`/`purchase_order_id` 严格匹配，且金额不超过对应单据总额；全额模型下同一支付意图仅允许一条曾成功交易（部分唯一索引 `payment_transactions(payment_intent_id) WHERE status IN ('succeeded', 'reversed')`），历史成功身份不因冲正（`succeeded → reversed`）释放；曾成功交易（含已冲正 `reversed`）与对应支付意图核心字段不可篡改、不可删除或替换，已冲正交易不可回退状态且不可在同一支付意图下再建新成功交易。
   - `refunds` 触发器校验原交易必须 `succeeded`、零售退款必须关联精确原订单、单笔与累计非失败退款均不得超过原支付金额；已成功退款禁止状态回退释放额度、禁止修改金额/归属/来源及删除/替换。
   - `orders`/`order_items` 校验 `total_fen = subtotal_fen - discount_fen`、`paid_fen <= total_fen`、`refunded_fen <= paid_fen`、`line_total_fen = unit_price_fen * qty` 及明细汇总与小计勾稽。
-  - `settlement_batches` 强制执行“先 `draft` 草稿 → 挂齐 `settlement_items` 勾稽 → 流转正式状态”状态机：新建必须为 `draft`，正式状态必须至少包含 1 条明细且 `net_fen = SUM(settlement_items.amount_fen)`，正式批次严禁追加/修改/删除/替换明细、严禁退回草稿或修改金额/归属，同门店同结算日仅允许一条正式批次。
+  - `settlement_batches` 强制执行“先 `draft` 草稿 → 挂齐 `settlement_items` 勾稽 → 流转正式状态”状态机：新建必须为 `draft`，正式状态必须至少包含 1 条明细且 `net_fen = SUM(settlement_items.amount_fen)`，正式批次严禁追加/修改/删除/替换明细、严禁退回草稿或修改金额/归属，同门店同结算日仅允许一条正式批次。**作废边界（方案 A）**：禁止已归集流水的正式结算批次（`pending_payout`/`transferred`/`settled`/`carry_forward`）及仍挂明细的草稿批次直接作废（`void` 拒绝），防止已归集流水被 `void` 批次永久占用锁死；仅尚未挂明细的空草稿允许作废，**完整结算批次冲正机制留待后续批次统一设计与实施**。
 - **关键唯一约束**：
   - 身份：`user_identities(provider, app_id, subject)`
   - 门店商品：`store_products(store_id, product_id)`
@@ -244,7 +244,7 @@ XUNWEI_DB_PATH=.data/xunwei.sqlite npm run db:init
   - 统一幂等键：`idempotency_keys(namespace, idempotency_key)` 与 `(organization_id, COALESCE(store_id, ''), COALESCE(actor_user_id, ''), scope, idempotency_key)`；命名空间由服务端可信 `(organizationId, storeId, actorUserId, scope)` 构造，查询/重放/`complete`/`fail` 全程校验归属，已完成结果受状态机与触发器（含 `recursive_triggers = ON` 防 `INSERT OR REPLACE`）双重保护不可覆盖；保留策略由显式 `business_type` 字段决定（不靠 scope 正则），`payment.refund` 等资金操作及所有未识别操作默认 `permanent` 永久保留、永不清理，`purgeExpired` 仅清理显式非资金 `ephemeral` 已过期记录。
 - **JSON 字段边界**：`snapshot_json` 仅作不可变成交快照，`metadata_json`/`ext_json`/`payload_json` 仅作非核心扩展，禁止把整份业务状态塞回单张 JSON 表。
 - **领域层隔离**：`server/db/repositories/` 下各仓储仅依赖抽象接口（`get`/`all`/`run`）与 `?` 参数绑定，严禁拼接 SQL、严禁直接引入 `node:sqlite`。
-- **事务纪律**：`server/db/transaction.mjs` 最外层使用 `BEGIN IMMEDIATE`，嵌套调用使用 `SAVEPOINT`；事务句柄 `tx` 严禁手动执行 `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`（词法剥离注释与字面量后判定，放行合法 `CREATE TRIGGER ... BEGIN ... END`），事务边界由框架内部统一持有；执行前即拒绝 `async` 回调，普通函数返回 Promise/thenable 立即回滚并失效事务句柄（`ERR_ASYNC_TRANSACTION_FORBIDDEN`）；事务提交或回滚结束后句柄立即失效，延迟微任务/定时器再次写入直接抛 `ERR_TRANSACTION_EXPIRED` 且绝不落库；`idempotency.executeInTransaction` 同步执行同套检查，确保异步 handler 绝不会提前标记 `completed`。
+- **事务纪律**：`server/db/transaction.mjs` 最外层使用 `BEGIN IMMEDIATE`，嵌套调用使用 `SAVEPOINT`；事务句柄 `tx` 严禁手动执行 `BEGIN`/`COMMIT`/`END`/`ROLLBACK`/`SAVEPOINT`/`RELEASE` 以及可隐式终止整个事务的冲突回滚子句（`OR ROLLBACK` / `ON CONFLICT ROLLBACK` / `RAISE(ROLLBACK, ...)`，词法剥离注释与字面量后判定，放行合法 `CREATE TRIGGER ... BEGIN ... END`），事务边界由框架内部统一持有；每次 `tx` 操作前后及提交/嵌套前均检测底层连接真实事务状态（`db.isTransaction`，并在 Node 22.13–22.15 无原生属性时自动降级为无锁 `BEGIN DEFERRED` 探测），一旦底层发生隐式回滚或触发违规语句即立即使当前及外层事务句柄全部失效，彻底杜绝事务外自动提交持久化；执行前即拒绝 `async` 回调，普通函数返回 Promise/thenable 立即回滚并失效事务句柄（`ERR_ASYNC_TRANSACTION_FORBIDDEN`）；事务提交或回滚结束后句柄立即失效，延迟微任务/定时器再次写入直接抛 `ERR_TRANSACTION_EXPIRED` 且绝不落库；`idempotency.executeInTransaction` 同步执行同套检查，确保异步 handler 绝不会提前标记 `completed`。
 
 ### 5.5 PostgreSQL 类型映射、同步接口迁 PG 适配说明与强制切换条件
 
@@ -304,7 +304,7 @@ node --test tests/database.test.mjs
 以下生产级基础设施能力尚未在批次 A/B 完成，按架构审查排期在后续批次推进：
 
 - **批次 C — 业务事务迁移（订单 / 库存 / 采购 / 结算）**：
-  - 补齐其余领域仓储（商品、配方、库存三量与批次、采购单/审批/发运/签收/差异、支付与退款、审计），将现有 HTTP/领域写路径切换至 SQLite 短事务（`BEGIN IMMEDIATE`）并接入 `idempotency_keys`。
+  - 补齐其余领域仓储（商品、配方、库存三量与批次、采购单/审批/发运/签收/差异、支付与退款、审计），将现有 HTTP/领域写路径切换至 SQLite 短事务（`BEGIN IMMEDIATE`）并接入 `idempotency_keys`，并统一设计实施正式结算批次的完整冲正机制（批次 B 方案 A 已禁止已归集流水的正式批次直接 `void`）。
 - **批次 D — 旧 JSON 一次性导入、勾稽与回滚演练**：
   - 建设 `scripts/import-legacy-json.mjs` 与 `scripts/verify-migration.mjs`，实现冻结写入 → 备份 → 建库迁移 → `schema=1` 导入 → 门店/商品/订单/金额分/库存三量/采购余额流水/五类差异/签收/结算/外键逐项勾稽；明确区分 `demo.sqlite` 与 `pilot.sqlite`，并补齐 WAL 模式一致性热备与恢复演练。
 - **批次 E — XW-502 细粒度 RBAC、会话与审计联动**：

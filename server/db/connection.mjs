@@ -125,6 +125,26 @@ function restrictDbFilePermissions(dbPath) {
   }
 }
 
+export function isRawDbInTransaction(rawDb) {
+  if (!rawDb || typeof rawDb !== 'object') return false;
+  if (typeof rawDb.isTransaction === 'boolean') {
+    return rawDb.isTransaction;
+  }
+  // 兼容 Node 22.13–22.15（尚未引入 DatabaseSync.prototype.isTransaction）：
+  // 使用无锁 BEGIN DEFERRED 探测；若已在事务中 SQLite 直接报错且不破坏当前事务，
+  // 若不在事务中则立即 ROLLBACK 回到自动提交模式。
+  try {
+    rawDb.exec('BEGIN DEFERRED;');
+  } catch (err) {
+    if (err && typeof err.message === 'string' && /cannot start a transaction within a transaction/i.test(err.message)) {
+      return true;
+    }
+    throw err;
+  }
+  rawDb.exec('ROLLBACK;');
+  return false;
+}
+
 export function readDatabasePragmas(rawDb) {
   const journalModeRow = rawDb.prepare('PRAGMA journal_mode').get();
   const foreignKeysRow = rawDb.prepare('PRAGMA foreign_keys').get();
@@ -283,6 +303,11 @@ export function openDatabase(options = {}) {
 
       isClosed() {
         return closed;
+      },
+
+      get isTransaction() {
+        if (closed) return false;
+        return isRawDbInTransaction(rawDb);
       },
 
       close() {

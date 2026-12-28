@@ -11,6 +11,7 @@ export {
   openDatabase,
   closeDatabase,
   getSqliteEngineVersion,
+  isRawDbInTransaction,
 } from './connection.mjs';
 
 export {

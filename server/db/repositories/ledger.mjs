@@ -206,6 +206,11 @@ export function createLedgerRepository(db) {
         err.code = 'ERR_SETTLEMENT_ITEMS_REQUIRED';
         throw err;
       }
+      if (targetStatus === 'void' && items.length > 0) {
+        const err = new RangeError('已归集明细的结算批次禁止直接作废（void）；正式批次冲正机制留待后续批次统一实现');
+        err.code = 'ERR_SETTLEMENT_VOID_HAS_ITEMS';
+        throw err;
+      }
 
       return withTransaction(db, tx => {
         let computedSum = 0;

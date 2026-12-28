@@ -53,10 +53,10 @@ CREATE TABLE payment_transactions (
   UNIQUE (id, store_id, organization_id)
 ) STRICT;
 
--- 全额模型：同一支付意图仅允许存在一条成功交易回执
+-- 全额模型：同一支付意图仅允许存在一条曾成功交易回执（覆盖 succeeded 与冲正后的 reversed，历史成功身份不因冲正释放）
 CREATE UNIQUE INDEX idx_payment_transactions_intent_succeeded
   ON payment_transactions (payment_intent_id)
-  WHERE status = 'succeeded';
+  WHERE status IN ('succeeded', 'reversed');
 
 CREATE TABLE refunds (
   id TEXT PRIMARY KEY CHECK (length(id) >= 1),
@@ -183,7 +183,7 @@ BEGIN
       OLD.status = 'succeeded'
       OR EXISTS (
         SELECT 1 FROM payment_transactions pt
-        WHERE pt.payment_intent_id = OLD.id AND pt.status = 'succeeded'
+        WHERE pt.payment_intent_id = OLD.id AND pt.status IN ('succeeded', 'reversed')
       )
     ) AND (
       NEW.id != OLD.id
@@ -201,9 +201,9 @@ BEGIN
       THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_STATUS_INVALID: succeeded payment_intent cannot transition to another status')
     WHEN EXISTS (
       SELECT 1 FROM payment_transactions pt
-      WHERE pt.payment_intent_id = OLD.id AND pt.status = 'succeeded'
+      WHERE pt.payment_intent_id = OLD.id AND pt.status IN ('succeeded', 'reversed')
     ) AND NEW.status NOT IN ('succeeded', OLD.status)
-      THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_STATUS_INVALID: payment_intent with succeeded transaction cannot revert status')
+      THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_STATUS_INVALID: payment_intent with succeeded or reversed transaction cannot revert status')
     WHEN NEW.biz_type = 'retail_order' AND NEW.amount_fen > (
       SELECT total_fen FROM orders WHERE id = NEW.order_id
     ) THEN RAISE(ABORT, 'ERR_PAYMENT_INTENT_AMOUNT_EXCEEDS_ORDER: payment intent exceeds order total_fen')
@@ -218,10 +218,10 @@ BEFORE DELETE ON payment_intents
 WHEN OLD.status = 'succeeded'
   OR EXISTS (
     SELECT 1 FROM payment_transactions pt
-    WHERE pt.payment_intent_id = OLD.id AND pt.status = 'succeeded'
+    WHERE pt.payment_intent_id = OLD.id AND pt.status IN ('succeeded', 'reversed')
   )
 BEGIN
-  SELECT RAISE(ABORT, 'ERR_PAYMENT_INTENT_IMMUTABLE: succeeded payment_intent cannot be deleted or replaced');
+  SELECT RAISE(ABORT, 'ERR_PAYMENT_INTENT_IMMUTABLE: succeeded or historically succeeded payment_intent cannot be deleted or replaced');
 END;
 
 -- 支付交易回执金额与渠道必须与支付意图一致
@@ -238,17 +238,17 @@ END;
 
 CREATE TRIGGER trg_payment_transactions_no_delete_succeeded
 BEFORE DELETE ON payment_transactions
-WHEN OLD.status = 'succeeded'
+WHEN OLD.status IN ('succeeded', 'reversed')
 BEGIN
-  SELECT RAISE(ABORT, 'ERR_PAYMENT_TX_IMMUTABLE: succeeded payment_transaction cannot be deleted or replaced');
+  SELECT RAISE(ABORT, 'ERR_PAYMENT_TX_IMMUTABLE: succeeded or reversed payment_transaction cannot be deleted or replaced');
 END;
 
--- 更新交易回执：先锁定已成功交易金额/归属/来源/渠道与合法状态流转，再校验与支付意图一致
+-- 更新交易回执：先锁定曾成功交易（含已冲正 reversed）的核心字段与合法状态流转，再校验与支付意图一致
 CREATE TRIGGER trg_payment_transactions_match_intent_update
 BEFORE UPDATE ON payment_transactions
 BEGIN
   SELECT CASE
-    WHEN OLD.status = 'succeeded' AND (
+    WHEN OLD.status IN ('succeeded', 'reversed') AND (
       NEW.id != OLD.id
       OR NEW.payment_intent_id != OLD.payment_intent_id
       OR NEW.organization_id != OLD.organization_id
@@ -260,9 +260,13 @@ BEGIN
       OR NEW.business_date != OLD.business_date
       OR NEW.paid_at != OLD.paid_at
       OR NEW.created_at != OLD.created_at
-    ) THEN RAISE(ABORT, 'ERR_PAYMENT_TX_IMMUTABLE: succeeded payment_transaction amount, ownership, source or provider cannot be modified')
+    ) THEN RAISE(ABORT, 'ERR_PAYMENT_TX_IMMUTABLE: succeeded or reversed payment_transaction amount, ownership, source or provider cannot be modified')
     WHEN OLD.status = 'succeeded' AND NEW.status = 'failed'
       THEN RAISE(ABORT, 'ERR_PAYMENT_TX_STATUS_INVALID: succeeded payment_transaction cannot revert to failed')
+    WHEN OLD.status = 'reversed' AND NEW.status != 'reversed'
+      THEN RAISE(ABORT, 'ERR_PAYMENT_TX_STATUS_INVALID: reversed payment_transaction is terminal and cannot change status')
+    WHEN OLD.status = 'failed' AND NEW.status = 'reversed'
+      THEN RAISE(ABORT, 'ERR_PAYMENT_TX_STATUS_INVALID: failed payment_transaction cannot transition to reversed')
     WHEN OLD.status = 'succeeded' AND NEW.status = 'reversed' AND EXISTS (
       SELECT 1 FROM refunds r
       WHERE r.payment_transaction_id = OLD.id AND r.status IN ('pending', 'succeeded')
@@ -400,19 +404,24 @@ BEGIN
   SELECT RAISE(ABORT, 'ERR_SETTLEMENT_MUST_START_DRAFT: settlement batch must be created in draft status before adding items and finalizing');
 END;
 
--- 结算批次状态机 + 金额与明细勾稽（单触发器按确定顺序校验：状态流转 → 非草稿不可篡改 → 正式状态净额勾稽 → 正式状态非空明细）
+-- 结算批次状态机 + 金额与明细勾稽（单触发器按确定顺序校验：状态流转 → 禁含明细作废 → 非草稿不可篡改 → 正式状态净额勾稽 → 正式状态非空明细）
+-- 方案 A：禁止已归集流水的正式结算批次（含 pending_payout 等）或仍挂明细的草稿批次直接作废（void）；完整冲正机制留待后续批次实现。
 CREATE TRIGGER trg_settlement_batches_reconcile_update
 BEFORE UPDATE ON settlement_batches
 BEGIN
   SELECT CASE
     WHEN OLD.status = 'draft' AND NEW.status NOT IN ('draft', 'pending_payout', 'carry_forward', 'void')
       THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: draft settlement batch may only transition to pending_payout, carry_forward or void')
-    WHEN OLD.status = 'pending_payout' AND NEW.status NOT IN ('pending_payout', 'transferred', 'settled', 'void')
-      THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: pending_payout settlement batch cannot revert to draft or carry_forward')
+    WHEN OLD.status = 'pending_payout' AND NEW.status NOT IN ('pending_payout', 'transferred', 'settled')
+      THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: pending_payout settlement batch may only transition to transferred or settled; formal batch cannot be voided directly')
     WHEN OLD.status = 'transferred' AND NEW.status NOT IN ('transferred', 'settled')
       THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: transferred settlement batch may only transition to settled')
     WHEN OLD.status IN ('settled', 'carry_forward', 'void') AND NEW.status != OLD.status
       THEN RAISE(ABORT, 'ERR_SETTLEMENT_STATUS_TRANSITION_INVALID: terminal settlement batch status cannot be changed')
+    WHEN NEW.status = 'void' AND EXISTS (
+      SELECT 1 FROM settlement_items
+      WHERE settlement_batch_id = NEW.id
+    ) THEN RAISE(ABORT, 'ERR_SETTLEMENT_VOID_HAS_ITEMS: cannot void settlement batch that still contains settlement_items')
     WHEN OLD.status != 'draft' AND (
       NEW.id != OLD.id
       OR NEW.organization_id != OLD.organization_id
