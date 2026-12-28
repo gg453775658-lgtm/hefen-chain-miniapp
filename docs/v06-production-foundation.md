@@ -11,7 +11,7 @@
 | 编号 | 模块 | 交付文件 | 核心能力 |
 |---|---|---|---|
 | XW-503 | 持续集成 CI | `.github/workflows/ci.yml` | push 到 `XCXxunwei` 及 PR 触发，Node 22 环境下运行 `npm run check` 与 `npm test`，无 secrets、无部署步骤 |
-| XW-504 | 备份与恢复 | `scripts/backup.mjs`、`scripts/restore.mjs`、`server/index.mjs`、`package.json` | 严格 `schema=1` 与业务字段校验、文件名内嵌 SHA-256 完整性校验、独占 `wx` 创建 + `fsync` 落盘、安全轮转（保护源文件与新备份）、服务运行锁防在线恢复覆盖、恢复前自动快照与原子替换 |
+| XW-504 | 备份与恢复 | `server/state-validate.mjs`、`server/locks.mjs`、`scripts/backup.mjs`、`scripts/restore.mjs`、`server/index.mjs`、`package.json` | 共享 `schema=1` 与核心集合深层元素校验（backup/restore/服务启动加载共用）、文件名内嵌 SHA-256 完整性校验、备份目录独占任务锁（覆盖创建+回读校验+轮转，有界等待超时报错）、服务端与 restore 共享独占锁（`wx` + 原子接管残留死锁，锁路径固定由数据文件推导防绕过）、恢复前自动快照与原子替换 |
 | XW-505 | 审计日志地基 | `server/audit.mjs`、`server/index.mjs` | append-only JSON Lines 审计日志（`.data/audit.log`），记录 8 类敏感操作事件，按事件字段白名单过滤、敏感键/正则兜底脱敏、目录 `0700`/文件 `0600` 权限、写入失败不阻断业务并通过 `/api/health` 暴露失败计数与状态 |
 | 测试与文档 | 回归与说明 | `tests/ci-workflow.test.mjs`、`tests/backup-restore.test.mjs`、`tests/audit-log.test.mjs`、`docs/v06-production-foundation.md` | 覆盖 CI 配置校验、备份恢复闭环/校验/锁/轮转边界、审计日志全链路/脱敏/权限/失败可观测 |
 
@@ -47,14 +47,16 @@ npm run backup -- --source .data/demo.json --dir backups --keep 30
 DEMO_DB_PATH=.data/demo.json BACKUP_DIR=backups BACKUP_KEEP=14 npm run backup
 ```
 
-- **严格结构校验**：
-  - 仅允许服务端实际支持的 `schema === 1`（见 `server/index.mjs`），任何非 `1` 版本（如 `schema=2`）均拒绝。
-  - 强制校验核心业务字段存在且类型正确：必要数组字段 `orders`、`ledger`、`batches`、`procurement`；必要对象字段 `banner`（含合法 `kicker`/`title`/`subtitle`/`cta`/`active`）、`storeOps`、`pickupCounters`；可选对象字段 `supply`、`inventory` 存在时亦校验结构类型。
+- **严格结构校验（共享模块 `server/state-validate.mjs`）**：
+  - `scripts/backup.mjs`、`scripts/restore.mjs` 与 `server/index.mjs` 启动加载统一复用 `validateDemoData`。
+  - 仅允许服务端实际支持的 `schema === 1`，任何非 `1` 版本（如 `schema=2`）均拒绝。
+  - 深入校验核心集合元素：`orders`、`procurement`、`ledger`、`batches` 中每个元素必须为非空对象，严格校验唯一 `id`、金额整数分字段类型与业务范围（拒绝字符串、浮点与业务不允许的负数）、状态枚举、关联 `storeId` 合法性以及明细行；同时校验 `banner`、`storeOps`、`pickupCounters` 与可选 `supply`/`inventory` 结构。
+  - 服务端启动加载损坏的数据文件时直接报错退出，避免带病启动后接口返回 500。
 - **SHA-256 校验方式（文件名内嵌）**：
   - 备份时对原始字节流计算 SHA-256 并内嵌至备份文件名尾部（`-sha256-<64位十六进制>.json`），单文件自包含、无需维护额外 sidecar 文件。
-- **并发安全与落盘顺序**：
-  - 使用独占创建标志（`wx`，权限 `0600`）创建备份文件，遇到并发同名冲突自动递增序号或随机后缀重试，绝不覆盖已有备份。
-  - 写入完成后执行 `fsync` 落盘，确认新备份已真实存在且保留份数 `keep >= 1` 有效后，再执行旧备份轮转。
+- **并发任务锁与落盘顺序**：
+  - 对同一备份目录独占获取任务锁（`backups/.backup.lock`，`wx` 写入 PID 与锁令牌，权限 `0600`），覆盖“读取校验 → 独占落盘 → 回读校验 → 轮转删除”全过程；残留死锁可原子接管，锁被存活进程占用时按有界超时（默认 5000ms，可通过 `--lock-timeout` 或 `BACKUP_LOCK_TIMEOUT_MS` 配置）等待，超时明确报错退出不静默。
+  - 备份文件使用独占创建标志（`wx`，权限 `0600`）创建并执行 `fsync` 落盘，随后回读校验 SHA-256 与内部结构无损，确认保留份数 `keep >= 1` 有效后再执行旧备份轮转。
 - **轮转保护规则**：
   - 仅管理 `demo-*.json` 受管备份文件；恢复前生成的 `pre-restore-*.json` 不会被常规轮转误删。
   - **永不删除源文件本身**（即使源文件恰好位于备份目录内也强制保护）。
@@ -64,24 +66,24 @@ DEMO_DB_PATH=.data/demo.json BACKUP_DIR=backups BACKUP_KEEP=14 npm run backup
 
 ### 3.2 恢复数据（`scripts/restore.mjs`）
 
-从指定备份文件恢复目标数据文件，采用“**强检服务锁 → 校验 SHA-256 与数据结构 → 清理残留死锁 → 自动备份当前文件 → 原子落盘替换**”五步安全流程：
+从指定备份文件恢复目标数据文件，采用“**校验 SHA-256 与深层结构 → 独占获取服务锁（含残留死锁原子接管）→ 自动备份当前文件 → 原子落盘替换 → 校验归属后释放锁**”五步安全流程：
 
 ```bash
 # 必须先停止正在运行的演示服务，再执行恢复
 npm run restore -- --from backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json
 
-# 指定目标路径、恢复前快照目录与锁文件路径
-npm run restore -- --from backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json --target .data/demo.json --backup-dir backups --lock .data/server.lock
+# 指定目标数据文件路径与恢复前快照目录（锁路径固定推导为目标文件同目录 server.lock，禁止自定义覆盖）
+npm run restore -- --from backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json --target .data/demo.json --backup-dir backups
 
 # 或通过环境变量指定
-RESTORE_FROM=backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json DEMO_DB_PATH=.data/demo.json SERVER_LOCK_PATH=.data/server.lock npm run restore
+RESTORE_FROM=backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json DEMO_DB_PATH=.data/demo.json npm run restore
 ```
 
-- **强制要求先停止服务（在线恢复锁保护）**：
-  - `node server/index.mjs` 启动监听时自动在数据文件同目录写入运行锁 `.data/server.lock`（记录当前 `pid`、数据文件路径、启动时间与锁令牌），正常关闭（`SIGINT` / `SIGTERM` / `server.close`）时自动删除。
-  - **执行恢复前必须先停止正在运行的演示服务**。`scripts/restore.mjs` 启动时强制检查锁文件：
-    - 若锁文件存在且对应 PID 进程存活，**立即拒绝恢复**（非零退出码，绝不触碰目标文件），并提示先停服务，防止服务内存中的旧状态在下次写请求时覆盖刚恢复的磁盘文件。
-    - 若锁文件残留但对应 PID 进程已不存在（例如服务异常崩溃残留），允许恢复并在校验通过后自动清理该残留锁文件。
+- **服务与恢复完整互斥锁保护（`server/locks.mjs`）**：
+  - 锁路径固定由目标数据文件路径推导为 `<dirname(dbPath)>/server.lock`，**禁止**通过 `--lock`、选项 `lockPath` 或环境变量 `SERVER_LOCK_PATH` 传入空路径或自定义错误路径绕过。
+  - `node server/index.mjs` 启动时**先**以 `wx` 独占获取 `server.lock`（记录 `pid`、启动时间、`token`、`owner`、`dbPath`）再加载数据与监听；同一数据文件启动第二个实例时立即报错退出，退出时仅在 `pid` 与 `token` 一致时才删除自身持有的锁。
+  - `scripts/restore.mjs` 恢复时**独占获取并持有同一把 `server.lock` 至原子落盘完成**；服务运行中拒绝恢复，恢复持锁期间拒绝服务启动。
+  - 若锁文件残留且对应 PID 进程已退出，通过 `.reclaim` 接管锁复核并原子接管，避免并发竞态误删存活进程刚创建的新锁。
 - **SHA-256 校验与旧备份策略**：
   - 恢复时从文件名提取内嵌 SHA-256 并与文件内容实际摘要比对；任何篡改或损坏均立即拒绝恢复，**原目标文件保持原样不动**。
   - **无校验值的旧备份策略：明确拒绝**。若待恢复文件缺少 `-sha256-<64位十六进制>.json` 内嵌校验值，脚本在基础结构检查后明确拒绝恢复并提示使用新版带校验备份，避免未经完整性校验的文件覆盖业务数据。

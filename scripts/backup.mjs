@@ -15,26 +15,23 @@ import {
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SUPPORTED_SCHEMA_VERSION, validateDemoData } from '../server/state-validate.mjs';
+import {
+  acquireExclusiveLock,
+  deriveBackupLockPath,
+  isProcessAlive,
+} from '../server/locks.mjs';
+
+export { SUPPORTED_SCHEMA_VERSION, validateDemoData, deriveBackupLockPath };
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_SOURCE = resolve(root, '.data/demo.json');
 export const DEFAULT_BACKUP_DIR = resolve(root, 'backups');
 export const DEFAULT_KEEP = 30;
-export const SUPPORTED_SCHEMA_VERSION = 1;
+export const DEFAULT_BACKUP_LOCK_TIMEOUT_MS = 5000;
 
 const MANAGED_BACKUP_RE = /^demo-\d{8}-\d{6}-\d{3}-(?:\d{2}|[0-9a-f]{6})(?:-sha256-[0-9a-f]{64})?\.json$/i;
 const EMBEDDED_SHA256_RE = /-sha256-([0-9a-f]{64})\.json$/i;
-
-const REQUIRED_ARRAY_FIELDS = ['orders', 'ledger', 'batches', 'procurement'];
-const REQUIRED_OBJECT_FIELDS = ['banner', 'storeOps', 'pickupCounters'];
-
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function hasOwn(obj, key) {
-  return Object.prototype.hasOwnProperty.call(obj, key);
-}
 
 export function computeSha256(content) {
   return createHash('sha256').update(content).digest('hex');
@@ -61,69 +58,6 @@ export function formatBeijingTimestamp(date = new Date()) {
   const hour = get('hour') === '24' ? '00' : get('hour');
   const ms = String(date.getMilliseconds()).padStart(3, '0');
   return `${get('year')}${get('month')}${get('day')}-${hour}${get('minute')}${get('second')}-${ms}`;
-}
-
-export function validateDemoData(raw) {
-  if (typeof raw !== 'string' || raw.trim().length === 0) {
-    throw new Error('备份文件内容为空，校验失败');
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new Error(`JSON 解析失败: ${err.message}`);
-  }
-  if (!isPlainObject(parsed)) {
-    throw new Error('数据根节点必须是 JSON 对象');
-  }
-  if (!hasOwn(parsed, 'schema') || parsed.schema !== SUPPORTED_SCHEMA_VERSION) {
-    throw new Error(
-      `不支持的 schema 版本（仅支持 schema=${SUPPORTED_SCHEMA_VERSION}），收到: ${JSON.stringify(parsed.schema)}`
-    );
-  }
-
-  for (const field of REQUIRED_ARRAY_FIELDS) {
-    if (!hasOwn(parsed, field) || !Array.isArray(parsed[field])) {
-      throw new Error(`缺少必要数组字段或类型异常: ${field}（应为数组）`);
-    }
-  }
-
-  for (const field of REQUIRED_OBJECT_FIELDS) {
-    if (!hasOwn(parsed, field) || !isPlainObject(parsed[field])) {
-      throw new Error(`缺少必要对象字段或类型异常: ${field}（应为对象）`);
-    }
-  }
-
-  const { banner } = parsed;
-  if (
-    typeof banner.kicker !== 'string'
-    || typeof banner.title !== 'string'
-    || banner.title.trim().length === 0
-    || typeof banner.subtitle !== 'string'
-    || typeof banner.cta !== 'string'
-    || banner.cta.trim().length === 0
-    || typeof banner.active !== 'boolean'
-  ) {
-    throw new Error('必要字段 banner 结构异常（需包含合法的 kicker/title/subtitle/cta/active）');
-  }
-
-  if (parsed.supply !== undefined) {
-    if (!isPlainObject(parsed.supply)) {
-      throw new Error('可选字段 supply 格式异常，应为对象');
-    }
-    if (parsed.supply.wallets !== undefined && !isPlainObject(parsed.supply.wallets)) {
-      throw new Error('字段 supply.wallets 格式异常，应为对象');
-    }
-    if (parsed.supply.paymentEvents !== undefined && !Array.isArray(parsed.supply.paymentEvents)) {
-      throw new Error('字段 supply.paymentEvents 格式异常，应为数组');
-    }
-  }
-
-  if (parsed.inventory !== undefined && !isPlainObject(parsed.inventory)) {
-    throw new Error('可选字段 inventory 格式异常，应为对象');
-  }
-
-  return parsed;
 }
 
 function buildBackupFilename(prefix, stamp, seqToken, sha256) {
@@ -226,6 +160,15 @@ export function parseKeepCount(value, fallback = DEFAULT_KEEP) {
   return n;
 }
 
+export function parseLockTimeoutMs(value, fallback = DEFAULT_BACKUP_LOCK_TIMEOUT_MS) {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 10 || n > 600_000) {
+    throw new Error(`备份锁等待超时 lockTimeoutMs 必须是 10..600000 之间的整数毫秒，收到: ${value}`);
+  }
+  return n;
+}
+
 function getFileIdentity(filePath) {
   const abs = resolve(filePath);
   let real = abs;
@@ -256,71 +199,115 @@ export function runBackup({
   source,
   backupDir,
   keep,
+  lockTimeoutMs,
+  catalog,
+  isAlive = isProcessAlive,
   now = new Date(),
   env = process.env,
 } = {}) {
   const sourcePath = resolve(source || env.DEMO_DB_PATH || env.BACKUP_SOURCE || DEFAULT_SOURCE);
   const targetDir = resolve(backupDir || env.BACKUP_DIR || DEFAULT_BACKUP_DIR);
   const keepCount = parseKeepCount(keep ?? env.BACKUP_KEEP, DEFAULT_KEEP);
+  const timeoutMs = parseLockTimeoutMs(lockTimeoutMs ?? env.BACKUP_LOCK_TIMEOUT_MS, DEFAULT_BACKUP_LOCK_TIMEOUT_MS);
 
   if (!existsSync(sourcePath)) {
     throw new Error(`源文件不存在: ${sourcePath}`);
   }
 
-  const rawBuf = readFileSync(sourcePath);
-  const raw = rawBuf.toString('utf8');
-  const parsed = validateDemoData(raw);
-  const sha256 = computeSha256(rawBuf);
+  // 先预校验源文件结构，避免损坏源文件时提前创建空备份目录或无谓竞争锁。
+  const preRawBuf = readFileSync(sourcePath);
+  validateDemoData(preRawBuf.toString('utf8'), { catalog, env });
 
   mkdirSync(targetDir, { recursive: true });
-  const backupPath = createExclusiveBackupFile(targetDir, rawBuf, {
-    prefix: 'demo',
-    now,
-    sha256,
+  const backupLockPath = deriveBackupLockPath(targetDir);
+  const lockHandle = acquireExclusiveLock(backupLockPath, {
+    owner: 'backup',
+    meta: { backupDir: targetDir, sourcePath },
+    now: () => (now instanceof Date ? now : new Date()),
+    isAlive,
+    timeoutMs,
+    onConflictMessage: (existing, { timedOut }) => (
+      timedOut
+        ? `获取备份目录独占锁超时（${timeoutMs}ms）：${backupLockPath} 正被存活进程 PID=${existing.pid} 占用`
+        : `备份目录独占锁被占用：${backupLockPath}（PID=${existing.pid}）`
+    ),
   });
-  const sizeBytes = statSync(backupPath).size;
 
-  // 删除旧备份前再次确认保留份数有效且本次新备份已落盘存在
-  if (!Number.isInteger(keepCount) || keepCount < 1) {
-    throw new Error(`无效的保留份数 keep: ${keepCount}`);
-  }
-  if (!existsSync(backupPath)) {
-    throw new Error(`新备份文件未落盘，终止轮转: ${backupPath}`);
-  }
+  try {
+    // 在备份目录独占锁保护下执行完整的 读取 → 校验 → 独占落盘 → 回读校验 → 轮转删除。
+    const rawBuf = readFileSync(sourcePath);
+    const raw = rawBuf.toString('utf8');
+    const parsed = validateDemoData(raw, { catalog, env });
+    const sha256 = computeSha256(rawBuf);
 
-  const sourceId = getFileIdentity(sourcePath);
-  const newBackupId = getFileIdentity(backupPath);
+    const backupPath = createExclusiveBackupFile(targetDir, rawBuf, {
+      prefix: 'demo',
+      now,
+      sha256,
+    });
 
-  // 仅列举受管备份文件；源文件与本次新生成的备份永远受保护，不参与本轮删除。
-  const otherManaged = readdirSync(targetDir)
-    .filter(name => MANAGED_BACKUP_RE.test(name))
-    .map(name => ({ name, fullPath: join(targetDir, name), id: getFileIdentity(join(targetDir, name)) }))
-    .filter(entry => !isSameFileIdentity(entry.id, sourceId) && !isSameFileIdentity(entry.id, newBackupId))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  // 本次新备份占 1 个保留名额，其余旧备份最多保留 keepCount - 1 份
-  const maxOtherToKeep = keepCount - 1;
-  const removedFiles = [];
-  if (otherManaged.length > maxOtherToKeep) {
-    const excess = otherManaged.slice(0, otherManaged.length - maxOtherToKeep);
-    for (const entry of excess) {
-      if (isSameFileIdentity(entry.id, sourceId) || isSameFileIdentity(entry.id, newBackupId)) {
-        continue;
+    // 回读校验新落盘的备份文件，确认完整落盘且摘要与内部结构无损后再允许轮转旧备份。
+    try {
+      const writtenBuf = readFileSync(backupPath);
+      const writtenSha256 = computeSha256(writtenBuf);
+      if (writtenSha256 !== sha256) {
+        throw new Error(`新备份文件落盘后 SHA-256 校验不一致: 期望 ${sha256}，实际 ${writtenSha256}`);
       }
-      unlinkSync(entry.fullPath);
-      removedFiles.push(entry.fullPath);
+      validateDemoData(writtenBuf.toString('utf8'), { catalog, env });
+    } catch (verifyErr) {
+      try { unlinkSync(backupPath); } catch { /* ignore */ }
+      throw verifyErr;
     }
-  }
 
-  return {
-    sourcePath,
-    backupPath,
-    sizeBytes,
-    schema: parsed.schema,
-    sha256,
-    keptCount: 1 + (otherManaged.length - removedFiles.length),
-    removedFiles,
-  };
+    const sizeBytes = statSync(backupPath).size;
+
+    // 删除旧备份前再次确认保留份数有效且本次新备份已落盘存在
+    if (!Number.isInteger(keepCount) || keepCount < 1) {
+      throw new Error(`无效的保留份数 keep: ${keepCount}`);
+    }
+    if (!existsSync(backupPath)) {
+      throw new Error(`新备份文件未落盘，终止轮转: ${backupPath}`);
+    }
+
+    const sourceId = getFileIdentity(sourcePath);
+    const newBackupId = getFileIdentity(backupPath);
+
+    // 仅列举受管备份文件；源文件与本次新生成的备份永远受保护，不参与本轮删除。
+    const otherManaged = readdirSync(targetDir)
+      .filter(name => MANAGED_BACKUP_RE.test(name))
+      .map(name => ({ name, fullPath: join(targetDir, name), id: getFileIdentity(join(targetDir, name)) }))
+      .filter(entry => !isSameFileIdentity(entry.id, sourceId) && !isSameFileIdentity(entry.id, newBackupId))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    // 本次新备份占 1 个保留名额，其余旧备份最多保留 keepCount - 1 份
+    const maxOtherToKeep = keepCount - 1;
+    const removedFiles = [];
+    if (otherManaged.length > maxOtherToKeep) {
+      const excess = otherManaged.slice(0, otherManaged.length - maxOtherToKeep);
+      for (const entry of excess) {
+        if (isSameFileIdentity(entry.id, sourceId) || isSameFileIdentity(entry.id, newBackupId)) {
+          continue;
+        }
+        unlinkSync(entry.fullPath);
+        removedFiles.push(entry.fullPath);
+      }
+    }
+
+    return {
+      sourcePath,
+      backupPath,
+      sizeBytes,
+      schema: parsed.schema,
+      sha256,
+      keptCount: 1 + (otherManaged.length - removedFiles.length),
+      removedFiles,
+      lockPath: backupLockPath,
+      staleLockCleared: lockHandle.staleLockCleared,
+      staleLockPid: lockHandle.staleLockPid,
+    };
+  } finally {
+    lockHandle.release();
+  }
 }
 
 function parseCliArgs(argv) {
@@ -352,6 +339,10 @@ function parseCliArgs(argv) {
       opts.keep = arg.slice('--keep='.length);
     } else if (arg.startsWith('--retain=')) {
       opts.keep = arg.slice('--retain='.length);
+    } else if (arg === '--lock-timeout') {
+      opts.lockTimeoutMs = argv[++i];
+    } else if (arg.startsWith('--lock-timeout=')) {
+      opts.lockTimeoutMs = arg.slice('--lock-timeout='.length);
     } else if (!arg.startsWith('-')) {
       positional.push(arg);
     } else {
@@ -366,8 +357,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const opts = parseCliArgs(process.argv.slice(2));
     if (opts.help) {
-      console.log('用法: node scripts/backup.mjs [--source .data/demo.json] [--dir backups] [--keep 30]');
-      console.log('环境变量: DEMO_DB_PATH / BACKUP_SOURCE, BACKUP_DIR, BACKUP_KEEP');
+      console.log('用法: node scripts/backup.mjs [--source .data/demo.json] [--dir backups] [--keep 30] [--lock-timeout 5000]');
+      console.log('环境变量: DEMO_DB_PATH / BACKUP_SOURCE, BACKUP_DIR, BACKUP_KEEP, BACKUP_LOCK_TIMEOUT_MS');
       process.exit(0);
     }
     const result = runBackup(opts);

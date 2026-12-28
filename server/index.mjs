@@ -1,9 +1,10 @@
 import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCatalog } from './catalog.mjs';
+import { validateDemoData } from './state-validate.mjs';
+import { acquireExclusiveLock, deriveServerLockPath } from './locks.mjs';
 import {
   Fault, requireThat, bizDate, storeById, seedState,
   createOrder, payOrder, refundOrder, changeStatus, settle,
@@ -49,8 +50,7 @@ function load(db, now, catalog) {
   let raw;
   try { raw = readFileSync(db, 'utf8'); }
   catch (error) { if (error.code === 'ENOENT') return seedState(now, catalog); throw error; }
-  const state = JSON.parse(raw);
-  if (state.schema !== 1) throw Error('Unsupported demo file schema');
+  const state = validateDemoData(raw, { catalog });
   // 升级兼容：将旧版未含配方字段的待付款占用迁移为完整占用，无法满足配方库存时直接失效以便重下单。
   migrateLegacyHolds(state, now, catalog);
   return state;
@@ -94,48 +94,63 @@ function publicLogistics(order) {
 }
 
 export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog, auditLogPath, lockPath } = {}) {
-  const activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
-  const { stores, products } = activeCatalog;
-  let state = load(db, now(), activeCatalog);
-  const auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
-  const resolvedAuditPath = auditLogPath !== undefined
-    ? auditLogPath
-    : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : (typeof db === 'string' ? resolve(dirname(db), 'audit.log') : null));
-  const audit = createAuditLogger({ filePath: resolvedAuditPath, now });
-  const resolvedLockPath = lockPath !== undefined
-    ? (lockPath ? resolve(lockPath) : null)
-    : (env?.SERVER_LOCK_PATH ? resolve(env.SERVER_LOCK_PATH) : (typeof db === 'string' ? resolve(dirname(db), 'server.lock') : null));
-  const lockToken = randomBytes(8).toString('hex');
-  let lockOwned = false;
+  if (lockPath !== undefined) {
+    throw new Error('禁止自定义服务锁路径（lockPath），服务锁路径固定由数据文件路径推导');
+  }
+  if (env && Object.prototype.hasOwnProperty.call(env, 'SERVER_LOCK_PATH') && env.SERVER_LOCK_PATH !== undefined) {
+    throw new Error('禁止通过环境变量 SERVER_LOCK_PATH 自定义服务锁路径，服务锁路径固定由数据文件路径推导');
+  }
+  if (db !== null && (typeof db !== 'string' || db.trim() === '')) {
+    throw new Error('数据文件路径 db 无效');
+  }
 
-  function acquireServerLock() {
-    if (!resolvedLockPath) return;
-    mkdirSync(dirname(resolvedLockPath), { recursive: true });
-    const payload = JSON.stringify({
-      pid: process.pid,
-      dbPath: typeof db === 'string' ? resolve(db) : null,
-      startedAt: now().toISOString(),
-      token: lockToken,
-    }, null, 2);
-    const tmpLock = `${resolvedLockPath}.${process.pid}.${lockToken}.tmp`;
-    writeFileSync(tmpLock, payload, { mode: 0o600 });
-    renameSync(tmpLock, resolvedLockPath);
-    lockOwned = true;
-    process.on('exit', releaseServerLock);
+  const resolvedDbPath = typeof db === 'string' ? resolve(db) : null;
+  const resolvedLockPath = resolvedDbPath ? deriveServerLockPath(resolvedDbPath) : null;
+
+  // 服务启动先独占获取数据目录锁，再加载数据与监听，杜绝双实例同库或恢复期并发启动。
+  let lockHandle = null;
+  if (resolvedLockPath) {
+    lockHandle = acquireExclusiveLock(resolvedLockPath, {
+      owner: 'server',
+      meta: { dbPath: resolvedDbPath },
+      now,
+      timeoutMs: 0,
+      onConflictMessage: existing => (
+        existing.owner === 'restore'
+          ? `检测到数据恢复任务正在执行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝启动服务，请等待恢复完成后再启动！`
+          : `检测到同一数据文件已有存活服务实例在运行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝重复启动！`
+      ),
+    });
   }
 
   function releaseServerLock() {
     process.off('exit', releaseServerLock);
-    if (!resolvedLockPath || !lockOwned) return;
-    lockOwned = false;
-    try {
-      const current = JSON.parse(readFileSync(resolvedLockPath, 'utf8'));
-      if (current && current.token === lockToken) {
-        unlinkSync(resolvedLockPath);
-      }
-    } catch {
-      // 锁文件已被外部清理或不存在，忽略即可
+    if (lockHandle) {
+      lockHandle.release();
     }
+  }
+  if (lockHandle) {
+    process.on('exit', releaseServerLock);
+  }
+
+  let activeCatalog;
+  let stores;
+  let products;
+  let state;
+  let auth;
+  let audit;
+  try {
+    activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
+    ({ stores, products } = activeCatalog);
+    state = load(resolvedDbPath, now(), activeCatalog);
+    auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
+    const resolvedAuditPath = auditLogPath !== undefined
+      ? auditLogPath
+      : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : (resolvedDbPath ? resolve(dirname(resolvedDbPath), 'audit.log') : null));
+    audit = createAuditLogger({ filePath: resolvedAuditPath, now });
+  } catch (err) {
+    releaseServerLock();
+    throw err;
   }
 
   const server = createServer(async (req, res) => {
@@ -490,7 +505,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         }
       }
 
-      persist(db, next); state = next;
+      persist(resolvedDbPath, next); state = next;
       if (auditEntry) audit.log(auditEntry);
       return json(res, result);
     } catch (error) {
@@ -502,23 +517,37 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
     }
   });
 
-  server.on('listening', acquireServerLock);
+  server.on('error', () => {
+    if (!server.listening) releaseServerLock();
+  });
   server.on('close', releaseServerLock);
   return server;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const port = Number(process.env.PORT || 8787);
-  const server = createDemoServer();
+  const port = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8787;
+  const cliDb = process.env.DEMO_DB_PATH ? resolve(process.env.DEMO_DB_PATH) : defaultDb;
+  let server;
+  try {
+    server = createDemoServer({ db: cliDb });
+  } catch (err) {
+    console.error(`启动失败: ${err.message}`);
+    process.exit(1);
+  }
   const shutdown = () => {
     server.close(() => process.exit(0));
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+  server.on('error', err => {
+    console.error(`服务监听失败: ${err.message}`);
+    process.exit(1);
+  });
   server.listen(port, '127.0.0.1', () => {
+    const actualPort = server.address()?.port ?? port;
     console.log('河粉工厂｜本地模拟已启动：');
-    console.log('  顾客点单：http://127.0.0.1:' + port + '/');
-    console.log('  门店工作台：http://127.0.0.1:' + port + '/store');
-    console.log('  总部运营：http://127.0.0.1:' + port + '/hq');
+    console.log('  顾客点单：http://127.0.0.1:' + actualPort + '/');
+    console.log('  门店工作台：http://127.0.0.1:' + actualPort + '/store');
+    console.log('  总部运营：http://127.0.0.1:' + actualPort + '/hq');
   });
 }
