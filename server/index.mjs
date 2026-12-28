@@ -279,9 +279,11 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           else {
             result = supplyReceipt(next, who.storeId, orderId, body, clock, activeCatalog, who.username);
             if (result.applied) {
+              const stage = result.receiptStage || result.phase || 'initial';
               acceptProcurementStock(next, result.order, result.accepted, clock, activeCatalog, {
                 receiptKey: result.receiptKey,
-                movementKind: result.phase === 'reship' ? 'supply_reship_receipt' : 'supply_receipt',
+                receiptStage: stage,
+                movementKind: stage === 'reship' ? 'supply_reship_receipt' : 'supply_receipt',
               });
             }
           }

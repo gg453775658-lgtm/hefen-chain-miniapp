@@ -472,8 +472,9 @@ export function exportReportCsv(state, type, options = {}, now = new Date(), cat
     headers = [
       '门店编号', '门店名称', '门店类型', '有效采购单数', '待审批单数',
       '采购总额（人民币元）', '已付净额（人民币元）', '待付金额（人民币元）',
-      '差异总额（人民币元）', '待处理差异（人民币元）', '已确认冲销（人民币元）',
-      '已补发差异（人民币元）', '净应付（人民币元）',
+      '差异总额（人民币元）', '待处理（人民币元）', '已确认冲销（人民币元）',
+      '已补发待签收（人民币元）', '补发已签收（人民币元）', '核实闭环（不冲销）（人民币元）',
+      '净应付（人民币元）',
     ];
     rows = report.procurement.stores.map(r => [
       r.storeId,
@@ -487,7 +488,9 @@ export function exportReportCsv(state, type, options = {}, now = new Date(), cat
       numCell(formatFenYuan(r.discrepancyFen)),
       numCell(formatFenYuan(r.pendingDiscrepancyFen)),
       numCell(formatFenYuan(r.offsetConfirmedFen)),
-      numCell(formatFenYuan(r.reshippedDiscrepancyFen)),
+      numCell(formatFenYuan(r.reshipPendingFen)),
+      numCell(formatFenYuan(r.reshipReceivedFen)),
+      numCell(formatFenYuan(r.closedNoOffsetDiscrepancyFen)),
       numCell(formatFenYuan(r.netPayableFen)),
     ]);
     const t = report.procurement.totals;
@@ -503,7 +506,9 @@ export function exportReportCsv(state, type, options = {}, now = new Date(), cat
       numCell(formatFenYuan(t.discrepancyFen)),
       numCell(formatFenYuan(t.pendingDiscrepancyFen)),
       numCell(formatFenYuan(t.offsetConfirmedFen)),
-      numCell(formatFenYuan(t.reshippedDiscrepancyFen)),
+      numCell(formatFenYuan(t.reshipPendingFen)),
+      numCell(formatFenYuan(t.reshipReceivedFen)),
+      numCell(formatFenYuan(t.closedNoOffsetDiscrepancyFen)),
       numCell(formatFenYuan(t.netPayableFen)),
     ]);
   } else if (reportType === 'inventory') {

@@ -481,16 +481,18 @@ test('v0.5 签收差异闭环：短少与破损差异单（待处理/已确认�
     note: '尝试重复冲销',
   }, hq.headers)).status, 409);
 
-  // P1-05 补发签收：门店对补发部分再次签收入库后才闭环，重复提交幂等不重复入库
+  // P1-05 补发签收：门店须显式声明 receiptStage: 'reship' 对补发部分签收入库后才闭环，重复提交幂等不重复入库
   const reshipReceipt = await call('/api/supply/orders/' + poDmg.id + '/receipt', {
     items: [{ productId: 'pickles', acceptedQty: 1 }],
     note: '补发酸笋已签收',
+    receiptStage: 'reship',
   }, lx.headers);
   assert.equal(reshipReceipt.status, 200);
   assert.equal(reshipReceipt.data.order.discrepancy.status, 'reship_received');
   assert.equal((await call('/api/supply/orders/' + poDmg.id + '/receipt', {
     items: [{ productId: 'pickles', acceptedQty: 1 }],
     note: '补发酸笋已签收',
+    receiptStage: 'reship',
   }, lx.headers)).status, 200);
   const storeAfterReshipReceipt = (await call('/api/procurement', undefined, lx.headers)).data;
   assert.equal(storeAfterReshipReceipt.inventory.supplies.find(x => x.productId === 'pickles').qty, 2);

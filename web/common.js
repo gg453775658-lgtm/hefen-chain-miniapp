@@ -75,7 +75,7 @@
     reship_pending: '已补发待签收',
     reship_received: '补发已签收',
     reshipped: '已补发待签收',
-    closed_no_offset: '已核实闭环（无冲销）'
+    closed_no_offset: '核实闭环（不冲销）'
   };
   const discrepancyState = s => E(discrepancyStatusLabels[s] || s || '待处理');
 

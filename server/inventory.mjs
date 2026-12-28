@@ -8,6 +8,8 @@ import {
 import {
   requireThat,
   Fault,
+  bizDate,
+  offsetDate,
   getStoreOps,
   safeAdd,
   safeSub,
@@ -377,18 +379,22 @@ export function restoreRetail(state, order, now, catalog = defaultCatalog, { pre
   return true;
 }
 
-export function acceptProcurementStock(state, order, items, now, catalog = defaultCatalog, { receiptKey, movementKind } = {}) {
+export function acceptProcurementStock(state, order, items, now, catalog = defaultCatalog, { receiptKey, movementKind, receiptStage } = {}) {
   const inventory = row(state, order.storeId, catalog);
   prune(inventory, now);
   const key = typeof receiptKey === 'string' && receiptKey.length > 0 ? receiptKey : order.id;
   if (inventory.receipts[key]) return false;
-  const kind = movementKind || 'supply_receipt';
+  const stage = (receiptStage === 'reship' || movementKind === 'supply_reship_receipt' || key.endsWith(':reship'))
+    ? 'reship'
+    : 'initial';
+  const kind = movementKind || (stage === 'reship' ? 'supply_reship_receipt' : 'supply_receipt');
   const perCase = ricePerCaseGrams(catalog);
   let nextRice = inventory.riceGrams;
   const nextSupplies = { ...inventory.supplies };
   const pendingMovements = [];
   const pendingBatches = [];
   const at = now.toISOString();
+  const productionDate = bizDate(now);
   for (const line of items) {
     requireThat(Number.isSafeInteger(line.acceptedQty) && line.acceptedQty >= 0 && line.acceptedQty <= 99, '实收数量无效', 400);
     if (line.acceptedQty <= 0) continue;
@@ -404,17 +410,19 @@ export function acceptProcurementStock(state, order, items, now, catalog = defau
     }
     const supplyDef = (catalog.supplies || []).find(x => x.id === line.productId);
     const shelfLifeDays = Number.isSafeInteger(supplyDef?.shelfLifeDays) && supplyDef.shelfLifeDays > 0 ? supplyDef.shelfLifeDays : 30;
-    const productionDate = at.slice(0, 10);
-    const expiry = new Date(now.getTime() + shelfLifeDays * 86400000);
+    const expiryDate = offsetDate(productionDate, shelfLifeDays);
     pendingBatches.push({
-      batchNo: (order.number || order.id) + '-' + line.productId,
+      batchNo: (order.number || order.id) + '-' + line.productId + '-' + stage,
+      receiptStage: stage,
+      recordType: 'inbound_batch_history',
       productId: line.productId,
       name: supplyDef?.name || line.productId,
       qty: line.acceptedQty,
+      receivedQty: line.acceptedQty,
       unit: supplyDef?.unit || '',
       productionDate,
       shelfLifeDays,
-      expiryDate: expiry.toISOString().slice(0, 10),
+      expiryDate,
       receivedAt: at,
       orderId: order.id,
       simulated: true,
@@ -500,6 +508,23 @@ export function inventoryView(state, storeId, now, catalog = defaultCatalog) {
     });
   }
 
+  const todayBizDate = bizDate(now);
+  const todayUtcMs = Date.parse(todayBizDate + 'T00:00:00Z');
+  const allBatches = (r.batches || []).map(b => {
+    const daysLeft = Math.round((Date.parse(b.expiryDate + 'T00:00:00Z') - todayUtcMs) / 86400000);
+    return {
+      ...b,
+      receivedQty: b.receivedQty ?? b.qty,
+      recordType: b.recordType || 'inbound_batch_history',
+      daysLeft,
+      expiringSoon: daysLeft >= 0 && daysLeft <= 3,
+      expired: daysLeft < 0,
+    };
+  });
+  const expiringBatches = allBatches
+    .filter(b => b.expiringSoon || b.expired)
+    .sort((a, b) => a.daysLeft - b.daysLeft || String(a.expiryDate).localeCompare(String(b.expiryDate)));
+
   return {
     storeId,
     storeName,
@@ -511,17 +536,19 @@ export function inventoryView(state, storeId, now, catalog = defaultCatalog) {
     ingredients,
     lowStockItems,
     lowStockCount: lowStockItems.length,
-    expiringCount: (r.batches || []).filter(b => { const d = Math.ceil((Date.parse(b.expiryDate + 'T00:00:00Z') - Date.parse(now.toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000); return d <= 3; }).length,
+    totalBatchCount: allBatches.length,
+    expiringCount: expiringBatches.length,
+    expiredCount: expiringBatches.filter(b => b.expired).length,
+    expiringSoonCount: expiringBatches.filter(b => b.expiringSoon).length,
+    batchTrackingNote: '入库批次记录（模拟，按北京时间计算生产/到期日期；仅记录历史入库量，暂未追踪批次实际消耗剩余量）',
     supplies: catalog.supplies.filter(x => x.id !== 'rice-pho').map(x => ({
       productId: x.id,
       name: x.name,
       qty: r.supplies[x.id] || 0,
       unit: x.unit,
     })),
-    batches: (r.batches || []).map(b => {
-      const daysLeft = Math.ceil((Date.parse(b.expiryDate + 'T00:00:00Z') - Date.parse(now.toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000);
-      return { ...b, daysLeft, expiringSoon: daysLeft >= 0 && daysLeft <= 3, expired: daysLeft < 0 };
-    }).slice(-50).reverse(),
+    expiringBatches,
+    batches: allBatches.slice(-50).reverse(),
     movements: r.movements.slice(-30).reverse(),
   };
 }
@@ -529,18 +556,22 @@ export function inventoryView(state, storeId, now, catalog = defaultCatalog) {
 export function hqLowStockSummary(state, now, catalog = defaultCatalog) {
   const inventories = catalog.stores.map(store => inventoryView(state, store.id, now, catalog));
   const items = inventories.flatMap(inv => inv.lowStockItems);
+  const expiringBatches = inventories
+    .flatMap(inv => inv.expiringBatches.map(b => ({ storeId: inv.storeId, storeName: inv.storeName, ...b })))
+    .sort((a, b) => a.daysLeft - b.daysLeft || String(a.expiryDate).localeCompare(String(b.expiryDate)));
   return {
     totalAlertCount: items.length,
     soldOutCount: items.filter(x => x.soldOut).length,
     affectedStoreCount: inventories.filter(inv => inv.lowStockCount > 0).length,
     items,
-    expiringBatches: inventories.flatMap(inv => inv.batches.filter(b => b.expiringSoon || b.expired).map(b => ({ storeId: inv.storeId, storeName: inv.storeName, ...b }))),
+    expiringBatchCount: expiringBatches.length,
+    expiringBatches,
     byStore: inventories.map(inv => ({
       storeId: inv.storeId,
       storeName: inv.storeName,
       lowStockCount: inv.lowStockCount,
       items: inv.lowStockItems,
-      expiringCount: inv.batches.filter(b => b.expiringSoon || b.expired).length,
+      expiringCount: inv.expiringCount,
     })),
   };
 }

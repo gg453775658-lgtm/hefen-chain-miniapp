@@ -12,7 +12,8 @@ test('批次保质期：签收生成批次号/生产日期/到期，临期提醒
   const inv = inventoryView(state, 'longxu', now);
   assert.equal(inv.batches.length, 2);
   const rice = inv.batches.find(b => b.productId === 'rice-pho');
-  assert.equal(rice.batchNo, 'PO261228-001-rice-pho');
+  assert.equal(rice.batchNo, 'PO261228-001-rice-pho-initial');
+  assert.equal(rice.receiptStage, 'initial');
   assert.equal(rice.shelfLifeDays, 3);
   assert.equal(rice.expiringSoon, true);
   assert.equal(rice.simulated, true);

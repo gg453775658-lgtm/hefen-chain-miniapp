@@ -9,6 +9,7 @@ export const DISCREPANCY_STATUSES=Object.freeze({
   RESHIP_RECEIVED:'reship_received',
   CLOSED_NO_OFFSET:'closed_no_offset',
 });
+const VALID_DISCREPANCY_STATUSES=new Set(Object.values(DISCREPANCY_STATUSES));
 const CLOSED_DISCREPANCY_STATUSES=new Set([
   DISCREPANCY_STATUSES.OFFSET_CONFIRMED,
   DISCREPANCY_STATUSES.RESHIP_RECEIVED,
@@ -77,6 +78,14 @@ function hydrateDiscrepancy(o,now){
         d.resolvedBy=null;
         if(o.deliveryStatus==='received_with_issue')o.deliveryStatus='reship_pending';
       }
+    }
+    // 防御性规范化：确保所有历史/异常状态值均归入五类标准差异状态之一。
+    if(!VALID_DISCREPANCY_STATUSES.has(d.status)){
+      d.status=inferStatusFromLegacyResolution({
+        status:d.status,
+        refundFen:d.refundFen||0,
+        reshipReceivedAt:d.reshipReceivedAt||o.reshipReceivedAt||null,
+      });
     }
     // 兼容修复：旧版 resolve_issue 曾仅写 issueResolution 而将 discrepancy.status 留在 pending，加载时自动统一。
     if(d.status===DISCREPANCY_STATUSES.PENDING && o.issueResolution){
@@ -240,25 +249,22 @@ export function supplyPayables(s,storeId=null,now=new Date(),catalog=defaultCata
     const totalPurchaseFen=safeSum(effectiveOrders.map(o=>o.totalFen),'门店采购总额');
     const paidOrders=effectiveOrders.filter(o=>Boolean(o.paidAt)||['paid','partially_refunded','refunded'].includes(o.paymentStatus));
     const grossPaidFen=safeSum(paidOrders.map(o=>o.totalFen),'门店累计实付金额');
-    const offsetConfirmedFen=safeSum(effectiveOrders.map(o=>o.refundAmountFen||0),'门店已确认冲销金额');
-    const paidFen=safeSub(grossPaidFen,offsetConfirmedFen,'门店净已付金额');
     const unpaidFen=safeSum(effectiveOrders.filter(o=>o.paymentStatus==='unpaid').map(o=>o.totalFen),'门店待付金额');
     const discrepancyOrders=effectiveOrders.filter(o=>Boolean(o.discrepancy));
     const discrepancyFen=safeSum(discrepancyOrders.map(o=>o.discrepancy.amountFen),'门店差异总额');
     const pendingDiscrepancyOrders=discrepancyOrders.filter(o=>o.discrepancy.status===DISCREPANCY_STATUSES.PENDING);
     const pendingDiscrepancyFen=safeSum(pendingDiscrepancyOrders.map(o=>o.discrepancy.amountFen),'门店待处理差异金额');
+    const offsetConfirmedOrders=discrepancyOrders.filter(o=>o.discrepancy.status===DISCREPANCY_STATUSES.OFFSET_CONFIRMED);
+    const offsetConfirmedFen=safeSum(offsetConfirmedOrders.map(o=>o.discrepancy.amountFen),'门店已确认冲销金额');
+    const paidFen=safeSub(grossPaidFen,offsetConfirmedFen,'门店净已付金额');
     const reshipPendingOrders=discrepancyOrders.filter(o=>o.discrepancy.status===DISCREPANCY_STATUSES.RESHIP_PENDING);
     const reshipPendingCount=reshipPendingOrders.length;
     const reshipPendingFen=safeSum(reshipPendingOrders.map(o=>o.discrepancy.amountFen),'门店已补发待签收差异金额');
-    const reshipReceivedFen=safeSum(
-      discrepancyOrders.filter(o=>o.discrepancy.status===DISCREPANCY_STATUSES.RESHIP_RECEIVED).map(o=>o.discrepancy.amountFen),
-      '门店补发已签收差异金额'
-    );
+    const reshipReceivedOrders=discrepancyOrders.filter(o=>o.discrepancy.status===DISCREPANCY_STATUSES.RESHIP_RECEIVED);
+    const reshipReceivedFen=safeSum(reshipReceivedOrders.map(o=>o.discrepancy.amountFen),'门店补发已签收差异金额');
     const reshippedDiscrepancyFen=safeAdd(reshipPendingFen,reshipReceivedFen,'门店已补发差异金额');
-    const closedNoOffsetDiscrepancyFen=safeSum(
-      discrepancyOrders.filter(o=>o.discrepancy.status===DISCREPANCY_STATUSES.CLOSED_NO_OFFSET).map(o=>o.discrepancy.amountFen),
-      '门店核实无冲销差异金额'
-    );
+    const closedNoOffsetOrders=discrepancyOrders.filter(o=>o.discrepancy.status===DISCREPANCY_STATUSES.CLOSED_NO_OFFSET);
+    const closedNoOffsetDiscrepancyFen=safeSum(closedNoOffsetOrders.map(o=>o.discrepancy.amountFen),'门店核实闭环（不冲销）差异金额');
     const netPayableFen=safeSub(totalPurchaseFen,offsetConfirmedFen,'门店净应付总额');
     return {
       storeId:store.id,
@@ -607,6 +613,34 @@ function parseReshipRows(o,input){
   }
   return rows;
 }
+function resolveReceiptStage(input){
+  const rawStage=input?.receiptStage;
+  const hasStage=rawStage!==undefined && rawStage!==null && rawStage!=='';
+  if(hasStage){
+    requireThat(rawStage==='initial'||rawStage==='reship','签收阶段仅支持初次签收（initial）或补发签收（reship）',400);
+  }
+  const rawPhase=input?.phase;
+  const hasPhase=rawPhase!==undefined && rawPhase!==null && rawPhase!=='';
+  if(hasPhase){
+    requireThat(rawPhase==='initial'||rawPhase==='reship','签收阶段仅支持初次签收（initial）或补发签收（reship）',400);
+  }
+  if(hasStage && hasPhase){
+    requireThat(rawStage===rawPhase,'签收阶段参数冲突',400);
+  }
+  if(input?.reship!==undefined){
+    requireThat(typeof input.reship==='boolean','reship 参数必须为布尔值',400);
+  }
+  const explicitStage=hasStage?rawStage:(hasPhase?rawPhase:null);
+  if(input?.reship===true && explicitStage==='initial'){
+    requireThat(false,'签收阶段参数冲突',400);
+  }
+  if(input?.reship===false && explicitStage==='reship'){
+    requireThat(false,'签收阶段参数冲突',400);
+  }
+  if(explicitStage==='reship'||input?.reship===true)return 'reship';
+  // 未显式声明阶段（含旧客户端请求）一律按初次签收处理，绝不凭订单状态推断为补发签收。
+  return 'initial';
+}
 export function supplyReshipReceipt(s,storeId,orderId,input,now=new Date(),catalog=defaultCatalog,operator=null){
   const o=order(s,orderId,storeId,now,catalog);
   const note=shortText(input?.note??'',120);
@@ -618,7 +652,7 @@ export function supplyReshipReceipt(s,storeId,orderId,input,now=new Date(),catal
       '补发已签收闭环，不能重复签收或修改',
       409
     );
-    return {order:o,applied:false,accepted:[],phase:'reship',receiptKey:o.id+':reship'};
+    return {order:o,applied:false,accepted:[],phase:'reship',receiptStage:'reship',receiptKey:o.id+':reship'};
   }
   requireThat(
     o.discrepancy.status===DISCREPANCY_STATUSES.RESHIP_PENDING && o.deliveryStatus==='reship_pending',
@@ -645,16 +679,12 @@ export function supplyReshipReceipt(s,storeId,orderId,input,now=new Date(),catal
   };
   syncIssueResolutionFromDiscrepancy(o);
   event(o,'discrepancy_reship_received',now,o.nodes[2].id,note);
-  return {order:o,applied:true,accepted:rows,phase:'reship',receiptKey:o.id+':reship'};
+  return {order:o,applied:true,accepted:rows,phase:'reship',receiptStage:'reship',receiptKey:o.id+':reship'};
 }
 export function supplyReceipt(s,storeId,orderId,input,now=new Date(),catalog=defaultCatalog,operator=null){
   const o=order(s,orderId,storeId,now,catalog);
-  if(
-    o.discrepancy?.status===DISCREPANCY_STATUSES.RESHIP_PENDING
-    || o.discrepancy?.status===DISCREPANCY_STATUSES.RESHIP_RECEIVED
-    || input?.phase==='reship'
-    || input?.reship===true
-  ){
+  const stage=resolveReceiptStage(input);
+  if(stage==='reship'){
     return supplyReshipReceipt(s,storeId,orderId,input,now,catalog,operator);
   }
   const note=shortText(input.note??'',120);
@@ -695,7 +725,7 @@ export function supplyReceipt(s,storeId,orderId,input,now=new Date(),catalog=def
   if(o.receipt){
     const sameIssueType=(o.discrepancy?.type||null)===issueType;
     requireThat(JSON.stringify(o.receipt)===JSON.stringify(rows)&&note===o.receiptNote&&sameIssueType,'收货内容已确认，不能再次修改',409);
-    return {order:o,applied:false,accepted:[],phase:'initial',receiptKey:o.id};
+    return {order:o,applied:false,accepted:[],phase:'initial',receiptStage:'initial',receiptKey:o.id};
   }
   requireThat(o.deliveryStatus==='delivered','到店后才能验收',409);
   const at=now.toISOString();
@@ -731,5 +761,5 @@ export function supplyReceipt(s,storeId,orderId,input,now=new Date(),catalog=def
     syncIssueResolutionFromDiscrepancy(o);
   }
   event(o,o.deliveryStatus,now,o.nodes[2].id,note);
-  return {order:o,applied:true,accepted:rows,phase:'initial',receiptKey:o.id};
+  return {order:o,applied:true,accepted:rows,phase:'initial',receiptStage:'initial',receiptKey:o.id};
 }

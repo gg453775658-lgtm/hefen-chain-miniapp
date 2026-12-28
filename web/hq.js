@@ -502,12 +502,36 @@
             ]), '暂无低库存提醒。', ' data-table="low-stock"')
           : blank('当前全部门店鲜切河粉与配菜原料库存均高于安全阈值，暂无低库存提醒。')),
         liveBadge('/api/supply/overview · 安全阈值汇总'))
-      + section('批次保质期与临期提醒（模拟）',
-        (() => { const bs = invs.flatMap(x => rowsOf(x.batches).map(b => ({ ...b, storeName: names(x.storeId) })));
-          const alerts = bs.filter(b => b.expiringSoon || b.expired);
-          return (alerts.length ? '<div class="card"><span class="pill pill-accent">临期/过期 ' + E(alerts.length) + ' 批</span></div>' : '')
-            + (bs.length ? table(['门店','品目','批次号','生产日期','保质期','到期','状态'], bs.map(b => ['<b>'+E(b.storeName)+'</b>', E(b.name), E(b.batchNo), E(b.productionDate), E(b.shelfLifeDays)+'天', E(b.expiryDate), '<span class="pill '+(b.expired?'pill-accent':b.expiringSoon?'pill-warn':'pill-open')+'">'+(b.expired?'已过期':b.expiringSoon?'临期 '+E(b.daysLeft)+'天':'剩余 '+E(b.daysLeft)+'天')+'</span>']), '暂无批次。', ' data-table="batches"') : blank('暂无入库批次（模拟），采购签收后自动生成。')); })(),
-        liveBadge('/api/supply/overview · 批次'))
+      + section('入库批次记录与临期/过期预警（模拟）',
+        (() => {
+          const bs = invs.flatMap(x => rowsOf(x.batches).map(b => ({ ...b, storeName: names(x.storeId) })));
+          const alerts = Array.isArray(lowAlerts.expiringBatches)
+            ? lowAlerts.expiringBatches.map(b => ({ ...b, storeName: b.storeName || names(b.storeId) }))
+            : invs.flatMap(x => rowsOf(x.expiringBatches).map(b => ({ ...b, storeName: names(x.storeId) })));
+          const batchRow = b => [
+            '<b>' + E(b.storeName) + '</b>',
+            E(b.name),
+            E(b.batchNo),
+            '<span class="num">' + E(b.receivedQty ?? b.qty) + ' ' + E(b.unit || '') + '</span>',
+            E(b.productionDate),
+            E(b.shelfLifeDays) + '天',
+            E(b.expiryDate),
+            '<span class="pill ' + (b.expired ? 'pill-accent' : b.expiringSoon ? 'pill-warn' : 'pill-open') + '">'
+              + (b.expired ? '已过期' : b.expiringSoon ? '临期 ' + E(b.daysLeft) + '天' : '距到期 ' + E(b.daysLeft) + '天')
+              + '</span>'
+          ];
+          const cols = ['门店', '品目', '批次号', '入库数量（记录）', '生产日期', '保质期', '到期日期', '保质期状态'];
+          return '<div class="info-box small" style="margin-bottom:12px">以下为采购签收生成的<b>入库批次记录</b>（模拟，按北京时间计算生产/到期日期）。预警基于全部有效入库批次计算，不受最近 50 条展示上限影响；数量为历史入库记录量，不代表批次实际剩余库存。</div>'
+            + (alerts.length
+              ? '<div class="card" style="margin-bottom:12px" data-hq-expiring-alerts="' + E(alerts.length) + '"><span class="pill pill-accent">临期/过期入库批次记录 ' + E(alerts.length) + ' 批（全量统计）</span></div>'
+                + table(cols, alerts.map(batchRow), '暂无临期或过期入库批次记录。', ' data-table="expiring-batches"')
+              : '')
+            + (bs.length
+              ? '<h3 style="margin:12px 0 8px">最近入库批次记录（各店最多展示最近 50 条）</h3>'
+                + table(cols, bs.map(batchRow), '暂无入库批次记录。', ' data-table="batches"')
+              : blank('暂无入库批次记录（模拟），采购签收后自动生成。'));
+        })(),
+        liveBadge('/api/supply/overview · 全量入库批次记录'))
       + section('门店库存总表', table(
         ['门店', '河粉账面库存', '待付款占用', '可销售', '低库存项', ...supplyNames.map(E)],
         invs.map(x => [
@@ -603,8 +627,10 @@
             '<span class="num price">' + fmt(r.unpaidFen) + '</span>',
             '<span class="num">' + fmt(r.discrepancyFen) + '</span>',
             '<span class="small">待处理 ' + fmt(r.pendingDiscrepancyFen)
-              + ' · 已冲销 ' + fmt(r.offsetConfirmedFen)
-              + ' · 已补发 ' + fmt(r.reshippedDiscrepancyFen) + '</span>'
+              + ' · 已确认冲销 ' + fmt(r.offsetConfirmedFen)
+              + ' · 已补发待签收 ' + fmt(r.reshipPendingFen)
+              + ' · 补发已签收 ' + fmt(r.reshipReceivedFen)
+              + ' · 核实闭环（不冲销） ' + fmt(r.closedNoOffsetDiscrepancyFen) + '</span>'
           ]).concat(apStores.length ? [[
             '<b>全门店合计</b>',
             '<span class="pill">人民币 RMB</span>',
@@ -614,8 +640,10 @@
             '<span class="num price"><b>' + fmt(apTotals.unpaidFen || 0) + '</b></span>',
             '<span class="num"><b>' + fmt(apTotals.discrepancyFen || 0) + '</b></span>',
             '<span class="small">待处理 ' + fmt(apTotals.pendingDiscrepancyFen || 0)
-              + ' · 已冲销 ' + fmt(apTotals.offsetConfirmedFen || 0)
-              + ' · 已补发 ' + fmt(apTotals.reshippedDiscrepancyFen || 0) + '</span>'
+              + ' · 已确认冲销 ' + fmt(apTotals.offsetConfirmedFen || 0)
+              + ' · 已补发待签收 ' + fmt(apTotals.reshipPendingFen || 0)
+              + ' · 补发已签收 ' + fmt(apTotals.reshipReceivedFen || 0)
+              + ' · 核实闭环（不冲销） ' + fmt(apTotals.closedNoOffsetDiscrepancyFen || 0) + '</span>'
           ]] : []),
           '暂无应付账款数据。',
           ' data-table="purchase-ap"'
@@ -648,7 +676,7 @@
           '当前无短少或破损签收差异单。',
           ' data-table="purchase-discrepancies"'
         ),
-        liveBadge('待处理 / 已确认冲销 / 已补发待签收 / 补发已签收'))
+        liveBadge('待处理 / 已确认冲销 / 已补发待签收 / 补发已签收 / 核实闭环（不冲销）'))
       + section('全部采购单与配送调度',
         '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>模拟余额/模拟扫码付款（非真实收款；人民币 RMB）。配送节点为模拟时效，完成以门店签收为准。</span></div>'
         + '<div class="row filter-bar" role="tablist" aria-label="采购单筛选">'
@@ -948,8 +976,10 @@
             '<span class="num price">' + fmt(p.unpaidFen) + '</span>',
             '<span class="num">' + fmt(p.discrepancyFen) + '</span>',
             '<span class="small">待处理 ' + fmt(p.pendingDiscrepancyFen)
-              + ' · 已冲销 ' + fmt(p.offsetConfirmedFen)
-              + ' · 已补发 ' + fmt(p.reshippedDiscrepancyFen) + '</span>',
+              + ' · 已确认冲销 ' + fmt(p.offsetConfirmedFen)
+              + ' · 已补发待签收 ' + fmt(p.reshipPendingFen)
+              + ' · 补发已签收 ' + fmt(p.reshipReceivedFen)
+              + ' · 核实闭环（不冲销） ' + fmt(p.closedNoOffsetDiscrepancyFen) + '</span>',
             '<span class="num price">' + fmt(p.netPayableFen) + '</span>'
           ]).concat(procStores.length ? [[
             '<b>全门店合计</b>',
@@ -960,8 +990,10 @@
             '<span class="num price"><b>' + fmt(procTotals.unpaidFen || 0) + '</b></span>',
             '<span class="num"><b>' + fmt(procTotals.discrepancyFen || 0) + '</b></span>',
             '<span class="small">待处理 ' + fmt(procTotals.pendingDiscrepancyFen || 0)
-              + ' · 已冲销 ' + fmt(procTotals.offsetConfirmedFen || 0)
-              + ' · 已补发 ' + fmt(procTotals.reshippedDiscrepancyFen || 0) + '</span>',
+              + ' · 已确认冲销 ' + fmt(procTotals.offsetConfirmedFen || 0)
+              + ' · 已补发待签收 ' + fmt(procTotals.reshipPendingFen || 0)
+              + ' · 补发已签收 ' + fmt(procTotals.reshipReceivedFen || 0)
+              + ' · 核实闭环（不冲销） ' + fmt(procTotals.closedNoOffsetDiscrepancyFen || 0) + '</span>',
             '<span class="num price"><b>' + fmt(procTotals.netPayableFen || 0) + '</b></span>'
           ]] : []),
           '暂无采购报表数据。',
