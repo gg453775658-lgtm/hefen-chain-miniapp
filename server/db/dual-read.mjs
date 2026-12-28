@@ -6,6 +6,7 @@ import {
   openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -89,7 +90,13 @@ export function readStorageManifest(manifestPath) {
     (parsed.sqlitePath === null || (typeof parsed.sqlitePath === 'string' && parsed.sqlitePath.trim().length > 0)) &&
     typeof parsed.cutoverLocked === 'boolean' &&
     Number.isSafeInteger(parsed.businessWriteCount) &&
-    parsed.businessWriteCount >= 0;
+    parsed.businessWriteCount >= 0 &&
+    (parsed.lastBusinessWriteId === undefined ||
+      parsed.lastBusinessWriteId === null ||
+      (typeof parsed.lastBusinessWriteId === 'string' && parsed.lastBusinessWriteId.trim().length > 0)) &&
+    (parsed.schemaVersion === undefined ||
+      parsed.schemaVersion === null ||
+      (Number.isSafeInteger(parsed.schemaVersion) && parsed.schemaVersion >= 1));
 
   if (!valid) {
     throw new StorageConfigError(
@@ -109,6 +116,12 @@ export function readStorageManifest(manifestPath) {
     businessWriteCount: parsed.businessWriteCount,
     lastBusinessWriteAt: typeof parsed.lastBusinessWriteAt === 'string' ? parsed.lastBusinessWriteAt : null,
     lastBusinessWriteAction: typeof parsed.lastBusinessWriteAction === 'string' ? parsed.lastBusinessWriteAction : null,
+    lastBusinessWriteId: typeof parsed.lastBusinessWriteId === 'string' && parsed.lastBusinessWriteId.trim()
+      ? parsed.lastBusinessWriteId.trim()
+      : null,
+    schemaVersion: Number.isSafeInteger(parsed.schemaVersion) && parsed.schemaVersion >= 1
+      ? parsed.schemaVersion
+      : null,
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
     manifestPath: absPath,
   };
@@ -130,6 +143,12 @@ export function writeStorageManifest(manifestPath, manifest) {
       : 0,
     lastBusinessWriteAt: manifest.lastBusinessWriteAt || null,
     lastBusinessWriteAction: manifest.lastBusinessWriteAction || null,
+    lastBusinessWriteId: typeof manifest.lastBusinessWriteId === 'string' && manifest.lastBusinessWriteId.trim()
+      ? manifest.lastBusinessWriteId.trim()
+      : null,
+    schemaVersion: Number.isSafeInteger(manifest.schemaVersion) && manifest.schemaVersion >= 1
+      ? manifest.schemaVersion
+      : null,
     updatedAt: manifest.updatedAt || new Date().toISOString(),
   };
 
@@ -179,14 +198,24 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
     const manifestLocked = Boolean(explicitManifest?.cutoverLocked || (explicitManifest?.businessWriteCount || 0) > 0);
     return {
       exists: false,
+      emptyFile: false,
+      hasOrgTable: false,
+      hasOrgRow: false,
       locked: manifestLocked,
       rollbackAllowed: !manifestLocked,
       storageId: explicitManifest?.storageId || null,
+      sqliteStorageId: null,
       boundJsonPath: explicitManifest?.jsonPath ?? null,
       boundSqlitePath: explicitManifest?.sqlitePath ?? null,
       businessWriteCount: explicitManifest?.businessWriteCount || 0,
+      sqliteBusinessWriteCount: 0,
       lastBusinessWriteAt: explicitManifest?.lastBusinessWriteAt || null,
       lastBusinessWriteAction: explicitManifest?.lastBusinessWriteAction || null,
+      lastBusinessWriteId: explicitManifest?.lastBusinessWriteId || null,
+      sqliteLastBusinessWriteAt: null,
+      sqliteLastBusinessWriteAction: null,
+      sqliteLastBusinessWriteId: null,
+      sqliteSchemaVersion: 0,
       reason: manifestLocked
         ? `持久化切流状态清单已记录 ${explicitManifest.businessWriteCount} 次 SQLite 业务写入，禁止回滚至 JSON 写入路径`
         : '未检测到 SQLite 数据库文件，允许使用 JSON 模式',
@@ -208,21 +237,82 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
       );
       return {
         exists: false,
+        emptyFile: false,
+        hasOrgTable: false,
+        hasOrgRow: false,
         locked: manifestLocked,
         rollbackAllowed: !manifestLocked,
         storageId: manifestMatchesTarget ? siblingManifest.storageId : null,
+        sqliteStorageId: null,
         boundJsonPath: manifestMatchesTarget ? siblingManifest.jsonPath : null,
         boundSqlitePath: manifestMatchesTarget ? siblingManifest.sqlitePath : null,
         businessWriteCount: manifestLocked ? siblingManifest.businessWriteCount : 0,
+        sqliteBusinessWriteCount: 0,
         lastBusinessWriteAt: manifestLocked ? siblingManifest.lastBusinessWriteAt : null,
         lastBusinessWriteAction: manifestLocked ? siblingManifest.lastBusinessWriteAction : null,
+        lastBusinessWriteId: manifestLocked ? siblingManifest.lastBusinessWriteId : null,
+        sqliteLastBusinessWriteAt: null,
+        sqliteLastBusinessWriteAction: null,
+        sqliteLastBusinessWriteId: null,
+        sqliteSchemaVersion: 0,
         sqlitePath: absPath,
         reason: manifestLocked
           ? `持久化切流状态清单（${siblingManifest.manifestPath}）已锁定切流且关联 SQLite（${absPath}）已产生业务写入，禁止回滚至 JSON`
           : 'SQLite 数据库文件尚未创建，允许使用 JSON 模式',
       };
     }
-    db = openDatabase({ path: absPath });
+    if (absPath !== ':memory:') {
+      let fileSize = 0;
+      try {
+        fileSize = statSync(absPath).size;
+      } catch (err) {
+        throw new StorageConfigError(
+          `无法检查 SQLite 数据库文件 ${absPath}: ${err.message}`,
+          { sqlitePath: absPath },
+          'ERR_SQLITE_DB_INVALID'
+        );
+      }
+      if (fileSize === 0) {
+        const manifestMatchesTarget = siblingManifest && (!siblingManifest.sqlitePath || siblingManifest.sqlitePath === absPath);
+        const manifestLocked = Boolean(
+          manifestMatchesTarget && (siblingManifest.cutoverLocked || siblingManifest.businessWriteCount > 0)
+        );
+        return {
+          exists: true,
+          emptyFile: true,
+          hasOrgTable: false,
+          hasOrgRow: false,
+          locked: manifestLocked,
+          rollbackAllowed: !manifestLocked,
+          storageId: manifestMatchesTarget ? siblingManifest.storageId : null,
+          sqliteStorageId: null,
+          boundJsonPath: manifestMatchesTarget ? siblingManifest.jsonPath : null,
+          boundSqlitePath: manifestMatchesTarget ? siblingManifest.sqlitePath : null,
+          businessWriteCount: manifestLocked ? siblingManifest.businessWriteCount : 0,
+          sqliteBusinessWriteCount: 0,
+          lastBusinessWriteAt: manifestLocked ? siblingManifest.lastBusinessWriteAt : null,
+          lastBusinessWriteAction: manifestLocked ? siblingManifest.lastBusinessWriteAction : null,
+          lastBusinessWriteId: manifestLocked ? siblingManifest.lastBusinessWriteId : null,
+          sqliteLastBusinessWriteAt: null,
+          sqliteLastBusinessWriteAction: null,
+          sqliteLastBusinessWriteId: null,
+          sqliteSchemaVersion: 0,
+          sqlitePath: absPath,
+          reason: manifestLocked
+            ? `检测到 SQLite 数据库文件（${absPath}）为空文件（0 字节），且持久化切流状态清单已锁定切流，禁止回滚或自动初始化空库`
+            : 'SQLite 数据库文件为空文件，尚未初始化业务表',
+        };
+      }
+    }
+    try {
+      db = openDatabase({ path: absPath });
+    } catch (err) {
+      throw new StorageConfigError(
+        `SQLite 数据库文件 ${absPath} 损坏或无法打开，拒绝启动：${err.message}`,
+        { sqlitePath: absPath },
+        'ERR_SQLITE_DB_INVALID'
+      );
+    }
     shouldClose = true;
   } else {
     db = dbOrPath;
@@ -232,55 +322,112 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
   }
 
   try {
+    const hasMigrationsTable = db.all(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+    ).length > 0;
+    const sqliteSchemaVersion = hasMigrationsTable
+      ? Number(db.get('SELECT COALESCE(MAX(version), 0) AS ver FROM schema_migrations')?.ver ?? 0)
+      : 0;
+
     const hasOrgTable = db.all(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'organizations'"
     ).length > 0;
     if (!hasOrgTable) {
+      const manifestMatchesTarget = Boolean(
+        siblingManifest && (!siblingManifest.sqlitePath || siblingManifest.sqlitePath === db.path)
+      );
+      const manifestLocked = Boolean(
+        manifestMatchesTarget && (siblingManifest.cutoverLocked || siblingManifest.businessWriteCount > 0)
+      );
       return {
         exists: true,
-        locked: false,
-        rollbackAllowed: true,
-        storageId: null,
-        boundJsonPath: null,
-        boundSqlitePath: null,
-        businessWriteCount: 0,
-        lastBusinessWriteAt: null,
-        lastBusinessWriteAction: null,
+        emptyFile: false,
+        hasOrgTable: false,
+        hasOrgRow: false,
+        locked: manifestLocked,
+        rollbackAllowed: !manifestLocked,
+        storageId: manifestMatchesTarget ? siblingManifest.storageId : null,
+        sqliteStorageId: null,
+        boundJsonPath: manifestMatchesTarget ? siblingManifest.jsonPath : null,
+        boundSqlitePath: manifestMatchesTarget ? siblingManifest.sqlitePath : null,
+        businessWriteCount: manifestLocked ? siblingManifest.businessWriteCount : 0,
+        sqliteBusinessWriteCount: 0,
+        lastBusinessWriteAt: manifestLocked ? siblingManifest.lastBusinessWriteAt : null,
+        lastBusinessWriteAction: manifestLocked ? siblingManifest.lastBusinessWriteAction : null,
+        lastBusinessWriteId: manifestLocked ? siblingManifest.lastBusinessWriteId : null,
+        sqliteLastBusinessWriteAt: null,
+        sqliteLastBusinessWriteAction: null,
+        sqliteLastBusinessWriteId: null,
+        sqliteSchemaVersion,
         sqlitePath: db.path,
-        reason: 'SQLite 尚未初始化业务表，允许回退 JSON',
+        reason: manifestLocked
+          ? `检测到 SQLite 数据库（${db.path}）缺少业务表，但持久化切流状态清单已锁定切流，禁止回滚或自动初始化空库`
+          : 'SQLite 尚未初始化业务表，允许回退 JSON',
       };
     }
 
+    const orgRow = db.get('SELECT id FROM organizations WHERE id = ?', [orgId]);
+    const hasOrgRow = Boolean(orgRow);
     const catRepo = createCatalogRepository(db);
-    const meta = catRepo.getOrganizationMetadata(orgId);
-    const sqliteWrites = Number.isSafeInteger(meta.businessWriteCount) ? meta.businessWriteCount : 0;
+    const meta = hasOrgRow ? catRepo.getOrganizationMetadata(orgId) : {};
+    const sqliteStorageId = typeof meta.storageId === 'string' && meta.storageId.trim() ? meta.storageId.trim() : null;
+    const sqliteWrites = Number.isSafeInteger(meta.businessWriteCount) && meta.businessWriteCount >= 0
+      ? meta.businessWriteCount
+      : 0;
+    const sqliteLastBusinessWriteAt = typeof meta.lastBusinessWriteAt === 'string' && meta.lastBusinessWriteAt.trim()
+      ? meta.lastBusinessWriteAt.trim()
+      : null;
+    const sqliteLastBusinessWriteAction = typeof meta.lastBusinessWriteAction === 'string' && meta.lastBusinessWriteAction.trim()
+      ? meta.lastBusinessWriteAction.trim()
+      : null;
+    const sqliteLastBusinessWriteId = typeof meta.lastBusinessWriteId === 'string' && meta.lastBusinessWriteId.trim()
+      ? meta.lastBusinessWriteId.trim()
+      : null;
     const manifestApplies = Boolean(
       siblingManifest &&
       (!siblingManifest.sqlitePath || siblingManifest.sqlitePath === db.path) &&
-      (!meta.storageId || siblingManifest.storageId === meta.storageId)
+      (!sqliteStorageId || siblingManifest.storageId === sqliteStorageId)
     );
     const businessWriteCount = manifestApplies
       ? Math.max(sqliteWrites, siblingManifest.businessWriteCount || 0)
       : sqliteWrites;
     const locked = businessWriteCount > 0 || Boolean(manifestApplies && siblingManifest.cutoverLocked);
-    const lastBusinessWriteAt = meta.lastBusinessWriteAt || (manifestApplies ? siblingManifest.lastBusinessWriteAt : null) || null;
-    const lastBusinessWriteAction = meta.lastBusinessWriteAction || (manifestApplies ? siblingManifest.lastBusinessWriteAction : null) || null;
+    const lastBusinessWriteAt = sqliteLastBusinessWriteAt || (manifestApplies ? siblingManifest.lastBusinessWriteAt : null) || null;
+    const lastBusinessWriteAction = sqliteLastBusinessWriteAction || (manifestApplies ? siblingManifest.lastBusinessWriteAction : null) || null;
+    const lastBusinessWriteId = sqliteLastBusinessWriteId || (manifestApplies ? siblingManifest.lastBusinessWriteId : null) || null;
 
     return {
       exists: true,
+      emptyFile: false,
+      hasOrgTable: true,
+      hasOrgRow,
       locked,
       rollbackAllowed: !locked,
-      storageId: typeof meta.storageId === 'string' && meta.storageId.trim() ? meta.storageId.trim() : (manifestApplies ? siblingManifest.storageId : null),
+      storageId: sqliteStorageId || (manifestApplies ? siblingManifest.storageId : null),
+      sqliteStorageId,
       boundJsonPath: typeof meta.boundJsonPath === 'string' && meta.boundJsonPath.trim() ? resolve(meta.boundJsonPath) : null,
       boundSqlitePath: typeof meta.boundSqlitePath === 'string' && meta.boundSqlitePath.trim() ? resolve(meta.boundSqlitePath) : null,
       businessWriteCount,
+      sqliteBusinessWriteCount: sqliteWrites,
       lastBusinessWriteAt,
       lastBusinessWriteAction,
+      lastBusinessWriteId,
+      sqliteLastBusinessWriteAt,
+      sqliteLastBusinessWriteAction,
+      sqliteLastBusinessWriteId,
+      sqliteSchemaVersion,
       sqlitePath: db.path,
       reason: locked
         ? `SQLite 数据库（${db.path}）已产生 ${businessWriteCount} 次业务写入（最近一次：${lastBusinessWriteAction || 'unknown'} @ ${lastBusinessWriteAt || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`
         : 'SQLite 尚未产生业务写入，允许安全回退至 JSON',
     };
+  } catch (err) {
+    if (err instanceof StorageConfigError) throw err;
+    throw new StorageConfigError(
+      `读取 SQLite 数据库（${db?.path || dbOrPath}）元数据失败，拒绝启动：${err.message}`,
+      { sqlitePath: db?.path || (typeof dbOrPath === 'string' ? dbOrPath : null) },
+      'ERR_SQLITE_DB_INVALID'
+    );
   } finally {
     if (shouldClose && db) {
       db.close();
@@ -592,7 +739,7 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
       cmpStr(a.requestId, b.requestId)
     ));
 
-  // 5) 门店钱包流水与入库批次明细
+  // 5) 门店钱包流水与全量入库批次明细（直接读取完整批次数据，绝不复用仅含最近 50 条的展示视图）
   const walletDetails = {};
   const inventoryBatchDetails = {};
   for (const s of stores) {
@@ -612,19 +759,47 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
       balanceFen: sv.wallet?.balanceFen ?? 0,
       entries: walletEntries,
     };
+  }
 
-    const inv = inventoryView(cloned, s.id, now, catalog);
-    inventoryBatchDetails[s.id] = (inv.batches || [])
-      .map(b => ({
-        batchNo: b.batchNo || '',
-        receiptStage: b.receiptStage || 'initial',
-        productId: b.productId || '',
-        qty: b.qty ?? 0,
-        productionDate: b.productionDate || null,
-        expiryDate: b.expiryDate || null,
-        shelfLifeDays: b.shelfLifeDays ?? 0,
-      }))
-      .sort((a, b) => cmpStr(a.batchNo, b.batchNo));
+  const allInventoryStoreIds = [...new Set([
+    ...stores.map(s => s.id),
+    ...Object.keys(cloned.inventory || {}),
+  ])].sort(cmpStr);
+  for (const storeId of allInventoryStoreIds) {
+    const rawBatches = Array.isArray(cloned.inventory?.[storeId]?.batches)
+      ? cloned.inventory[storeId].batches
+      : [];
+    inventoryBatchDetails[storeId] = rawBatches
+      .map(b => {
+        const linkedPo = b?.orderId ? poById.get(b.orderId) : null;
+        const orderRef = linkedPo
+          ? (linkedPo.storeId === storeId
+              ? `${linkedPo.storeId}:${linkedPo.number}`
+              : `CROSS_STORE:${linkedPo.storeId}:${linkedPo.number}`)
+          : (b?.orderId ? `UNRESOLVED:${b.orderId}` : null);
+        return {
+          storeId,
+          batchNo: b?.batchNo || '',
+          receiptStage: b?.receiptStage || 'initial',
+          productId: b?.productId || '',
+          orderRef,
+          qty: b?.qty ?? 0,
+          receivedQty: b?.receivedQty ?? b?.qty ?? 0,
+          productionDate: b?.productionDate || null,
+          expiryDate: b?.expiryDate || null,
+          shelfLifeDays: b?.shelfLifeDays ?? 0,
+        };
+      })
+      .sort((a, b) => (
+        cmpStr(a.batchNo, b.batchNo) ||
+        cmpStr(a.productId, b.productId) ||
+        cmpStr(a.receiptStage, b.receiptStage) ||
+        cmpStr(a.orderRef, b.orderRef) ||
+        cmpStr(a.productionDate, b.productionDate) ||
+        cmpStr(a.expiryDate, b.expiryDate) ||
+        (a.qty - b.qty) ||
+        (a.receivedQty - b.receivedQty)
+      ));
   }
 
   return {

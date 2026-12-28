@@ -192,6 +192,31 @@ export function pendingExpired(order, now) {
   return order.status === 'pending_payment' && Date.parse(order.createdAt) + HOLD_MS <= now.getTime();
 }
 
+export function expireTimedOutOrders(state, now = new Date(), catalog = defaultCatalog, { storeId = null } = {}) {
+  const targetStores = storeId
+    ? (catalog.stores || []).filter(s => s.id === storeId)
+    : (catalog.stores || []);
+  for (const store of targetStores) {
+    if (state.inventory?.[store.id]) {
+      prune(row(state, store.id, catalog), now);
+    }
+  }
+  const transitioned = [];
+  const ts = now.toISOString();
+  for (const order of state.orders || []) {
+    if (storeId && order.storeId !== storeId) continue;
+    if (order.status === 'pending_payment' && pendingExpired(order, now)) {
+      order.status = 'expired';
+      order.updatedAt = ts;
+      if (state.inventory?.[order.storeId]?.holds) {
+        delete state.inventory[order.storeId].holds[order.id];
+      }
+      transitioned.push({ orderId: order.id, storeId: order.storeId });
+    }
+  }
+  return transitioned;
+}
+
 export function canRestoreRetailOnRefund(order, previousStatus) {
   const originStatus = previousStatus ?? order?.refundedFromStatus;
   return order?.status === 'refunded' && originStatus === 'paid';

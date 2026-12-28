@@ -508,13 +508,18 @@ export function exportSqliteStateProjection(
       }
     }
 
+    const storeReceipts = db.all('SELECT id, purchase_order_id, stage FROM purchase_receipts WHERE store_id = ?', [store.id]);
+    const receiptPoMap = new Map(storeReceipts.map(sr => [sr.id, sr.purchase_order_id]));
     const batchRecords = invRepo.listBatchesByStore(store.id).map(b => {
       const meta = b.metadata || {};
+      const stage = b.source_type === 'reship_receipt'
+        ? 'reship'
+        : (b.source_type === 'purchase_receipt' ? 'initial' : (meta.receiptStage || 'initial'));
       return {
         batchNo: b.batch_no,
-        receiptStage: meta.receiptStage || (b.source_type === 'reship_receipt' ? 'reship' : 'initial'),
+        receiptStage: stage,
         recordType: meta.recordType || 'inbound_batch_history',
-        productId: meta.productId || b.ingredient_id,
+        productId: b.ingredient_id || meta.productId || '',
         name: meta.name || b.ingredient_id,
         qty: b.initial_qty,
         receivedQty: b.initial_qty,
@@ -523,7 +528,7 @@ export function exportSqliteStateProjection(
         shelfLifeDays: meta.shelfLifeDays || 30,
         expiryDate: b.expiry_date,
         receivedAt: b.created_at,
-        orderId: meta.orderId || b.source_id,
+        orderId: receiptPoMap.get(b.source_id) || meta.orderId || b.source_id,
         simulated: true,
       };
     });
@@ -562,7 +567,6 @@ export function exportSqliteStateProjection(
     });
 
     const receipts = {};
-    const storeReceipts = db.all('SELECT purchase_order_id, stage FROM purchase_receipts WHERE store_id = ?', [store.id]);
     for (const sr of storeReceipts) {
       receipts[sr.stage === 'reship' ? `${sr.purchase_order_id}:reship` : sr.purchase_order_id] = true;
     }
@@ -680,6 +684,8 @@ export function createSqliteStoreService({
         businessWriteCount: count,
         lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
         lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
+        lastBusinessWriteId: meta.lastBusinessWriteId || null,
+        schemaVersion: migrationResult.currentVersion,
       });
     }
   }
@@ -913,6 +919,7 @@ export function createSqliteStoreService({
         businessWriteCount,
         lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
         lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
+        lastBusinessWriteId: meta.lastBusinessWriteId || null,
         reason: locked
           ? `SQLite 已产生 ${businessWriteCount} 次业务写入（最近一次：${meta.lastBusinessWriteAction || 'unknown'} @ ${meta.lastBusinessWriteAt || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`
           : 'SQLite 尚未产生业务写入，允许安全回退至 JSON',
@@ -1074,6 +1081,9 @@ export function createSqliteStoreService({
           },
         };
 
+        // 重放与新下单前均先统一执行超时订单过期处理与库存预占释放，确保已超时订单不会被误返回为 pending_payment
+        expireTimedOutOrdersOnTx(tx, clock, { storeId });
+
         const executed = idemRepo.executeInTransaction(idemInput, innerTx => {
           // 若显式幂等键不同但 (clientId, requestId) 已被既有订单占用，按 JSON 兼容契约复核同参重放/异参 409
           const existingByReq = innerTx.get(
@@ -1097,8 +1107,6 @@ export function createSqliteStoreService({
             );
             return { responseStatus: 200, responseBody: existingApi };
           }
-
-          expireTimedOutOrdersOnTx(innerTx, clock, { storeId });
 
           const validProductIds = new Set(catalog.products.map(p => p.id));
           const ops = catRepo.getStoreOps(storeId, validProductIds);
@@ -1188,10 +1196,17 @@ export function createSqliteStoreService({
           return { responseStatus: 200, responseBody: apiOrder };
         }, clock);
 
-        // 未传显式幂等键的旧客户端重放下单：不重复写入，返回订单当前最新持久化状态（如 paid / refunded）
-        if (!explicitKey && executed.replayed && executed.responseBody?.id) {
-          const latest = ordersRepo.getOrderById(executed.responseBody.id);
-          if (latest) return toApiOrder(latest);
+        // 1) 未传显式幂等键的旧客户端重放下单：返回订单当前最新持久化状态（如 paid / refunded / expired）；
+        // 2) 携带显式幂等键重放时，若订单已超时过期，同样必须返回最新 expired 状态（绝不返回陈旧 pending_payment）。
+        if (executed.replayed && executed.responseBody?.id) {
+          let latest = ordersRepo.getOrderById(executed.responseBody.id);
+          if (latest && latest.status === 'pending_payment' && pendingExpired(toApiOrder(latest), clock)) {
+            expireTimedOutOrdersOnTx(tx, clock, { storeId: latest.storeId });
+            latest = ordersRepo.getOrderById(executed.responseBody.id);
+          }
+          if (latest && (!explicitKey || latest.status === 'expired')) {
+            return toApiOrder(latest);
+          }
         }
         return executed.responseBody;
       });

@@ -346,7 +346,7 @@ STORAGE_BACKEND=sqlite XUNWEI_DB_PATH=.data/pilot.sqlite DEMO_DB_PATH=.data/demo
 
 支付、退款、签收、结算以及下单/采购审批/取消/配送/差异处理均接入批次 B 的 `idempotency_keys` 框架：
 
-- **传递方式与旧客户端重放语义**：优先读取请求头 `Idempotency-Key`，其次读取请求体 `idempotencyKey` 字段；未显式传入时，下单与采购兼容原有 `clientId:requestId` / `requestId` 契约，**重放不重复写入，且返回单据当前最新持久化状态**（如已付款订单返回 `paid`、已审批已付款采购单返回最新状态；同键异参仍返回 `409`）；支付/退款/签收/结算在通过状态机前置校验后登记自动幂等键（已退款/已取消单据严格拒 409，不误重放）。
+- **传递方式与旧客户端重放语义**：优先读取请求头 `Idempotency-Key`，其次读取请求体 `idempotencyKey` 字段；未显式传入时，下单与采购兼容原有 `clientId:requestId` / `requestId` 契约，**重放不重复写入，且返回单据当前最新持久化状态**（如已付款订单返回 `paid`、已审批已付款采购单返回最新状态；同键异参仍返回 `409`）；支付/退款/签收/结算在通过状态机前置校验后登记自动幂等键（已退款/已取消单据严格拒 409，不误重放）。**超时订单重放**：无论是否携带显式 `Idempotency-Key`，下单重放前均先统一执行超时过期与预占释放处理，已超过 15 分钟保留期的订单一律返回 `expired`（绝不返回陈旧 `pending_payment`），且不建新单、不占库存。
 - **显式 `business_type` 与永久保留**：零售支付传 `payment`、零售退款传 `refund`、采购付款/签收/差异/审批传 `purchase`、T+1 结算传 `settlement`、下单传 `order`，全部强制 `retention_policy = 'permanent'` 永久保留。
 - **归属命名空间隔离与冲突语义**：由服务端可信 `(organizationId, storeId, actorUserId, scope)` 构造命名空间——跨门店、跨操作员使用相同 `Idempotency-Key` 互不冲突（且 `payment_intents.idempotency_key` 同步带操作员前缀，避免同店跨角色触发唯一索引冲突）；同归属同键同参重放返回原结果、不重复记账/不重复入库；同归属同键异参返回 `409`（`ERR_IDEMPOTENCY_CONFLICT`）。
 - **零金额订单/采购限制（本阶段统一约束）**：为严格守住底层资金表与账本流水 `CHECK (amount_fen > 0)` / `CHECK (amount_fen != 0)` 约束（不放宽任何资金约束），本阶段在 SQLite 与 JSON 两条写入路径**统一禁止创建零金额（`totalFen === 0`）零售订单与采购单**，创建前即返回规范业务错误（HTTP `400`，`code: 'ZERO_AMOUNT_NOT_ALLOWED'`），确保零半成品单据、预占、幂等键或审计记录落库；若后续版本引入全额免单券/赠品核销，须在独立营销冲抵科目与零元闭环状态机设计完成后再行开放。
@@ -357,8 +357,9 @@ STORAGE_BACKEND=sqlite XUNWEI_DB_PATH=.data/pilot.sqlite DEMO_DB_PATH=.data/demo
 
 1. **统一业务排他锁与消除锁前窗口**：
    - 无论 `STORAGE_BACKEND=json` 还是 `sqlite`，服务启动均**先按字典序独占获取全部涉及数据目录的 `server.lock`**，持锁后再读取 `storage-state.json`（并对其记录的关联路径目录补充加锁），最后校验配置一致性与回滚闸门；彻底消除「先查闸门、后加锁」的并发竞态窗口，确保同目录/异路径并发启动严格仅有一个实例成功。
-2. **配置不一致默认拒绝（fail-closed）**：
+2. **配置不一致与已切流库完整性防护默认拒绝（fail-closed）**：
    - 若 `storage-state.json` 损坏、JSON 与 SQLite 目录的 `storageId` 不一致、当前配置的 `DEMO_DB_PATH`/`XUNWEI_DB_PATH` 与已绑定路径不一致，或企图用另一空 SQLite 路径绕过同目录已写入库，`createDemoServer` 立即抛出 `StorageConfigError`（`ERR_STORAGE_CONFIG_MISMATCH` / `ERR_STORAGE_STATE_CORRUPT`）拒绝启动并释放全部锁。
+   - **已切流数据库文件缺失、空库替换或旧版本恢复拒绝启动**：持久化清单同时记录唯一存储身份 `storageId`、业务写入计数 `businessWriteCount`、最近写入指纹 `lastBusinessWriteId` / `lastBusinessWriteAt` 与迁移版本 `schemaVersion`。一旦进入已切流锁定态（`cutoverLocked === true` 或 `businessWriteCount > 0`），若目标 SQLite 数据库文件被删除（`ERR_SQLITE_DB_MISSING`）、被替换为 0 字节文件/无表空库/仅迁移未初始化库（`ERR_SQLITE_DB_EMPTY_REPLACEMENT`）、存储身份或绑定路径缺失/不匹配（`ERR_STORAGE_CONFIG_MISMATCH`）、业务写入计数归零/回退或写入指纹分叉（`ERR_SQLITE_STATE_REGRESSION`），或迁移版本回退（`ERR_SQLITE_SCHEMA_REGRESSION`），服务一律在打开建表前直接拒绝启动，**严禁自动初始化空库，且绝不清零或下调持久化业务写入计数**；仅在恢复完整最新备份（或正常崩溃后 SQLite 计数领先清单的场景）时放行启动。
 3. **允许回退 JSON 的条件（闸门未锁：`businessWriteCount === 0` 且 `cutoverLocked === false`）**：
    - 仅执行了建库迁移、空库验证、纯读双读比对，或尚未产生任何真实业务写入时，允许直接将 `STORAGE_BACKEND` 改回 `json` 启动服务。
 4. **禁止回滚 JSON 的闸门条件（闸门已锁：`businessWriteCount > 0` 或 `cutoverLocked === true`）**：
@@ -373,7 +374,7 @@ STORAGE_BACKEND=sqlite XUNWEI_DB_PATH=.data/pilot.sqlite DEMO_DB_PATH=.data/demo
 - **`GET /api/hq/storage/status`**：仅 `hq` 角色可访问（门店/匿名返回 `403`），返回当前 `backend`、唯一存储身份 `storageId`、是否内存库、SQLite 引擎版本、`pragmas`（`journalMode`、`foreignKeys`、`recursiveTriggers`、`synchronous`、`busyTimeout`）、`migrationVersion`、`rollbackGate` 状态以及 `hasJsonSource`。
 - **`GET /api/hq/storage/verify`**：仅 `hq` 角色可访问，在 `sqlite` 或 `json` 任一模式下均可执行只读**汇总 + 明细双层**双读比对（JSON 模式下直接只读投影 SQLite，绝不触发建表或种子写入），**仅当汇总层与明细层全部零差异时返回 `matched: true`**：
   - **汇总层（`summarizeDomainState`）**：Banner、两店营业开关与手动售罄、订单总数/总金额/按状态/按门店汇总、零售账本收款/退款笔数与净额、结算批次总数/净额与已归集流水数、采购单与应付/已付/未付/五类差异汇总、各店河粉与配方原料三量库存及批次数、模拟采购钱包余额与流水数；
-  - **明细层（`extractDomainDetails`）**：逐笔零售订单（单号、门店、渠道、就餐、取餐号、状态、金额、下单/付款/退款营业日期、商品明细）、逐条零售账本流水（订单号、门店、类型、金额、营业日期、结算批次归属及双向引用一致性）、逐条结算批次（门店、结算日、期间首日、各金额分项、所含全部流水键清单）、逐笔采购单（单号、门店、营业日、送达日、审批/支付/配送/初次与补发签收/差异明细）、逐条门店钱包流水与逐条入库批次明细。
+  - **明细层（`extractDomainDetails`）**：逐笔零售订单（单号、门店、渠道、就餐、取餐号、状态、金额、下单/付款/退款营业日期、商品明细）、逐条零售账本流水（订单号、门店、类型、金额、营业日期、结算批次归属及双向引用一致性）、逐条结算批次（门店、结算日、期间首日、各金额分项、所含全部流水键清单）、逐笔采购单（单号、门店、营业日、送达日、审批/支付/配送/初次与补发签收/差异明细）、逐条门店钱包流水与**全量入库批次明细**（直接读取完整批次数据而非最近 50 条展示视图，逐条校验门店/采购单/商品/阶段归属、数量、生产日期、到期日期与保质期）。
   - 返回 `{ backend, matched, summaryMatched, detailsMatched, diffCount, summaryDiffCount, detailDiffCount, checkedAt, businessDate, summary: { json, sqlite }, details: { json, sqlite }, diffs }`。
 
 ### 6.7 批次 D 导入衔接点

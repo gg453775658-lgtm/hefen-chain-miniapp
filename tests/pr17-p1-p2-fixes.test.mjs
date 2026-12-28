@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -20,13 +20,24 @@ import {
   reserveRetail as jsonReserveRetail,
   consumeRetail as jsonConsumeRetail,
   restoreRetail as jsonRestoreRetail,
+  acceptProcurementStock as jsonAcceptProcurementStock,
+  inventoryView as jsonInventoryView,
 } from '../server/inventory.mjs';
 import {
+  placeSupplyOrder as jsonPlaceSupplyOrder,
+  supplyApproval as jsonSupplyApproval,
+  supplyPayment as jsonSupplyPayment,
+  supplyDispatch as jsonSupplyDispatch,
+  supplyReceipt as jsonSupplyReceipt,
+} from '../server/supply.mjs';
+import {
   openDatabase,
+  runMigrations,
   createSqliteStoreService,
   compareJsonAndSqlite,
   deriveStorageStatePath,
   readStorageManifest,
+  writeStorageManifest,
   RollbackGateError,
   StorageConfigError,
 } from '../server/db/index.mjs';
@@ -1110,4 +1121,564 @@ test('P2 多进程并发：忙锁超时回滚（写锁持有期间另一进程 S
   );
   assert.equal(afterOrder.status, 'pending_payment');
   assert.equal(verifyDb.get('SELECT COUNT(*) AS cnt FROM orders').cnt, 1);
+});
+
+// ============================================================================
+// PR17 二轮 P1-01：已切流数据库文件缺失 / 空库替换 / 旧版本恢复拒绝启动且计数不归零
+// ============================================================================
+
+test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版本恢复：均拒绝启动、禁止自动初始化空库且业务写入计数不归零', async t => {
+  const baseDir = makeTempDir(t, 'xunwei-pr17r2-p101-');
+  const jsonDir = join(baseDir, 'json-dir');
+  const sqliteDir = join(baseDir, 'sqlite-dir');
+  const backupDir = join(baseDir, 'backups');
+  mkdirSync(jsonDir, { recursive: true });
+  mkdirSync(sqliteDir, { recursive: true });
+  mkdirSync(backupDir, { recursive: true });
+
+  const jsonFile = join(jsonDir, 'demo.json');
+  const sqliteFile = join(sqliteDir, 'xunwei.sqlite');
+  const backupV1 = join(backupDir, 'v1-count1.sqlite');
+  const backupLatest = join(backupDir, 'v2-count2.sqlite');
+  const forkedV2 = join(backupDir, 'forked-count2.sqlite');
+  const t1 = new Date('2026-12-16T04:00:00Z');
+  const t2 = new Date('2026-12-16T04:05:00Z');
+  const tFork = new Date('2026-12-16T04:06:00Z');
+  writeFileSync(jsonFile, JSON.stringify(emptyState(), null, 2));
+
+  const jsonManifestPath = deriveStorageStatePath(jsonFile);
+  const sqliteManifestPath = deriveStorageStatePath(sqliteFile);
+
+  const removeSqliteSidecars = target => {
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { rmSync(target + suffix, { force: true }); } catch { /* ignore */ }
+    }
+  };
+
+  // 1) 启动 SQLite 写入第 1 笔业务（count=1）并关闭落盘，备份为旧版本 v1
+  let orderId;
+  {
+    const ctx1 = await startServerHttp(t, {
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => t1,
+      env: { DEMO_MODE: '1' },
+    });
+    const ord = await ctx1.call('/api/orders', {
+      storeId: 'longxu',
+      clientId: 'r2-p101-client',
+      requestId: 'r2-p101-req-01',
+      items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+    });
+    assert.equal(ord.status, 200);
+    orderId = ord.data.id;
+    await new Promise(resolveClose => ctx1.server.close(resolveClose));
+    copyFileSync(sqliteFile, backupV1);
+  }
+
+  // 2) 重启 SQLite 写入第 2 笔业务（付款，count=2），关闭并备份为最新版本 v2
+  {
+    const ctx2 = await startServerHttp(t, {
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => t2,
+      env: { DEMO_MODE: '1' },
+    });
+    const pay = await ctx2.call(`/api/orders/${orderId}/pay`, { clientId: 'r2-p101-client' });
+    assert.equal(pay.status, 200);
+    await new Promise(resolveClose => ctx2.server.close(resolveClose));
+    copyFileSync(sqliteFile, backupLatest);
+  }
+
+  const manifestBefore = readStorageManifest(jsonManifestPath);
+  const sqliteManifestBefore = readStorageManifest(sqliteManifestPath);
+  assert.equal(manifestBefore.cutoverLocked, true);
+  assert.equal(manifestBefore.businessWriteCount, 2);
+  assert.equal(sqliteManifestBefore.businessWriteCount, 2);
+  assert.ok(typeof manifestBefore.lastBusinessWriteId === 'string' && manifestBefore.lastBusinessWriteId.length > 0);
+  assert.ok(Number.isSafeInteger(manifestBefore.schemaVersion) && manifestBefore.schemaVersion >= 8);
+
+  const assertManifestPreserved = label => {
+    const jm = readStorageManifest(jsonManifestPath);
+    const sm = readStorageManifest(sqliteManifestPath);
+    assert.equal(jm.cutoverLocked, true, `${label}: JSON 清单 cutoverLocked 不得被清零`);
+    assert.equal(jm.businessWriteCount, 2, `${label}: JSON 清单业务写入计数不得归零或回退`);
+    assert.equal(jm.storageId, manifestBefore.storageId, `${label}: storageId 必须保持不变`);
+    assert.equal(sm.cutoverLocked, true, `${label}: SQLite 清单 cutoverLocked 不得被清零`);
+    assert.equal(sm.businessWriteCount, 2, `${label}: SQLite 清单业务写入计数不得归零或回退`);
+    assert.equal(existsSync(join(jsonDir, 'server.lock')), false, `${label}: 拒启后不得残留 JSON 目录锁`);
+    assert.equal(existsSync(join(sqliteDir, 'server.lock')), false, `${label}: 拒启后不得残留 SQLite 目录锁`);
+  };
+
+  // 3) 场景 A：删库后启动拒绝、不自动重建空库、计数不归零
+  removeSqliteSidecars(sqliteFile);
+  assert.equal(existsSync(sqliteFile), false);
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => t2,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_DB_MISSING'
+  );
+  assert.equal(existsSync(sqliteFile), false, '删库拒启后严禁自动初始化创建新的空数据库文件');
+  assertManifestPreserved('删库后 SQLite 启动');
+
+  // 删库后企图回退 JSON 同样被拒绝且计数不归零
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'json',
+      auditLogPath: null,
+      now: () => t2,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof RollbackGateError && err.code === 'ERR_JSON_ROLLBACK_FORBIDDEN'
+  );
+  assertManifestPreserved('删库后 JSON 启动');
+
+  // 4) 场景 B1：替换为 0 字节空文件 -> 拒绝启动、不改写空文件、计数不归零
+  writeFileSync(sqliteFile, '');
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => t2,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
+  );
+  assert.equal(statSync(sqliteFile).size, 0, '0 字节替换文件不得被自动初始化为 SQLite WAL 库');
+  assertManifestPreserved('0 字节空文件替换');
+
+  // 5) 场景 B2：替换为未建表的空 SQLite 库 -> 拒绝启动、不自动建表迁移、计数不归零
+  removeSqliteSidecars(sqliteFile);
+  {
+    const blankDb = openDatabase({ path: sqliteFile });
+    blankDb.close();
+  }
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => t2,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
+  );
+  {
+    const checkDb = openDatabase({ path: sqliteFile });
+    assert.equal(checkDb.all("SELECT name FROM sqlite_master WHERE type='table' AND name='organizations'").length, 0);
+    checkDb.close();
+  }
+  assertManifestPreserved('未建表空 SQLite 替换');
+
+  // 6) 场景 B3：替换为仅跑完迁移（db:init）但无业务主数据的空库 -> 拒绝启动、计数不归零
+  removeSqliteSidecars(sqliteFile);
+  {
+    const migratedEmpty = openDatabase({ path: sqliteFile });
+    runMigrations(migratedEmpty, { now: () => t2 });
+    migratedEmpty.close();
+  }
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => t2,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
+  );
+  assertManifestPreserved('仅迁移空库替换');
+
+  // 7) 场景 B4：替换为无 storageId 且写入计数为 0 的新建库 -> 拒绝启动、计数不归零
+  removeSqliteSidecars(sqliteFile);
+  {
+    const freshDb = openDatabase({ path: sqliteFile });
+    createSqliteStoreService({ db: freshDb, seed: false, now: () => t2 });
+    freshDb.close();
+  }
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => t2,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof StorageConfigError && err.code === 'ERR_STORAGE_CONFIG_MISMATCH'
+  );
+  assertManifestPreserved('新建空业务库替换');
+
+  // 8) 场景 C1：恢复旧版本备份（同 storageId 但 businessWriteCount=1 < 2）-> 拒绝启动、计数不回退
+  removeSqliteSidecars(sqliteFile);
+  copyFileSync(backupV1, sqliteFile);
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => t2,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_STATE_REGRESSION'
+  );
+  assertManifestPreserved('旧版本低计数备份恢复');
+
+  // 9) 场景 C2：恢复同计数但写入分叉的旧分支备份（count 同样为 2 但 lastBusinessWriteId 不同）-> 拒绝启动
+  copyFileSync(backupV1, forkedV2);
+  {
+    const fDb = openDatabase({ path: forkedV2 });
+    const fSvc = createSqliteStoreService({ db: fDb, seed: false, now: () => tFork });
+    fSvc.createOrder(
+      { role: 'customer' },
+      {
+        storeId: 'longxu',
+        clientId: 'r2-p101-fork',
+        requestId: 'r2-p101-fork-req',
+        items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+      },
+      tFork
+    );
+    fDb.close();
+  }
+  removeSqliteSidecars(sqliteFile);
+  copyFileSync(forkedV2, sqliteFile);
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => tFork,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_STATE_REGRESSION'
+  );
+  assertManifestPreserved('同计数分叉版本恢复');
+
+  // 10) 场景 D：恢复完整最新备份 -> 正常启动且数据完好
+  removeSqliteSidecars(sqliteFile);
+  copyFileSync(backupLatest, sqliteFile);
+  const recovered = await startServerHttp(t, {
+    db: jsonFile,
+    sqlitePath: sqliteFile,
+    storageBackend: 'sqlite',
+    auditLogPath: null,
+    seed: false,
+    now: () => t2,
+    env: { DEMO_MODE: '1' },
+  });
+  const ordList = await recovered.call('/api/orders?clientId=r2-p101-client');
+  assert.equal(ordList.status, 200);
+  assert.equal(ordList.data.orders.length, 1);
+  assert.equal(ordList.data.orders[0].status, 'paid');
+  assert.equal(recovered.server.sqliteService.getRollbackGateStatus().businessWriteCount, 2);
+  await new Promise(resolveClose => recovered.server.close(resolveClose));
+
+  // 11) 场景 E：正常崩溃恢复（SQLite 已提交 count=2，但清单滞后停留在 count=1）-> 允许启动并自动追平清单计数
+  writeStorageManifest(jsonManifestPath, { ...manifestBefore, businessWriteCount: 1 });
+  writeStorageManifest(sqliteManifestPath, { ...sqliteManifestBefore, businessWriteCount: 1 });
+  const crashRecovered = await startServerHttp(t, {
+    db: jsonFile,
+    sqlitePath: sqliteFile,
+    storageBackend: 'sqlite',
+    auditLogPath: null,
+    seed: false,
+    now: () => t2,
+    env: { DEMO_MODE: '1' },
+  });
+  assert.equal(readStorageManifest(jsonManifestPath).businessWriteCount, 2);
+  assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 2);
+  await new Promise(resolveClose => crashRecovered.server.close(resolveClose));
+});
+
+// ============================================================================
+// PR17 二轮 P1-02：双读库存批次全量比对（不复用最近 50 条展示视图）
+// ============================================================================
+
+test('PR17 二轮 P1-02 双读库存批次全量核对：51 条批次下修改最早一条的数量/生产日期/到期/归属均返回 matched=false', t => {
+  const baseMs = Date.parse('2026-12-16T02:00:00Z');
+  const db = openDatabase({ path: ':memory:' });
+  t.after(() => db.close());
+
+  let clock = new Date(baseMs);
+  const service = createSqliteStoreService({ db, seed: false, now: () => clock });
+  const jsonState = emptyState();
+
+  const hqWho = { role: 'hq', username: 'hq-demo' };
+  const storeWho = { role: 'store', storeId: 'longxu', username: 'store-longxu-demo' };
+  const logisticsWho = { role: 'logistics', username: 'logistics-demo' };
+
+  // 在 SQLite 与 JSON 同步完成 51 笔采购签收入库，生成 51 条入库批次（使用 broth-base，效期 30 天）
+  for (let i = 1; i <= 51; i++) {
+    clock = new Date(baseMs + i * 60 * 1000);
+    const reqId = `batch51-po-${String(i).padStart(3, '0')}`;
+    const poBody = { requestId: reqId, items: [{ productId: 'broth-base', qty: 1 }] };
+
+    // SQLite 侧
+    const sqPo = service.placeSupplyOrder(storeWho, poBody, clock);
+    service.approveSupplyOrder(hqWho, sqPo.id, { action: 'approve' }, clock);
+    const sqIntent = service.paySupplyOrder(storeWho, sqPo.id, { action: 'qr_intent' }, clock);
+    service.paySupplyOrder(storeWho, sqPo.id, { action: 'qr_confirm', intentId: sqIntent.paymentIntentId }, clock);
+    service.dispatchSupplyOrder(hqWho, sqPo.id, { action: 'pack' }, clock);
+    service.dispatchSupplyOrder(hqWho, sqPo.id, { action: 'dispatch' }, clock);
+    service.dispatchSupplyOrder(logisticsWho, sqPo.id, { action: 'arrive', nodeId: sqPo.nodes[1].id }, clock);
+    service.dispatchSupplyOrder(logisticsWho, sqPo.id, { action: 'deliver' }, clock);
+    service.receiptSupplyOrder(storeWho, sqPo.id, { items: [{ productId: 'broth-base', acceptedQty: 1 }] }, clock);
+
+    // JSON 侧
+    const jPo = jsonPlaceSupplyOrder(jsonState, 'longxu', poBody, clock);
+    jsonSupplyApproval(jsonState, jPo.id, { action: 'approve' }, clock, undefined, 'hq-demo');
+    const jIntent = jsonSupplyPayment(jsonState, 'longxu', jPo.id, { action: 'qr_intent' }, clock);
+    jsonSupplyPayment(jsonState, 'longxu', jPo.id, { action: 'qr_confirm', intentId: jIntent.paymentIntentId }, clock);
+    jsonSupplyDispatch(jsonState, jPo.id, { action: 'pack' }, clock, undefined, 'hq-demo');
+    jsonSupplyDispatch(jsonState, jPo.id, { action: 'dispatch' }, clock, undefined, 'hq-demo');
+    jsonSupplyDispatch(jsonState, jPo.id, { action: 'arrive', nodeId: jPo.nodes[1].id }, clock, undefined, 'logistics-demo');
+    jsonSupplyDispatch(jsonState, jPo.id, { action: 'deliver' }, clock, undefined, 'logistics-demo');
+    const jRec = jsonSupplyReceipt(jsonState, 'longxu', jPo.id, { items: [{ productId: 'broth-base', acceptedQty: 1 }] }, clock, undefined, 'store-longxu-demo');
+    jsonAcceptProcurementStock(jsonState, jRec.order, jRec.accepted, clock, undefined, {
+      receiptKey: jRec.receiptKey,
+      receiptStage: 'initial',
+      movementKind: 'supply_receipt',
+    });
+  }
+
+  // 验证展示视图确实仅截断展示最近 50 条（最早第 1 条不在展示视图内），但双读明细包含全部 51 条
+  const view50 = jsonInventoryView(jsonState, 'longxu', clock);
+  assert.equal(view50.totalBatchCount, 51);
+  assert.equal(view50.batches.length, 50);
+  const earliestBatchNo = jsonState.inventory.longxu.batches[0].batchNo;
+  assert.equal(
+    view50.batches.some(b => b.batchNo === earliestBatchNo),
+    false,
+    '前置确认：最早第 1 条批次已被展示视图的最近 50 条截断排除'
+  );
+
+  // 基线：51 条全一致 -> matched=true
+  const baseline = compareJsonAndSqlite(jsonState, service, { now: clock });
+  assert.equal(baseline.matched, true);
+  assert.equal(baseline.summaryMatched, true);
+  assert.equal(baseline.detailsMatched, true);
+  assert.equal(baseline.details.json.inventoryBatches.longxu.length, 51);
+  assert.equal(baseline.details.sqlite.inventoryBatches.longxu.length, 51);
+
+  // 1) 篡改最早第 1 条批次数量（qty / receivedQty）-> matched=false
+  const qtyDrift = structuredClone(jsonState);
+  qtyDrift.inventory.longxu.batches[0].qty = 9;
+  qtyDrift.inventory.longxu.batches[0].receivedQty = 9;
+  const qtyCmp = compareJsonAndSqlite(qtyDrift, service, { now: clock });
+  assert.equal(qtyCmp.matched, false);
+  assert.equal(qtyCmp.detailsMatched, false);
+  assert.ok(qtyCmp.diffs.some(d => d.path.includes('details.inventoryBatches.longxu') && d.path.endsWith('.qty')));
+
+  // 2) 篡改最早第 1 条批次生产日期 -> matched=false
+  const prodDrift = structuredClone(jsonState);
+  prodDrift.inventory.longxu.batches[0].productionDate = '2026-12-10';
+  const prodCmp = compareJsonAndSqlite(prodDrift, service, { now: clock });
+  assert.equal(prodCmp.matched, false);
+  assert.equal(prodCmp.detailsMatched, false);
+  assert.ok(prodCmp.diffs.some(d => d.path.includes('details.inventoryBatches.longxu') && d.path.endsWith('.productionDate')));
+
+  // 3) 篡改最早第 1 条批次到期日期（仍在效期内，汇总层 expiringCount 不变）-> summaryMatched=true 但 matched=false
+  const expDrift = structuredClone(jsonState);
+  expDrift.inventory.longxu.batches[0].expiryDate = '2027-01-20';
+  const expCmp = compareJsonAndSqlite(expDrift, service, { now: clock });
+  assert.equal(expCmp.summaryMatched, true);
+  assert.equal(expCmp.detailsMatched, false);
+  assert.equal(expCmp.matched, false);
+  assert.ok(expCmp.diffs.some(d => d.path.includes('details.inventoryBatches.longxu') && d.path.endsWith('.expiryDate')));
+
+  // 4) 篡改最早第 1 条批次归属（采购单归属 orderId 错指向第 2 单）-> summaryMatched=true 但 matched=false
+  const orderAttrDrift = structuredClone(jsonState);
+  orderAttrDrift.inventory.longxu.batches[0].orderId = orderAttrDrift.procurement[1].id;
+  const orderAttrCmp = compareJsonAndSqlite(orderAttrDrift, service, { now: clock });
+  assert.equal(orderAttrCmp.summaryMatched, true);
+  assert.equal(orderAttrCmp.detailsMatched, false);
+  assert.equal(orderAttrCmp.matched, false);
+  assert.ok(orderAttrCmp.diffs.some(d => d.path.includes('details.inventoryBatches.longxu') && d.path.endsWith('.orderRef')));
+
+  // 5) 篡改最早第 1 条批次商品归属（productId）与阶段归属（receiptStage）-> matched=false
+  const prodIdDrift = structuredClone(jsonState);
+  prodIdDrift.inventory.longxu.batches[0].productId = 'rice-pho';
+  prodIdDrift.inventory.longxu.batches[0].receiptStage = 'reship';
+  const prodIdCmp = compareJsonAndSqlite(prodIdDrift, service, { now: clock });
+  assert.equal(prodIdCmp.matched, false);
+  assert.equal(prodIdCmp.detailsMatched, false);
+  assert.ok(prodIdCmp.diffs.some(d => d.path.includes('details.inventoryBatches.longxu') && d.path.endsWith('.productId')));
+
+  // 6) 篡改最早第 1 条批次门店归属（从 longxu 挪到 wanxiu）-> matched=false
+  const storeAttrDrift = structuredClone(jsonState);
+  const [movedBatch] = storeAttrDrift.inventory.longxu.batches.splice(0, 1);
+  storeAttrDrift.inventory.wanxiu ??= { riceGrams: 1000, ingredients: {}, holds: {}, debits: {}, refunds: {}, receipts: {}, supplies: {}, batches: [], movements: [] };
+  storeAttrDrift.inventory.wanxiu.batches.push(movedBatch);
+  const storeAttrCmp = compareJsonAndSqlite(storeAttrDrift, service, { now: clock });
+  assert.equal(storeAttrCmp.matched, false);
+  assert.equal(storeAttrCmp.detailsMatched, false);
+  assert.ok(storeAttrCmp.diffs.some(d => d.path.includes('details.inventoryBatches.longxu')));
+  assert.ok(storeAttrCmp.diffs.some(d => d.path.includes('details.inventoryBatches.wanxiu')));
+});
+
+// ============================================================================
+// PR17 二轮 P1-03：超时订单重放（重放前统一超时处理，返回 expired，不建新单不占库存）
+// ============================================================================
+
+test('PR17 二轮 P1-03 超时订单重放：超 15 分钟重放（无键/同键/换键及 JSON 模式）统一先过期并返回 expired，不建新单不占库存', async t => {
+  // 1) SQLite 模式
+  let currentTime = new Date('2026-12-16T04:00:00Z');
+  const sq = await startServerHttp(t, {
+    db: null,
+    storageBackend: 'sqlite',
+    auditLogPath: null,
+    seed: false,
+    now: () => currentTime,
+    env: { DEMO_MODE: '1' },
+  });
+  const db = sq.server.sqliteService.db;
+
+  const legacyPayload = {
+    storeId: 'longxu',
+    clientId: 'r2-p103-legacy-client',
+    requestId: 'r2-p103-legacy-req',
+    items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  };
+  const explicitPayload = {
+    storeId: 'longxu',
+    clientId: 'r2-p103-idem-client',
+    requestId: 'r2-p103-idem-req',
+    items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  };
+
+  // T0 创建两笔待付款订单：一笔无显式幂等键、一笔带显式 Idempotency-Key
+  const oLegacy = await sq.call('/api/orders', legacyPayload);
+  assert.equal(oLegacy.status, 200);
+  assert.equal(oLegacy.data.status, 'pending_payment');
+
+  const oExplicit = await sq.call('/api/orders', explicitPayload, { 'idempotency-key': 'r2-p103-key-01' });
+  assert.equal(oExplicit.status, 200);
+  assert.equal(oExplicit.data.status, 'pending_payment');
+
+  assert.equal(db.get('SELECT COUNT(*) AS cnt FROM orders').cnt, 2);
+  assert.equal(
+    db.get("SELECT reserved_qty FROM inventory_balances WHERE store_id = 'longxu' AND ingredient_id = 'rice-pho'").reserved_qty,
+    400
+  );
+
+  // T0 + 14 分钟（未超时）重放仍返回 pending_payment 且不重复占库存
+  currentTime = new Date('2026-12-16T04:14:00Z');
+  const beforeTimeoutReplay = await sq.call('/api/orders', legacyPayload);
+  assert.equal(beforeTimeoutReplay.status, 200);
+  assert.equal(beforeTimeoutReplay.data.status, 'pending_payment');
+  assert.equal(db.get('SELECT COUNT(*) AS cnt FROM orders').cnt, 2);
+  assert.equal(
+    db.get("SELECT reserved_qty FROM inventory_balances WHERE store_id = 'longxu' AND ingredient_id = 'rice-pho'").reserved_qty,
+    400
+  );
+
+  // T0 + 16 分钟（超过 15 分钟库存保留期，此前未触发过其他清理）
+  currentTime = new Date('2026-12-16T04:16:00Z');
+  assert.equal(db.get('SELECT status FROM orders WHERE id = ?', [oLegacy.data.id]).status, 'pending_payment');
+
+  // A) 旧客户端无显式幂等键重放 -> 重放前统一超时落库，返回 expired（严禁返回 pending_payment），不建新单不占库存
+  const replayLegacy = await sq.call('/api/orders', legacyPayload);
+  assert.equal(replayLegacy.status, 200);
+  assert.equal(replayLegacy.data.id, oLegacy.data.id);
+  assert.equal(replayLegacy.data.status, 'expired');
+  assert.equal(db.get('SELECT COUNT(*) AS cnt FROM orders').cnt, 2);
+  assert.equal(db.get('SELECT status FROM orders WHERE id = ?', [oLegacy.data.id]).status, 'expired');
+  const balAfter = db.get("SELECT on_hand_qty, reserved_qty, available_qty FROM inventory_balances WHERE store_id = 'longxu' AND ingredient_id = 'rice-pho'");
+  assert.equal(balAfter.reserved_qty, 0);
+  assert.equal(balAfter.available_qty, balAfter.on_hand_qty);
+  assert.equal(
+    db.get('SELECT status FROM inventory_reservations WHERE order_id = ? LIMIT 1', [oLegacy.data.id]).status,
+    'expired'
+  );
+
+  // B) 携带原显式 Idempotency-Key 重放 -> 同样返回 expired（不返回陈旧缓存的 pending_payment），不建新单不占库存
+  const replayExplicit = await sq.call('/api/orders', explicitPayload, { 'idempotency-key': 'r2-p103-key-01' });
+  assert.equal(replayExplicit.status, 200);
+  assert.equal(replayExplicit.data.id, oExplicit.data.id);
+  assert.equal(replayExplicit.data.status, 'expired');
+  assert.equal(db.get('SELECT COUNT(*) AS cnt FROM orders').cnt, 2);
+  assert.equal(
+    db.get("SELECT reserved_qty FROM inventory_balances WHERE store_id = 'longxu' AND ingredient_id = 'rice-pho'").reserved_qty,
+    0
+  );
+
+  // C) 换新 Idempotency-Key 但同 (clientId, requestId) 重放 -> 返回 expired，不建新单不占库存
+  const replayDiffKey = await sq.call('/api/orders', legacyPayload, { 'idempotency-key': 'r2-p103-key-02' });
+  assert.equal(replayDiffKey.status, 200);
+  assert.equal(replayDiffKey.data.id, oLegacy.data.id);
+  assert.equal(replayDiffKey.data.status, 'expired');
+  assert.equal(db.get('SELECT COUNT(*) AS cnt FROM orders').cnt, 2);
+  assert.equal(
+    db.get("SELECT reserved_qty FROM inventory_balances WHERE store_id = 'longxu' AND ingredient_id = 'rice-pho'").reserved_qty,
+    0
+  );
+
+  // D) 超时后异参数重放仍严格拒 409；对已过期订单付款同样拒 409
+  assert.equal(
+    (await sq.call('/api/orders', {
+      ...legacyPayload,
+      items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+    })).status,
+    409
+  );
+  assert.equal((await sq.call(`/api/orders/${oLegacy.data.id}/pay`, { clientId: 'r2-p103-legacy-client' })).status, 409);
+  assert.equal((await sq.call(`/api/orders/${oExplicit.data.id}/pay`, { clientId: 'r2-p103-idem-client' })).status, 409);
+
+  // 2) JSON 模式同等行为：超 15 分钟重放返回 expired，不建新单不占库存，付款拒 409
+  let jsonTime = new Date('2026-12-16T04:00:00Z');
+  const js = await startServerHttp(t, {
+    db: null,
+    storageBackend: 'json',
+    auditLogPath: null,
+    now: () => jsonTime,
+    env: { DEMO_MODE: '1' },
+  });
+  const jsStore = await js.login('store', 'longxu');
+  const jsPayload = {
+    storeId: 'longxu',
+    clientId: 'r2-p103-json-client',
+    requestId: 'r2-p103-json-req',
+    items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  };
+  const jCreated = await js.call('/api/orders', jsPayload);
+  assert.equal(jCreated.status, 200);
+  assert.equal(jCreated.data.status, 'pending_payment');
+  const orderCountAfterCreate = (await js.call('/api/orders?storeId=longxu', undefined, jsStore)).data.orders.length;
+
+  jsonTime = new Date('2026-12-16T04:16:00Z');
+  const jReplay = await js.call('/api/orders', jsPayload);
+  assert.equal(jReplay.status, 200);
+  assert.equal(jReplay.data.id, jCreated.data.id);
+  assert.equal(jReplay.data.status, 'expired');
+  assert.equal((await js.call('/api/orders?storeId=longxu', undefined, jsStore)).data.orders.length, orderCountAfterCreate);
+  assert.equal((await js.call('/api/procurement', undefined, jsStore)).data.inventory.heldRiceGrams, 0);
+  assert.equal((await js.call(`/api/orders/${jCreated.data.id}/pay`, { clientId: 'r2-p103-json-client' })).status, 409);
 });

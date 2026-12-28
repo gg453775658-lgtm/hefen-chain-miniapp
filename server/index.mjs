@@ -19,7 +19,7 @@ import {
 import {
   visibleCatalog, inventoryView, hqLowStockSummary,
   reserveRetail, consumeRetail, restoreRetail, canRestoreRetailOnRefund,
-  migrateLegacyHolds, pendingExpired, acceptProcurementStock,
+  migrateLegacyHolds, pendingExpired, expireTimedOutOrders, acceptProcurementStock,
 } from './inventory.mjs';
 import { buildReportsView, exportReportCsv } from './reports.mjs';
 import { createAuth } from './auth.mjs';
@@ -364,17 +364,18 @@ export function createDemoServer({
       : null;
 
     if (sqliteGate && sqliteGate.exists) {
-      if (sqliteGate.storageId) {
-        if (dbManifest && dbManifest.storageId !== sqliteGate.storageId) {
+      const dbStorageId = sqliteGate.sqliteStorageId ?? sqliteGate.storageId;
+      if (dbStorageId) {
+        if (dbManifest && dbManifest.storageId !== dbStorageId) {
           throw new StorageConfigError(
-            `SQLite 数据库存储身份 storageId（${sqliteGate.storageId}）与 JSON 目录状态（${dbManifest.storageId}）不一致，默认拒绝启动`,
-            { dbStorageId: sqliteGate.storageId, manifestStorageId: dbManifest.storageId }
+            `SQLite 数据库存储身份 storageId（${dbStorageId}）与 JSON 目录状态（${dbManifest.storageId}）不一致，默认拒绝启动`,
+            { dbStorageId, manifestStorageId: dbManifest.storageId }
           );
         }
-        if (sqliteManifest && sqliteManifest.storageId !== sqliteGate.storageId) {
+        if (sqliteManifest && sqliteManifest.storageId !== dbStorageId) {
           throw new StorageConfigError(
-            `SQLite 数据库存储身份 storageId（${sqliteGate.storageId}）与目录状态（${sqliteManifest.storageId}）不一致，默认拒绝启动`,
-            { dbStorageId: sqliteGate.storageId, manifestStorageId: sqliteManifest.storageId }
+            `SQLite 数据库存储身份 storageId（${dbStorageId}）与目录状态（${sqliteManifest.storageId}）不一致，默认拒绝启动`,
+            { dbStorageId, manifestStorageId: sqliteManifest.storageId }
           );
         }
       }
@@ -393,24 +394,163 @@ export function createDemoServer({
     }
 
     const manifests = [dbManifest, sqliteManifest, boundSqliteManifest].filter(Boolean);
-    storageId = manifests[0]?.storageId || sqliteGate?.storageId || randomUUID();
+    const manifestStorageId = manifests[0]?.storageId || null;
+    const manifestBusinessWriteCount = manifests.reduce((max, m) => Math.max(max, m.businessWriteCount || 0), 0);
+    const manifestCutoverLocked = manifests.some(m => m.cutoverLocked) || manifestBusinessWriteCount > 0;
+    const manifestSchemaVersion = manifests.reduce((max, m) => Math.max(max, m.schemaVersion || 0), 0);
+    const authoritativeManifest = [...manifests]
+      .filter(m => (m.businessWriteCount || 0) > 0 || m.cutoverLocked)
+      .sort((a, b) => (b.businessWriteCount - a.businessWriteCount) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] || null;
+
+    // 3.5) 已切流 SQLite 数据库完整性防护：文件缺失、空库替换或旧版本恢复一律拒绝正常启动，严禁自动初始化空库或清零业务写入计数
+    if (resolvedBackend === STORAGE_BACKENDS.SQLITE && resolvedSqlitePath && resolvedSqlitePath !== ':memory:') {
+      if (manifestCutoverLocked) {
+        if (!sqliteGate || !sqliteGate.exists) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库文件缺失（期望路径：${resolvedSqlitePath}，已记录业务写入 ${manifestBusinessWriteCount} 次，storageId=${manifestStorageId}），拒绝启动并禁止自动初始化空库；请先从完整备份恢复数据库`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedBusinessWriteCount: manifestBusinessWriteCount,
+            },
+            'ERR_SQLITE_DB_MISSING'
+          );
+        }
+        if (sqliteGate.emptyFile || !sqliteGate.hasOrgTable || !sqliteGate.hasOrgRow) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库被替换为空文件或未初始化空库（路径：${resolvedSqlitePath}，已记录业务写入 ${manifestBusinessWriteCount} 次，storageId=${manifestStorageId}），拒绝启动并禁止自动初始化空库`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedBusinessWriteCount: manifestBusinessWriteCount,
+              emptyFile: Boolean(sqliteGate.emptyFile),
+              hasOrgTable: Boolean(sqliteGate.hasOrgTable),
+              hasOrgRow: Boolean(sqliteGate.hasOrgRow),
+            },
+            'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
+          );
+        }
+        if (!sqliteGate.sqliteStorageId || (manifestStorageId && sqliteGate.sqliteStorageId !== manifestStorageId)) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库存储身份缺失或不匹配（期望：${manifestStorageId || '<none>'}，实际：${sqliteGate.sqliteStorageId || '<none>'}），疑似空库或异库替换，拒绝启动`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              expectedStorageId: manifestStorageId,
+              actualStorageId: sqliteGate.sqliteStorageId,
+            },
+            'ERR_STORAGE_CONFIG_MISMATCH'
+          );
+        }
+        if (
+          (authoritativeManifest?.jsonPath && sqliteGate.boundJsonPath !== authoritativeManifest.jsonPath) ||
+          (authoritativeManifest?.sqlitePath && sqliteGate.boundSqlitePath !== authoritativeManifest.sqlitePath)
+        ) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库内部绑定路径缺失或不匹配，疑似空库替换，拒绝启动`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              expectedJsonPath: authoritativeManifest?.jsonPath ?? null,
+              actualJsonPath: sqliteGate.boundJsonPath,
+              expectedSqlitePath: authoritativeManifest?.sqlitePath ?? null,
+              actualSqlitePath: sqliteGate.boundSqlitePath,
+            },
+            'ERR_STORAGE_CONFIG_MISMATCH'
+          );
+        }
+        if (sqliteGate.sqliteBusinessWriteCount === 0 || sqliteGate.sqliteBusinessWriteCount < manifestBusinessWriteCount) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库业务写入计数异常回退（期望 >= ${manifestBusinessWriteCount}，数据库实际：${sqliteGate.sqliteBusinessWriteCount}，疑似空库替换或旧版本恢复），拒绝启动并保留原切流计数`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedBusinessWriteCount: manifestBusinessWriteCount,
+              actualBusinessWriteCount: sqliteGate.sqliteBusinessWriteCount,
+            },
+            'ERR_SQLITE_STATE_REGRESSION'
+          );
+        }
+        if (sqliteGate.sqliteBusinessWriteCount === manifestBusinessWriteCount && manifestBusinessWriteCount > 0) {
+          const idMismatch = Boolean(
+            authoritativeManifest?.lastBusinessWriteId &&
+            sqliteGate.sqliteLastBusinessWriteId !== authoritativeManifest.lastBusinessWriteId
+          );
+          const timeMismatch = Boolean(
+            authoritativeManifest?.lastBusinessWriteAt &&
+            sqliteGate.sqliteLastBusinessWriteAt !== authoritativeManifest.lastBusinessWriteAt
+          );
+          if (idMismatch || timeMismatch) {
+            throw new StorageConfigError(
+              `检测到已切流 SQLite 数据库最近写入指纹与持久化切流清单不一致（疑似旧版本或分叉备份恢复），拒绝启动`,
+              {
+                sqlitePath: resolvedSqlitePath,
+                storageId: manifestStorageId,
+                expectedBusinessWriteCount: manifestBusinessWriteCount,
+                expectedLastBusinessWriteId: authoritativeManifest?.lastBusinessWriteId ?? null,
+                actualLastBusinessWriteId: sqliteGate.sqliteLastBusinessWriteId,
+                expectedLastBusinessWriteAt: authoritativeManifest?.lastBusinessWriteAt ?? null,
+                actualLastBusinessWriteAt: sqliteGate.sqliteLastBusinessWriteAt,
+              },
+              'ERR_SQLITE_STATE_REGRESSION'
+            );
+          }
+        }
+        if (manifestSchemaVersion > 0 && sqliteGate.sqliteSchemaVersion < manifestSchemaVersion) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库迁移版本回退（期望 >= ${manifestSchemaVersion}，数据库实际：${sqliteGate.sqliteSchemaVersion}，疑似旧版本恢复），拒绝启动`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedSchemaVersion: manifestSchemaVersion,
+              actualSchemaVersion: sqliteGate.sqliteSchemaVersion,
+            },
+            'ERR_SQLITE_SCHEMA_REGRESSION'
+          );
+        }
+      } else if (
+        sqliteGate?.exists &&
+        sqliteGate.emptyFile &&
+        manifests.some(m => m.activeBackend === STORAGE_BACKENDS.SQLITE && m.sqlitePath === resolvedSqlitePath)
+      ) {
+        throw new StorageConfigError(
+          `检测到已绑定 SQLite 数据库文件被替换为空文件（0 字节，路径：${resolvedSqlitePath}），拒绝启动并禁止自动初始化空库`,
+          { sqlitePath: resolvedSqlitePath, storageId: manifestStorageId },
+          'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
+        );
+      }
+    }
+
+    storageId = manifestStorageId || sqliteGate?.sqliteStorageId || sqliteGate?.storageId || randomUUID();
+    const sqliteRawWrites = sqliteGate?.exists ? (sqliteGate.sqliteBusinessWriteCount || 0) : 0;
+    const sqliteAheadOrEqual = Boolean(sqliteGate?.exists && sqliteRawWrites >= manifestBusinessWriteCount && sqliteRawWrites > 0);
     const mergedBusinessWriteCount = Math.max(
       sqliteGate?.businessWriteCount || 0,
-      ...manifests.map(m => m.businessWriteCount || 0)
+      sqliteRawWrites,
+      manifestBusinessWriteCount
     );
     const mergedCutoverLocked = Boolean(
       sqliteGate?.locked ||
-      manifests.some(m => m.cutoverLocked) ||
+      manifestCutoverLocked ||
       mergedBusinessWriteCount > 0
     );
     const mergedLastWriteAt =
+      (sqliteAheadOrEqual ? sqliteGate.sqliteLastBusinessWriteAt : null) ||
+      authoritativeManifest?.lastBusinessWriteAt ||
       sqliteGate?.lastBusinessWriteAt ||
-      manifests.find(m => m.lastBusinessWriteAt)?.lastBusinessWriteAt ||
       null;
     const mergedLastWriteAction =
+      (sqliteAheadOrEqual ? sqliteGate.sqliteLastBusinessWriteAction : null) ||
+      authoritativeManifest?.lastBusinessWriteAction ||
       sqliteGate?.lastBusinessWriteAction ||
-      manifests.find(m => m.lastBusinessWriteAction)?.lastBusinessWriteAction ||
       null;
+    const mergedLastWriteId =
+      (sqliteAheadOrEqual ? sqliteGate.sqliteLastBusinessWriteId : null) ||
+      authoritativeManifest?.lastBusinessWriteId ||
+      sqliteGate?.lastBusinessWriteId ||
+      null;
+    const mergedSchemaVersion = Math.max(
+      sqliteGate?.sqliteSchemaVersion || 0,
+      manifestSchemaVersion
+    ) || null;
 
     // 4) 持锁状态下执行 JSON 回滚闸门判定：SQLite 已产生业务写入后，无论同路径还是异路径，默认拒绝回退至 JSON
     if (resolvedBackend === STORAGE_BACKENDS.JSON && mergedCutoverLocked) {
@@ -447,6 +587,8 @@ export function createDemoServer({
       businessWriteCount: mergedBusinessWriteCount,
       lastBusinessWriteAt: mergedLastWriteAt,
       lastBusinessWriteAction: mergedLastWriteAction,
+      lastBusinessWriteId: mergedLastWriteId,
+      schemaVersion: mergedSchemaVersion,
       updatedAt: now().toISOString(),
     };
 
@@ -472,6 +614,8 @@ export function createDemoServer({
             businessWriteCount: meta.businessWriteCount,
             lastBusinessWriteAt: meta.lastBusinessWriteAt,
             lastBusinessWriteAction: meta.lastBusinessWriteAction,
+            lastBusinessWriteId: meta.lastBusinessWriteId,
+            schemaVersion: meta.schemaVersion,
           });
         },
       });
@@ -492,7 +636,12 @@ export function createDemoServer({
     audit = createAuditLogger({ filePath: resolvedAuditPath, now });
 
     // 数据与认证初始化全部通过后再落盘持久化存储身份与切流状态，避免损坏启动残留脏清单
-    persistStorageManifest({ activeBackend: resolvedBackend });
+    persistStorageManifest({
+      activeBackend: resolvedBackend,
+      ...(sqliteService?.migrationResult?.currentVersion
+        ? { schemaVersion: sqliteService.migrationResult.currentVersion }
+        : {}),
+    });
   } catch (err) {
     cleanupResources();
     throw err;
@@ -894,6 +1043,9 @@ export function createDemoServer({
           requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
         } else if (who.role !== 'hq') {
           throw new Fault('无权创建门店订单', 403);
+        }
+        if (typeof body.storeId === 'string' && activeCatalog.stores.some(s => s.id === body.storeId)) {
+          expireTimedOutOrders(next, clock, activeCatalog, { storeId: body.storeId });
         }
         result = createOrder(next, body, clock, activeCatalog);
         reserveRetail(next, result, clock, activeCatalog);

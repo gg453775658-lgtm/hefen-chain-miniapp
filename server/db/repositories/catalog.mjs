@@ -52,6 +52,7 @@ export function createCatalogRepository(db) {
           businessWriteCount: 0,
           lastBusinessWriteAt: null,
           lastBusinessWriteAction: null,
+          lastBusinessWriteId: null,
           seededDemoData: false,
         };
         db.run(
@@ -292,6 +293,7 @@ export function createCatalogRepository(db) {
         businessWriteCount: count,
         lastBusinessWriteAt: ts,
         lastBusinessWriteAction: String(action || 'business.write'),
+        lastBusinessWriteId: randomUUID(),
       };
       db.run(
         'UPDATE organizations SET metadata_json = ?, updated_at = ? WHERE id = ?',
