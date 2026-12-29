@@ -58,7 +58,11 @@ export {
   DEFAULT_ORG_NAME,
   createCatalogRepository,
 } from './repositories/catalog.mjs';
-export { createInventoryRepository } from './repositories/inventory.mjs';
+export {
+  createInventoryRepository,
+  isReservationExpired,
+  normalizeReservationExpiresAt,
+} from './repositories/inventory.mjs';
 export {
   mapDbDeliveryStatusToApi,
   mapApiDeliveryStatusToDb,
@@ -94,7 +98,6 @@ export {
   STORAGE_STATE_SCHEMA_VERSION,
   RollbackGateError,
   StorageConfigError,
-  normalizeReservationExpiresAt,
   normalizeRecoveryEpoch,
   parseRecoveryEpochSeq,
   createInitialRecoveryEpoch,
@@ -130,6 +133,7 @@ export {
   DEFAULT_SQLITE_BACKUP_KEEP,
   DEFAULT_SQLITE_BACKUP_LOCK_TIMEOUT_MS,
   normalizeSqliteDdl,
+  isSqliteInternalObject,
   extractCanonicalDatabaseSchema,
   compareCanonicalSchemas,
   extractSqliteBackupSha256,

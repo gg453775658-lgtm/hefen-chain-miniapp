@@ -51,15 +51,22 @@ import { createDemoServer } from '../server/index.mjs';
 import {
   ANOMALY_CATEGORIES,
   DEFAULT_MIGRATIONS_DIR,
+  DEFAULT_ORG_ID,
   JsonImportError,
   RollbackGateError,
   StorageConfigError,
   auditJsonSourceState,
   compareJsonAndSqlite,
+  createInventoryRepository,
+  createSqliteStoreService,
   deriveStorageStatePath,
+  extractCanonicalDatabaseSchema,
   importJsonToSqlite,
   inspectImportTarget,
   inspectRollbackGate,
+  isReservationExpired,
+  isSqliteInternalObject,
+  normalizeReservationExpiresAt,
   openDatabase,
   openReadOnlyDatabase,
   readStorageManifest,
@@ -2192,5 +2199,494 @@ test('PR18 P1-06-R2 持久化恢复世代（recoveryEpoch）持续校验：跨�
     t.after(() => new Promise(r => { if (srvAfterDangerRec.listening) srvAfterDangerRec.close(() => r()); else r(); }));
     await new Promise(r => srvAfterDangerRec.listen(0, '127.0.0.1', r));
     await new Promise(r => srvAfterDangerRec.close(r));
+  }
+});
+
+// ============================================================================
+// PR18 R3 三审定点修复回归测试（P1-02-R3 / P1-04-R3）
+// ============================================================================
+
+test('PR18 P1-02-R3 预占到期时间口径统一：跨时区/格式下超时释放、支付实扣、实时可用与勾稽/双读完全一致', t => {
+  const dir = makeTempDir('xunwei-p102-r3-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const { state, clock, o3, o4, o5 } = buildRichStateWithHoldsAndReceipts();
+  const jsonPath = join(dir, 'source.json');
+  writeFileSync(jsonPath, JSON.stringify(state, null, 2));
+
+  // o3/o4/o5 下单时间为 2026-12-28T03:00:00Z，15 分钟后到期为 2026-12-28T03:15:00.000Z
+  const beforeExpiry = new Date('2026-12-28T03:05:00.000Z');
+  const exactExpiry = new Date('2026-12-28T03:15:00.000Z');
+  const afterExpiry = new Date('2026-12-28T03:20:00.000Z');
+
+  // 同一实际时刻 2026-12-28T03:15:00.000Z 的 4 种合法格式（负偏移 -08:00 在字符串比较下早于 03:05Z，正偏移 +08:00 在字符串比较下晚于 03:20Z，无毫秒 Z 在精确边界 'Z' > '.'）
+  const applyMixedTimezoneFormats = dbPath => {
+    const db = openDatabase({ path: dbPath });
+    try {
+      // 将 o3/o4/o5 的全部预占行都改为同一时刻的不同合法时区/格式，确保每一条原料都受到跨时区比较考验
+      const formats = [
+        '2026-12-27T19:15:00-08:00',
+        '2026-12-28T11:15:00+08:00',
+        '2026-12-28T03:15:00Z',
+        '2026-12-28T11:15:00.000+08:00',
+        '2026-12-27T19:15:00.000-08:00',
+      ];
+      const rows = db.all(
+        `SELECT id, order_id, ingredient_id FROM inventory_reservations
+          WHERE status = 'active'
+          ORDER BY store_id ASC, order_id ASC, ingredient_id ASC`
+      );
+      assert.ok(rows.length >= 6, '测试基线应包含多条 active 预占记录');
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        let fmt = formats[i % formats.length];
+        if (r.order_id === o3.id && r.ingredient_id === 'rice-pho') fmt = '2026-12-27T19:15:00-08:00';
+        else if (r.order_id === o3.id && r.ingredient_id === 'egg') fmt = '2026-12-28T11:15:00+08:00';
+        else if (r.order_id === o4.id && r.ingredient_id === 'rice-pho') fmt = '2026-12-28T03:15:00Z';
+        else if (r.order_id === o4.id && r.ingredient_id === 'egg') fmt = '2026-12-28T11:15:00.000+08:00';
+        else if (r.order_id === o5.id && r.ingredient_id === 'rice-pho') fmt = '2026-12-27T19:15:00.000-08:00';
+        db.run('UPDATE inventory_reservations SET expires_at = ? WHERE id = ?', [fmt, r.id]);
+      }
+    } finally {
+      db.close();
+    }
+  };
+
+  // 场景 1：三审复现场景 —— 同一时刻不同合法时区格式下，勾稽 PASS + dual-read matched，
+  //         且未到期前执行超时释放（仓库层与服务层）绝不提前释放，实时可用与实际状态完全一致，支付扣减成功！
+  {
+    const dbPath = join(dir, 'before-expiry-mixed-tz.sqlite');
+    assert.equal(importJsonToSqlite({ source: jsonPath, dbPath, now: beforeExpiry }).ok, true);
+    applyMixedTimezoneFormats(dbPath);
+
+    // 1a) 勾稽 PASS & dual-read matched
+    const rec = reconcileJsonAndSqlite(state, dbPath, { now: beforeExpiry });
+    assert.equal(rec.ok, true, `勾稽应 PASS: ${rec.humanSummary}`);
+    const roDb = openReadOnlyDatabase({ path: dbPath });
+    try {
+      assert.equal(compareJsonAndSqlite(state, roDb, { now: beforeExpiry }).matched, true);
+    } finally {
+      roDb.close();
+    }
+
+    // 1b) 仓库层：未到期时不释放任何预占、实时可用准确反映占用、活跃列表包含全部预占
+    const db = openDatabase({ path: dbPath });
+    try {
+      const invRepo = createInventoryRepository(db);
+      const balRiceBefore = invRepo.getBalance('longxu', 'rice-pho');
+      const balEggBefore = invRepo.getBalance('longxu', 'egg');
+      const balWanxiuBefore = invRepo.getBalance('wanxiu', 'rice-pho');
+
+      // 实时可用必须与账面一致（绝不可把 -08:00 误判为已过期）
+      const liveLongxu = invRepo.computeLiveAvailableByStore('longxu', beforeExpiry);
+      assert.equal(liveLongxu.get('rice-pho').reservedQty, balRiceBefore.reserved_qty);
+      assert.equal(liveLongxu.get('rice-pho').availableQty, balRiceBefore.available_qty);
+      assert.equal(liveLongxu.get('egg').reservedQty, balEggBefore.reserved_qty);
+      assert.equal(liveLongxu.get('egg').availableQty, balEggBefore.available_qty);
+
+      const liveWanxiu = invRepo.computeLiveAvailableByStore('wanxiu', beforeExpiry);
+      assert.equal(liveWanxiu.get('rice-pho').reservedQty, balWanxiuBefore.reserved_qty);
+      assert.equal(liveWanxiu.get('rice-pho').availableQty, balWanxiuBefore.available_qty);
+
+      // 活跃预占列表包含所有未到期记录
+      const expectedLongxuActive = db.get("SELECT COUNT(*) AS c FROM inventory_reservations WHERE store_id = 'longxu' AND status = 'active'").c;
+      const expectedWanxiuActive = db.get("SELECT COUNT(*) AS c FROM inventory_reservations WHERE store_id = 'wanxiu' AND status = 'active'").c;
+      const activeLongxu = invRepo.listActiveReservationsByStore('longxu', beforeExpiry);
+      assert.equal(activeLongxu.length, expectedLongxuActive, 'longxu 应保留全部未到期有效预占');
+      const activeWanxiu = invRepo.listActiveReservationsByStore('wanxiu', beforeExpiry);
+      assert.equal(activeWanxiu.length, expectedWanxiuActive, 'wanxiu 应保留全部未到期有效预占');
+
+      // 执行超时释放：未到期绝不提前释放（旧 bug 会将 -08:00 的 o3/o5 误释放为 expired！）
+      const released = invRepo.releaseExpiredReservations(beforeExpiry);
+      assert.deepEqual(released, [], '未到期前不同时区格式预占绝不得被提前释放');
+
+      const o3Rows = db.all('SELECT status FROM inventory_reservations WHERE order_id = ?', [o3.id]);
+      assert.ok(o3Rows.every(r => r.status === 'active'), 'o3 预占必须保持 active');
+      const o5Rows = db.all('SELECT status FROM inventory_reservations WHERE order_id = ?', [o5.id]);
+      assert.ok(o5Rows.every(r => r.status === 'active'), 'o5 预占必须保持 active');
+    } finally {
+      db.close();
+    }
+
+    // 1c) 服务层：expireTimedOutOrders 不误取消订单，且 payOrder 可正常完成付款实扣（-08:00 与 +08:00 同订单混合格式）
+    const svcDb = openDatabase({ path: dbPath });
+    try {
+      const svc = createSqliteStoreService({ db: svcDb, catalog, now: () => beforeExpiry, seed: false });
+      const expired = svc.expireTimedOutOrders(beforeExpiry);
+      assert.deepEqual(expired, [], '未到期时 expireTimedOutOrders 不得将有效订单置为 expired');
+
+      const invRepo = createInventoryRepository(svcDb);
+      const riceBeforePay = invRepo.getBalance('longxu', 'rice-pho');
+      const eggBeforePay = invRepo.getBalance('longxu', 'egg');
+
+      // 支付 o3（rice-pho 为 -08:00，egg 为 +08:00，均为未到期） -> 必须付款成功并准确实扣
+      const paidO3 = svc.payOrder({ role: 'hq' }, o3.id, {}, beforeExpiry);
+      assert.equal(paidO3.status, 'paid', '未到期的跨时区格式预占订单必须允许正常付款');
+
+      const riceAfterPay = invRepo.getBalance('longxu', 'rice-pho');
+      const eggAfterPay = invRepo.getBalance('longxu', 'egg');
+      assert.equal(riceAfterPay.on_hand_qty, riceBeforePay.on_hand_qty - state.inventory.longxu.holds[o3.id].grams);
+      assert.equal(riceAfterPay.reserved_qty, riceBeforePay.reserved_qty - state.inventory.longxu.holds[o3.id].grams);
+      assert.equal(eggAfterPay.on_hand_qty, eggBeforePay.on_hand_qty - state.inventory.longxu.holds[o3.id].ingredients.egg);
+      assert.equal(eggAfterPay.reserved_qty, eggBeforePay.reserved_qty - state.inventory.longxu.holds[o3.id].ingredients.egg);
+
+      const o3ConsumedRows = svcDb.all('SELECT status FROM inventory_reservations WHERE order_id = ?', [o3.id]);
+      assert.ok(o3ConsumedRows.every(r => r.status === 'consumed'));
+    } finally {
+      svcDb.close();
+    }
+  }
+
+  // 场景 2：精确到期时刻（03:15:00.000Z）与到期后（03:20:00.000Z）——
+  //         +08:00 / 无毫秒 Z / -08:00 全部被及时识别为到期：实时可用立即释放、付款扣减拒绝、超时释放完整回收！
+  for (const [label, checkTime] of [['精确到期时刻', exactExpiry], ['到期后5分钟', afterExpiry]]) {
+    const dbPath = join(dir, `expired-${label === '精确到期时刻' ? 'exact' : 'after'}.sqlite`);
+    assert.equal(importJsonToSqlite({ source: jsonPath, dbPath, now: beforeExpiry }).ok, true);
+    applyMixedTimezoneFormats(dbPath);
+
+    const db = openDatabase({ path: dbPath });
+    try {
+      const invRepo = createInventoryRepository(db);
+      const riceBal = invRepo.getBalance('longxu', 'rice-pho');
+      const eggBal = invRepo.getBalance('longxu', 'egg');
+      const wanxiuBal = invRepo.getBalance('wanxiu', 'rice-pho');
+
+      // 2a) 实时可用必须立即将所有已到期预占（含 +08:00 与无毫秒 Z）计回可用量
+      const liveLongxu = invRepo.computeLiveAvailableByStore('longxu', checkTime);
+      assert.equal(liveLongxu.get('rice-pho').reservedQty, 0, `${label}: longxu 河粉实时占用应归零`);
+      assert.equal(liveLongxu.get('rice-pho').availableQty, riceBal.on_hand_qty, `${label}: longxu 河粉实时可用应等于现存`);
+      assert.equal(liveLongxu.get('egg').reservedQty, 0, `${label}: longxu 鸡蛋实时占用应归零`);
+      assert.equal(liveLongxu.get('egg').availableQty, eggBal.on_hand_qty);
+
+      const liveWanxiu = invRepo.computeLiveAvailableByStore('wanxiu', checkTime);
+      assert.equal(liveWanxiu.get('rice-pho').reservedQty, 0, `${label}: wanxiu 河粉实时占用应归零`);
+      assert.equal(liveWanxiu.get('rice-pho').availableQty, wanxiuBal.on_hand_qty);
+
+      // 2b) 活跃预占列表为空
+      assert.equal(invRepo.listActiveReservationsByStore('longxu', checkTime).length, 0);
+      assert.equal(invRepo.listActiveReservationsByStore('wanxiu', checkTime).length, 0);
+
+      // 2c) 支付扣减直接拒绝（包括无毫秒 Z 的 o4 与 +08:00 的 egg，与超时释放口径完全一致）
+      assert.throws(
+        () => invRepo.consumeOrderReservations(DEFAULT_ORG_ID, 'longxu', { id: o4.id, orderNo: o4.number }, checkTime),
+        err => err.status === 409 && /保留时间/.test(err.message),
+        `${label}: 支付扣减必须拒绝已到期的无毫秒 Z / +08:00 预占`
+      );
+      assert.throws(
+        () => invRepo.consumeOrderReservations(DEFAULT_ORG_ID, 'longxu', { id: o3.id, orderNo: o3.number }, checkTime),
+        err => err.status === 409 && /保留时间/.test(err.message),
+        `${label}: 支付扣减必须拒绝已到期的 -08:00 / +08:00 预占`
+      );
+
+      // 2d) 服务层超时释放：三笔订单全部释放预占、回补余额并转 expired
+      const svc = createSqliteStoreService({ db, catalog, now: () => checkTime, seed: false });
+      const transitioned = svc.expireTimedOutOrders(checkTime);
+      const transitionedIds = new Set(transitioned.map(x => x.orderId));
+      assert.ok(transitionedIds.has(o3.id) && transitionedIds.has(o4.id) && transitionedIds.has(o5.id), `${label}: 3 笔到期订单应全部转 expired`);
+
+      const remainingActive = db.all("SELECT * FROM inventory_reservations WHERE status = 'active'");
+      assert.equal(remainingActive.length, 0, `${label}: 所有已到期 active 预占（含 +08:00 与无毫秒 Z）必须全部释放`);
+      assert.equal(invRepo.getBalance('longxu', 'rice-pho').reserved_qty, 0);
+      assert.equal(invRepo.getBalance('longxu', 'rice-pho').available_qty, riceBal.on_hand_qty);
+      assert.equal(invRepo.getBalance('longxu', 'egg').reserved_qty, 0);
+      assert.equal(invRepo.getBalance('longxu', 'egg').available_qty, eggBal.on_hand_qty);
+      assert.equal(invRepo.getBalance('wanxiu', 'rice-pho').reserved_qty, 0);
+      assert.equal(invRepo.getBalance('wanxiu', 'rice-pho').available_qty, wanxiuBal.on_hand_qty);
+
+      // 释放后通过服务层付款也明确返回 409
+      assert.throws(
+        () => svc.payOrder({ role: 'hq' }, o4.id, {}, checkTime),
+        err => err.status === 409 && /保留时间/.test(err.message)
+      );
+    } finally {
+      db.close();
+    }
+  }
+
+  // 场景 3：写入规范化（reserveOrderUsage 接收 +08:00 / -08:00 / 毫秒时间戳时统一落库为规范化 UTC ISO-8601，非法时间拒绝）
+  {
+    const dbPath = join(dir, 'reserve-normalize.sqlite');
+    assert.equal(importJsonToSqlite({ source: jsonPath, dbPath, now: beforeExpiry }).ok, true);
+    const db = openDatabase({ path: dbPath });
+    try {
+      const svc = createSqliteStoreService({ db, catalog, now: () => beforeExpiry, seed: false });
+      const created = svc.createOrder(
+        { role: 'customer' },
+        {
+          storeId: 'longxu',
+          clientId: 'r3-norm-cli',
+          requestId: 'r3-norm-req-1',
+          channel: 'mini',
+          diningType: 'pickup',
+          items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: ['egg'], qty: 1 }],
+        },
+        beforeExpiry
+      );
+      const resvRows = db.all('SELECT expires_at FROM inventory_reservations WHERE order_id = ?', [created.id]);
+      assert.ok(resvRows.length >= 2);
+      for (const r of resvRows) {
+        assert.equal(r.expires_at, '2026-12-28T03:20:00.000Z', '服务下单写入的预占到期时间必须为规范化 UTC ISO-8601');
+      }
+
+      // 直接调用 reserveOrderUsage 传入 +08:00 字符串 -> 自动规范化落库为 UTC ISO-8601
+      const invRepo = createInventoryRepository(db);
+      const oExtra = svc.createOrder(
+        { role: 'customer' },
+        {
+          storeId: 'longxu',
+          clientId: 'r3-norm-cli-2',
+          requestId: 'r3-norm-req-2',
+          channel: 'mini',
+          diningType: 'pickup',
+          items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+        },
+        beforeExpiry
+      );
+      // 先释放再以 +08:00 格式重新预占
+      const origExtraRows = db.all('SELECT ingredient_id, qty FROM inventory_reservations WHERE order_id = ?', [oExtra.id]);
+      db.run('DELETE FROM inventory_reservations WHERE order_id = ?', [oExtra.id]);
+      for (const r of origExtraRows) {
+        db.run(
+          `UPDATE inventory_balances SET reserved_qty = reserved_qty - ?, available_qty = available_qty + ?
+            WHERE store_id = 'longxu' AND ingredient_id = ?`,
+          [r.qty, r.qty, r.ingredient_id]
+        );
+      }
+      invRepo.reserveOrderUsage(
+        DEFAULT_ORG_ID,
+        'longxu',
+        oExtra.id,
+        { grams: 200, ingredients: {} },
+        '2026-12-28T11:20:00+08:00',
+        catalog,
+        beforeExpiry
+      );
+      const stored = db.get('SELECT expires_at FROM inventory_reservations WHERE order_id = ?', [oExtra.id]);
+      assert.equal(stored.expires_at, '2026-12-28T03:20:00.000Z', 'reserveOrderUsage 必须将合法时区偏移规范化为 UTC ISO-8601 存储');
+
+      // 无时区非法字符串必须拒绝写入
+      assert.throws(
+        () => invRepo.reserveOrderUsage(DEFAULT_ORG_ID, 'longxu', oExtra.id, { grams: 200, ingredients: {} }, '2026-12-28T11:20:00', catalog, beforeExpiry),
+        err => err.status === 400
+      );
+      assert.equal(isReservationExpired('2026-12-28T11:15:00+08:00', beforeExpiry), false);
+      assert.equal(isReservationExpired('2026-12-27T19:15:00-08:00', beforeExpiry), false);
+      assert.equal(isReservationExpired('2026-12-28T03:15:00Z', exactExpiry), true);
+      assert.equal(isReservationExpired('2026-12-28T11:15:00+08:00', afterExpiry), true);
+      assert.equal(normalizeReservationExpiresAt('2026-12-28T11:15:00+08:00').iso, '2026-12-28T03:15:00.000Z');
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test('PR18 P1-04-R3 Schema指纹精确过滤SQLite内部对象：普通与sqlite前缀额外对象全拦截且原库不变，合法内部对象与历史版本不误报', t => {
+  const dir = makeTempDir('xunwei-p104-r3-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const { state, clock } = buildRichStateWithHoldsAndReceipts();
+  const jsonPath = join(dir, 'demo.json');
+  const targetDbPath = join(dir, 'pilot.sqlite');
+  const backupDir = join(dir, 'backups');
+  mkdirSync(backupDir, { recursive: true });
+  writeFileSync(jsonPath, JSON.stringify(state, null, 2));
+
+  assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: targetDbPath, now: clock }).ok, true);
+  const validBackup = runSqliteBackup({ source: targetDbPath, backupDir, now: clock });
+  const targetHashBefore = sha256File(targetDbPath);
+
+  const baselineVerified = verifySqliteBackup(validBackup.backupPath);
+  const baselineFingerprint = baselineVerified.schemaFingerprint;
+  assert.equal(baselineFingerprint.length, 64);
+
+  const cloneMutateAndSign = (name, mutator, baseBackupPath = validBackup.backupPath) => {
+    const tmp = join(dir, `${name}.sqlite`);
+    writeFileSync(tmp, readFileSync(baseBackupPath));
+    const db = new DatabaseSync(tmp);
+    try {
+      mutator(db);
+    } finally {
+      db.close();
+    }
+    return makeSignedSqliteCopy(tmp, backupDir, name);
+  };
+
+  // 1) 非系统额外对象（涵盖普通命名与原先被 NOT LIKE 'sqlite_%' 未转义通配符漏放的 sqlite 前缀命名）必须改变指纹并被明确拒绝且原库不变
+  const extraObjectCases = [
+    {
+      name: 'plain-test-view',
+      label: '普通额外视图 v_test_orders',
+      ddl: 'CREATE VIEW v_test_orders AS SELECT id, store_id FROM orders;',
+      expectedKind: 'unexpected_views',
+      expectedObject: ['views', 'v_test_orders'],
+    },
+    {
+      name: 'sqlite-prefix-view-no-underscore',
+      label: 'sqlite前缀非系统视图 sqliteview（绕过未转义 LIKE sqlite_%）',
+      ddl: 'CREATE VIEW sqliteview AS SELECT id FROM orders;',
+      expectedKind: 'unexpected_views',
+      expectedObject: ['views', 'sqliteview'],
+    },
+    {
+      name: 'sqlite1-prefix-view',
+      label: 'sqlite1_test_view 非系统视图',
+      ddl: 'CREATE VIEW sqlite1_test_view AS SELECT 1 AS ok;',
+      expectedKind: 'unexpected_views',
+      expectedObject: ['views', 'sqlite1_test_view'],
+    },
+    {
+      name: 'sqlitex-extra-table',
+      label: 'sqlitex_extra 非系统额外表',
+      ddl: 'CREATE TABLE sqlitex_extra (id INTEGER PRIMARY KEY, note TEXT);',
+      expectedKind: 'unexpected_tables',
+      expectedObject: ['tables', 'sqlitex_extra'],
+    },
+    {
+      name: 'sqliteidx-extra-index',
+      label: 'sqliteidx_orders 非系统额外索引',
+      ddl: 'CREATE INDEX sqliteidx_orders ON orders (status);',
+      expectedKind: 'unexpected_indexes',
+      expectedObject: ['indexes', 'sqliteidx_orders'],
+    },
+    {
+      name: 'sqlitetrg-extra-trigger',
+      label: 'sqlitetrg_orders 非系统额外触发器',
+      ddl: 'CREATE TRIGGER sqlitetrg_orders AFTER INSERT ON orders BEGIN SELECT 1; END;',
+      expectedKind: 'unexpected_triggers',
+      expectedObject: ['triggers', 'sqlitetrg_orders'],
+    },
+  ];
+
+  const seenFingerprints = new Set([baselineFingerprint]);
+  for (const tc of extraObjectCases) {
+    const signed = cloneMutateAndSign(tc.name, db => {
+      db.exec(tc.ddl);
+    });
+
+    // 验证额外对象确实进入了规范化 Schema 并改变了 Fingerprint
+    const ro = openReadOnlyDatabase({ path: signed });
+    try {
+      const actualSchema = extractCanonicalDatabaseSchema(ro);
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(actualSchema[tc.expectedObject[0]], tc.expectedObject[1]),
+        `场景「${tc.label}」必须进入 canonical.${tc.expectedObject[0]}`
+      );
+      assert.notEqual(actualSchema.fingerprint, baselineFingerprint, `场景「${tc.label}」必须产生不同的 Schema Fingerprint`);
+      seenFingerprints.add(actualSchema.fingerprint);
+    } finally {
+      ro.close();
+    }
+
+    // verifySqliteBackup 与 runSqliteRestore 均明确拒绝，且原目标库字节未变
+    assert.throws(
+      () => verifySqliteBackup(signed),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' &&
+        err.details?.mismatches?.some(m => m.kind === tc.expectedKind),
+      `verifySqliteBackup 必须拒绝「${tc.label}」`
+    );
+    assert.throws(
+      () => runSqliteRestore({ from: signed, target: targetDbPath, backupDir, now: clock }),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH',
+      `runSqliteRestore 必须拒绝「${tc.label}」`
+    );
+    assert.equal(sha256File(targetDbPath), targetHashBefore, `场景「${tc.label}」拒绝恢复后原库必须完全未变`);
+  }
+  assert.equal(seenFingerprints.size, extraObjectCases.length + 1, '每类额外非系统结构必须产生唯一不同的指纹');
+
+  // 2) 合法 SQLite 真正内部对象不误报：ANALYZE 生成 sqlite_stat1 后指纹不变且验证/恢复 PASS
+  {
+    const analyzedSigned = cloneMutateAndSign('analyzed-valid', db => {
+      db.exec('ANALYZE;');
+      const stat1 = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name = 'sqlite_stat1'").get();
+      assert.ok(stat1, 'ANALYZE 应生成真实内部表 sqlite_stat1');
+      assert.equal(isSqliteInternalObject(stat1), true);
+    });
+    const ro = openReadOnlyDatabase({ path: analyzedSigned });
+    try {
+      const analyzedSchema = extractCanonicalDatabaseSchema(ro);
+      assert.equal(analyzedSchema.fingerprint, baselineFingerprint, '合法内部表 sqlite_stat1 不得影响 Schema Fingerprint');
+      assert.equal(Object.prototype.hasOwnProperty.call(analyzedSchema.tables, 'sqlite_stat1'), false);
+    } finally {
+      ro.close();
+    }
+    const verified = verifySqliteBackup(analyzedSigned);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.schemaFingerprint, baselineFingerprint);
+
+    // 非系统对象绝不被误判为 SQLite 内部对象
+    assert.equal(isSqliteInternalObject({ type: 'view', name: 'sqliteview', tbl_name: 'sqliteview', sql: 'CREATE VIEW sqliteview AS SELECT 1' }), false);
+    assert.equal(isSqliteInternalObject({ type: 'view', name: 'sqlite_fake', tbl_name: 'sqlite_fake', sql: 'CREATE VIEW sqlite_fake AS SELECT 1' }), false);
+    assert.equal(isSqliteInternalObject({ type: 'trigger', name: 'sqlite_fake_trg', tbl_name: 'orders', sql: 'CREATE TRIGGER sqlite_fake_trg AFTER INSERT ON orders BEGIN SELECT 1; END' }), false);
+    assert.equal(isSqliteInternalObject({ type: 'table', name: 'sqlite_stat1', tbl_name: 'sqlite_stat1', sql: 'CREATE TABLE sqlite_stat1(hacked TEXT)' }), false);
+    assert.equal(isSqliteInternalObject({ type: 'index', name: 'sqlite_autoindex_orders_99', tbl_name: 'orders', sql: 'CREATE INDEX sqlite_autoindex_orders_99 ON orders(status)' }), false);
+    assert.equal(isSqliteInternalObject({ type: 'index', name: 'sqlite_autoindex_orders_1', tbl_name: 'orders', sql: null }), true);
+  }
+
+  // 3) 迁移版本演进（含迁移定义的业务视图与 AUTOINCREMENT 表生成的 sqlite_sequence）：
+  //    - 合法 sqlite_sequence 不误报；
+  //    - 增/删/改业务视图均产生指纹差异并拒绝；
+  //    - 历史 v8 备份在 v9 迁移目录下不误报且可验证/恢复。
+  {
+    const migDirV9 = join(dir, 'migrations-v9-view-seq');
+    mkdirSync(migDirV9, { recursive: true });
+    for (const f of readdirSync(DEFAULT_MIGRATIONS_DIR).filter(x => x.endsWith('.sql')).sort()) {
+      copyFileSync(join(DEFAULT_MIGRATIONS_DIR, f), join(migDirV9, f));
+    }
+    writeFileSync(
+      join(migDirV9, '009_view_and_seq.sql'),
+      `CREATE TABLE ext_seq_log (
+        seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        note TEXT NOT NULL
+      );
+      CREATE VIEW v_open_orders AS
+      SELECT id, store_id, status FROM orders WHERE status = 'pending_payment';
+      `
+    );
+
+    // 历史 v8 备份在 v9 迁移目录下仍通过校验且不误报
+    const histCheck = verifySqliteBackup(validBackup.backupPath, { migrationsDir: migDirV9 });
+    assert.equal(histCheck.ok, true);
+    assert.equal(histCheck.schemaVersion, 8);
+    assert.equal(histCheck.isHistoricalSchemaVersion, true);
+
+    // 升级独立库至 v9，插入一行触发真实 sqlite_sequence，并执行 ANALYZE 生成 sqlite_stat1
+    const v9DbPath = join(dir, 'v9-env.sqlite');
+    assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: v9DbPath, now: clock }).ok, true);
+    const v9Db = openDatabase({ path: v9DbPath });
+    try {
+      const mRes = runMigrations(v9Db, { migrationsDir: migDirV9, now: () => clock });
+      assert.equal(mRes.currentVersion, 9);
+      v9Db.run("INSERT INTO ext_seq_log (note) VALUES ('trigger sqlite_sequence')");
+      v9Db.exec('ANALYZE;');
+      const seqRow = v9Db.get("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name = 'sqlite_sequence'");
+      assert.ok(seqRow, 'AUTOINCREMENT 写入后应存在真实 sqlite_sequence');
+      assert.equal(isSqliteInternalObject(seqRow), true);
+    } finally {
+      v9Db.close();
+    }
+
+    const v9Bak = runSqliteBackup({ source: v9DbPath, backupDir, migrationsDir: migDirV9, now: clock });
+    const v9Verified = verifySqliteBackup(v9Bak.backupPath, { migrationsDir: migDirV9 });
+    assert.equal(v9Verified.ok, true, '含合法 sqlite_sequence 与 sqlite_stat1 的 v9 备份必须通过验证');
+    assert.notEqual(v9Verified.schemaFingerprint, baselineFingerprint, 'v9 新增表与视图必须产生与 v8 不同的指纹');
+
+    // 修改迁移定义的业务视图 -> 指纹变化且拒绝
+    const modifiedViewBak = cloneMutateAndSign('v9-modified-view', db => {
+      db.exec('DROP VIEW v_open_orders;');
+      db.exec("CREATE VIEW v_open_orders AS SELECT id, store_id, status FROM orders WHERE status = 'paid';");
+    }, v9Bak.backupPath);
+    assert.throws(
+      () => verifySqliteBackup(modifiedViewBak, { migrationsDir: migDirV9 }),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' && err.details?.mismatches?.some(m => m.kind === 'view_mismatch')
+    );
+
+    // 删除迁移定义的业务视图 -> 指纹变化且拒绝
+    const droppedViewBak = cloneMutateAndSign('v9-dropped-view', db => {
+      db.exec('DROP VIEW v_open_orders;');
+    }, v9Bak.backupPath);
+    assert.throws(
+      () => verifySqliteBackup(droppedViewBak, { migrationsDir: migDirV9 }),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' && err.details?.mismatches?.some(m => m.kind === 'missing_views')
+    );
   }
 });

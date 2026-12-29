@@ -18,6 +18,7 @@ import { inventoryView } from '../inventory.mjs';
 import { supplyPayables, supplyView } from '../supply.mjs';
 import { openDatabase } from './connection.mjs';
 import { DEFAULT_ORG_ID, createCatalogRepository } from './repositories/catalog.mjs';
+import { isReservationExpired, normalizeReservationExpiresAt } from './repositories/inventory.mjs';
 import { exportSqliteStateProjection } from './store-service.mjs';
 
 export const STORAGE_BACKENDS = Object.freeze({
@@ -65,31 +66,7 @@ export function createNextRecoveryEpoch(priorSeqsOrEpochs = []) {
   };
 }
 
-const ISO_TIMESTAMP_WITH_TZ_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})$/i;
-
-/**
- * 规范化预占到期时间为统一毫秒时间戳与 UTC ISO-8601（YYYY-MM-DDTHH:mm:ss.sssZ）。
- * 同一实际时刻的不同合法格式（如毫秒时间戳、无毫秒 Z、带毫秒 Z、±HH:MM 偏移）归一为相同口径，
- * 任何实际时刻差异（哪怕 1 毫秒）均被精确区分；非法或缺失时区的时间戳返回 null。
- */
-export function normalizeReservationExpiresAt(value) {
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return null;
-    const ms = Math.trunc(value);
-    const d = new Date(ms);
-    if (Number.isNaN(d.getTime())) return null;
-    return { ms, iso: d.toISOString() };
-  }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!ISO_TIMESTAMP_WITH_TZ_RE.test(trimmed)) return null;
-    const ms = Date.parse(trimmed);
-    if (!Number.isFinite(ms)) return null;
-    return { ms, iso: new Date(ms).toISOString() };
-  }
-  return null;
-}
+export { isReservationExpired, normalizeReservationExpiresAt };
 
 export class RollbackGateError extends Error {
   constructor(message, details = {}, code = 'ERR_JSON_ROLLBACK_FORBIDDEN') {

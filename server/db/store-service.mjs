@@ -43,7 +43,11 @@ import { createOrdersRepository } from './repositories/orders.mjs';
 import { createLedgerRepository } from './repositories/ledger.mjs';
 import { createIdempotencyRepository } from './repositories/idempotency.mjs';
 import { createCatalogRepository, DEFAULT_ORG_ID } from './repositories/catalog.mjs';
-import { createInventoryRepository } from './repositories/inventory.mjs';
+import {
+  createInventoryRepository,
+  isReservationExpired,
+  normalizeReservationExpiresAt,
+} from './repositories/inventory.mjs';
 import { createProcurementRepository } from './repositories/procurement.mjs';
 import { createPaymentsRepository } from './repositories/payments.mjs';
 import { createAuditRepository } from './repositories/audit.mjs';
@@ -512,15 +516,14 @@ export function exportSqliteStateProjection(
       [store.id]
     );
     for (const r of allStoreActiveResvs) {
-      const rawExp = typeof r.expires_at === 'string' ? r.expires_at.trim() : '';
-      const hasExplicitTz = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})$/i.test(rawExp);
-      const expMs = hasExplicitTz ? Date.parse(rawExp) : NaN;
-      if (!Number.isFinite(expMs) || expMs <= clockMs) {
+      const normExp = normalizeReservationExpiresAt(r.expires_at);
+      if (!normExp || normExp.ms <= clockMs) {
         expiredActiveReservations[r.ingredient_id] =
           (expiredActiveReservations[r.ingredient_id] || 0) + Number(r.qty || 0);
         continue;
       }
-      const expIso = new Date(expMs).toISOString();
+      const expMs = normExp.ms;
+      const expIso = normExp.iso;
       if (!holds[r.order_id]) {
         holds[r.order_id] = { grams: 0, ingredients: {}, expiresAt: expMs, itemExpiresAt: {} };
       }
@@ -892,17 +895,20 @@ export function createSqliteStoreService({
     const ts = clock.toISOString();
     const expiredEntries = invRepo.releaseExpiredReservations(clock, { storeId });
 
-    // 同时检查超过 HOLD_MS 但尚未标 expired 的待付款订单
-    const cutoffIso = new Date(clock.getTime() - HOLD_MS).toISOString();
-    const staleOrders = storeId
+    // 同时检查超过 HOLD_MS 但尚未标 expired 的待付款订单（按实际时间戳比较，与 pendingExpired 口径一致）
+    const cutoffMs = clock.getTime() - HOLD_MS;
+    const pendingOrders = storeId
       ? tx.all(
-          "SELECT id, store_id, order_no FROM orders WHERE store_id = ? AND status = 'pending_payment' AND created_at <= ?",
-          [storeId, cutoffIso]
+          "SELECT id, store_id, order_no, created_at FROM orders WHERE store_id = ? AND status = 'pending_payment'",
+          [storeId]
         )
       : tx.all(
-          "SELECT id, store_id, order_no FROM orders WHERE status = 'pending_payment' AND created_at <= ?",
-          [cutoffIso]
+          "SELECT id, store_id, order_no, created_at FROM orders WHERE status = 'pending_payment'"
         );
+    const staleOrders = pendingOrders.filter(row => {
+      const created = normalizeReservationExpiresAt(row.created_at);
+      return Boolean(created && created.ms <= cutoffMs);
+    });
 
     const expiredOrderIds = new Map();
     for (const item of expiredEntries) {
@@ -1297,7 +1303,12 @@ export function createSqliteStoreService({
       }
 
       // 2) 权限通过后再清理该订单可能已超时的预占（独立短事务落库 expired 并同步业务写入清单，防止后续 409 回滚丢失超时状态）
-      if (preOrder.status === 'pending_payment' && pendingExpired(preApi, clock)) {
+      const hasExpiredActiveResv = preOrder.status === 'pending_payment' && db.all(
+        `SELECT expires_at FROM inventory_reservations
+          WHERE order_id = ? AND store_id = ? AND status = 'active'`,
+        [preOrder.id, preOrder.storeId]
+      ).some(r => isReservationExpired(r.expires_at, clock));
+      if (preOrder.status === 'pending_payment' && (pendingExpired(preApi, clock) || hasExpiredActiveResv)) {
         runServiceTx(tx => {
           expireTimedOutOrdersOnTx(tx, clock, { storeId: preOrder.storeId });
         });

@@ -363,6 +363,40 @@ export function normalizeSqliteDdl(sql) {
   return out.replace(/;+$/g, '').trim();
 }
 
+const SQLITE_INTERNAL_TABLE_DDL = Object.freeze({
+  sqlite_sequence: 'CREATE TABLE SQLITE_SEQUENCE(NAME, SEQ)',
+  sqlite_stat1: 'CREATE TABLE SQLITE_STAT1(TBL, IDX, STAT)',
+  sqlite_stat2: 'CREATE TABLE SQLITE_STAT2(TBL, IDX, SAMPLENO, SAMPLE)',
+  sqlite_stat3: 'CREATE TABLE SQLITE_STAT3(TBL, IDX, NLT, NEQ, NDV, SAMPLE)',
+  sqlite_stat4: 'CREATE TABLE SQLITE_STAT4(TBL, IDX, NEQ, NLT, NDLT, SAMPLE)',
+});
+
+/**
+ * 精确识别 SQLite 真正内部对象（绝不使用未转义 LIKE 'sqlite_%' 宽泛通配）：
+ * - 内部表：仅 sqlite_sequence（AUTOINCREMENT）与 sqlite_stat1..4（ANALYZE），
+ *   且 tbl_name === name、DDL 与 SQLite 内部标准定义一致；
+ * - 内部索引：仅 SQLite 自动为主键/唯一约束生成的 sqlite_autoindex_* 且 sql 为 NULL；
+ * - 触发器与视图：SQLite 不存在内部 trigger / view，所有非系统 trigger / view 一律纳入 Schema Fingerprint。
+ */
+export function isSqliteInternalObject(row) {
+  if (!row || typeof row !== 'object') return false;
+  const type = String(row.type || '').toLowerCase();
+  const name = String(row.name || '');
+  const lowerName = name.toLowerCase();
+  if (type === 'table') {
+    const expectedDdl = SQLITE_INTERNAL_TABLE_DDL[lowerName];
+    if (!expectedDdl) return false;
+    return (
+      String(row.tbl_name || '').toLowerCase() === lowerName &&
+      normalizeSqliteDdl(row.sql || '') === expectedDdl
+    );
+  }
+  if (type === 'index') {
+    return row.sql === null && /^sqlite_autoindex_/i.test(name);
+  }
+  return false;
+}
+
 /**
  * 提取 SQLite 数据库的规范化实际 Schema 结构（表与字段、主键/唯一/检查约束、外键与组合外键、业务索引、必要触发器与视图）
  * 并计算 SHA-256 Schema Fingerprint。
@@ -371,10 +405,9 @@ export function extractCanonicalDatabaseSchema(db) {
   const masterRows = db.all(
     `SELECT type, name, tbl_name, sql
        FROM sqlite_master
-      WHERE name NOT LIKE 'sqlite_%'
-        AND type IN ('table', 'index', 'trigger', 'view')
+      WHERE type IN ('table', 'index', 'trigger', 'view')
       ORDER BY type ASC, name ASC`
-  );
+  ).filter(row => !isSqliteInternalObject(row));
 
   const tables = {};
   const indexes = {};
