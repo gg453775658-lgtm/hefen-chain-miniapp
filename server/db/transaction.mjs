@@ -1,4 +1,5 @@
 import { isAsyncFunction } from 'node:util/types';
+import { retryOnSqliteBusy } from './connection.mjs';
 
 /**
  * SQLite 短事务助手（PostgreSQL 兼容语义）。
@@ -455,7 +456,15 @@ export function getTransactionDepth(dbOrTx) {
   return state.depth;
 }
 
-export function withTransaction(dbOrTx, fn) {
+function resolveBeginRetryTimeoutMs(rootDb, options) {
+  if (options && options.busyRetryTimeoutMs !== undefined && options.busyRetryTimeoutMs !== null) {
+    return Math.max(0, Number(options.busyRetryTimeoutMs) || 0);
+  }
+  const dbBusyTimeout = Number(rootDb?.pragmas?.busyTimeoutMs);
+  return Number.isFinite(dbBusyTimeout) && dbBusyTimeout > 0 ? dbBusyTimeout : 0;
+}
+
+export function withTransaction(dbOrTx, fn, options = {}) {
   const rootDb = resolveRootDb(dbOrTx);
   // 执行前即拒绝 async 回调，不开启事务、不执行任何前缀写入
   assertSyncCallback(fn, 'withTransaction 回调');
@@ -481,7 +490,21 @@ export function withTransaction(dbOrTx, fn) {
   if (isNested) {
     rootDb.exec(`SAVEPOINT ${savepointName};`);
   } else {
-    rootDb.exec('BEGIN IMMEDIATE;');
+    const busyRetryTimeoutMs = resolveBeginRetryTimeoutMs(rootDb, options);
+    if (busyRetryTimeoutMs > 0) {
+      retryOnSqliteBusy(
+        () => {
+          rootDb.exec('BEGIN IMMEDIATE;');
+        },
+        {
+          maxWaitMs: busyRetryTimeoutMs,
+          baseDelayMs: 10,
+          maxDelayMs: 100,
+        }
+      );
+    } else {
+      rootDb.exec('BEGIN IMMEDIATE;');
+    }
   }
   state.depth += 1;
 

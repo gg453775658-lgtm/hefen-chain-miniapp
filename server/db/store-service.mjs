@@ -36,7 +36,8 @@ import {
 } from '../supply.mjs';
 import { buildReportsView, exportReportCsv } from '../reports.mjs';
 import { formatActor } from '../audit.mjs';
-import { withTransaction } from './transaction.mjs';
+import { DEFAULT_BUSY_TIMEOUT_MS, retryOnSqliteBusy } from './connection.mjs';
+import { isInTransaction, withTransaction } from './transaction.mjs';
 import { runMigrations } from './migrate.mjs';
 import { createOrdersRepository } from './repositories/orders.mjs';
 import { createLedgerRepository } from './repositories/ledger.mjs';
@@ -626,52 +627,65 @@ export function createSqliteStoreService({
 
   // 初始化基础主数据（组织/门店/商品/原料/配方/初始余额/钱包）、持久化存储身份绑定及可选演示种子数据
   let lastNotifiedWriteCount = 0;
-  withTransaction(db, tx => {
-    const catRepo = createCatalogRepository(tx);
-    const invRepo = createInventoryRepository(tx);
-    const payRepo = createPaymentsRepository(tx);
+  const runInitialSeed = () =>
+    withTransaction(db, tx => {
+      const catRepo = createCatalogRepository(tx);
+      const invRepo = createInventoryRepository(tx);
+      const payRepo = createPaymentsRepository(tx);
 
-    catRepo.ensureSeeded(catalog, now(), { orgId });
-    for (const store of catalog.stores || []) {
-      invRepo.ensureStoreBalances(orgId, store.id, catalog, now());
-      payRepo.ensureStoreWalletSeeded(orgId, store.id, now());
-    }
+      catRepo.ensureSeeded(catalog, now(), { orgId });
+      for (const store of catalog.stores || []) {
+        invRepo.ensureStoreBalances(orgId, store.id, catalog, now());
+        payRepo.ensureStoreWalletSeeded(orgId, store.id, now());
+      }
 
-    if (storageBinding && typeof storageBinding === 'object') {
-      const meta = catRepo.getOrganizationMetadata(orgId);
-      const patch = {};
-      if (storageBinding.storageId && !meta.storageId) {
-        patch.storageId = storageBinding.storageId;
+      if (storageBinding && typeof storageBinding === 'object') {
+        const meta = catRepo.getOrganizationMetadata(orgId);
+        const patch = {};
+        if (storageBinding.storageId && !meta.storageId) {
+          patch.storageId = storageBinding.storageId;
+        }
+        if (storageBinding.jsonPath !== undefined && storageBinding.jsonPath !== null && !meta.boundJsonPath) {
+          patch.boundJsonPath = storageBinding.jsonPath;
+        }
+        if (
+          storageBinding.sqlitePath !== undefined &&
+          storageBinding.sqlitePath !== null &&
+          storageBinding.sqlitePath !== ':memory:' &&
+          !meta.boundSqlitePath
+        ) {
+          patch.boundSqlitePath = storageBinding.sqlitePath;
+        }
+        if (Object.keys(patch).length > 0) {
+          catRepo.updateOrganizationMetadata(orgId, patch, now());
+        }
       }
-      if (storageBinding.jsonPath !== undefined && storageBinding.jsonPath !== null && !meta.boundJsonPath) {
-        patch.boundJsonPath = storageBinding.jsonPath;
-      }
-      if (
-        storageBinding.sqlitePath !== undefined &&
-        storageBinding.sqlitePath !== null &&
-        storageBinding.sqlitePath !== ':memory:' &&
-        !meta.boundSqlitePath
-      ) {
-        patch.boundSqlitePath = storageBinding.sqlitePath;
-      }
-      if (Object.keys(patch).length > 0) {
-        catRepo.updateOrganizationMetadata(orgId, patch, now());
-      }
-    }
 
-    if (seed) {
-      const orderCount = Number(tx.get('SELECT COUNT(*) AS cnt FROM orders')?.cnt ?? 0);
-      const poCount = Number(tx.get('SELECT COUNT(*) AS cnt FROM purchase_orders')?.cnt ?? 0);
-      const meta = catRepo.getOrganizationMetadata(orgId);
-      if (orderCount === 0 && poCount === 0 && !meta.seededDemoData) {
-        seedInitialDemoRecords(tx, orgId, catalog, now());
-        catRepo.updateOrganizationMetadata(orgId, { seededDemoData: true }, now());
+      if (seed) {
+        const orderCount = Number(tx.get('SELECT COUNT(*) AS cnt FROM orders')?.cnt ?? 0);
+        const poCount = Number(tx.get('SELECT COUNT(*) AS cnt FROM purchase_orders')?.cnt ?? 0);
+        const meta = catRepo.getOrganizationMetadata(orgId);
+        if (orderCount === 0 && poCount === 0 && !meta.seededDemoData) {
+          seedInitialDemoRecords(tx, orgId, catalog, now());
+          catRepo.updateOrganizationMetadata(orgId, { seededDemoData: true }, now());
+        }
       }
-    }
 
-    const finalMeta = catRepo.getOrganizationMetadata(orgId);
-    lastNotifiedWriteCount = Number.isSafeInteger(finalMeta.businessWriteCount) ? finalMeta.businessWriteCount : 0;
-  });
+      const finalMeta = catRepo.getOrganizationMetadata(orgId);
+      lastNotifiedWriteCount = Number.isSafeInteger(finalMeta.businessWriteCount) ? finalMeta.businessWriteCount : 0;
+    });
+
+  if (isInTransaction(db)) {
+    runInitialSeed();
+  } else {
+    const initBusyBudgetMs = Number(db?.pragmas?.busyTimeoutMs);
+    retryOnSqliteBusy(runInitialSeed, {
+      maxWaitMs:
+        Number.isFinite(initBusyBudgetMs) && initBusyBudgetMs > 0
+          ? initBusyBudgetMs
+          : DEFAULT_BUSY_TIMEOUT_MS,
+    });
+  }
 
   function syncBusinessWriteIfNeeded() {
     if (typeof onBusinessWrite !== 'function') return;

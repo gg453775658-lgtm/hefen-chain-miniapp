@@ -7,8 +7,79 @@ export const DEFAULT_SQLITE_DB_PATH = resolve(root, '.data/xunwei.sqlite');
 export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 export const MIN_BUSY_TIMEOUT_MS = 100;
 export const MAX_BUSY_TIMEOUT_MS = 30000;
+export const DEFAULT_INIT_RETRY_BASE_MS = 10;
+export const DEFAULT_INIT_RETRY_MAX_DELAY_MS = 100;
 export const REQUIRED_NODE_VERSION_NOTE =
   'Node.js >= 22.13.0（推荐 CI 验证的 Node 22 最新维护版或 Node 24+；Node 22.5–22.12 需启用 --experimental-sqlite）';
+
+const SQLITE_BUSY_PRIMARY_CODE = 5;
+const SQLITE_LOCKED_PRIMARY_CODE = 6;
+const SQLITE_BUSY_MESSAGE_RE =
+  /\b(?:SQLITE_BUSY(?:_[A-Z]+)?|SQLITE_LOCKED(?:_[A-Z]+)?)\b|database (?:is|table is|schema is) locked/i;
+const RETRYABLE_WAL_MODE = Symbol('retryableWalMode');
+const SYNC_SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
+
+export function sleepSync(ms) {
+  const duration = Math.floor(Number(ms));
+  if (!Number.isFinite(duration) || duration <= 0) return;
+  Atomics.wait(SYNC_SLEEP_VIEW, 0, 0, duration);
+}
+
+export function isSqliteBusyError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const errcode = Number(err.errcode);
+  if (Number.isInteger(errcode) && errcode > 0) {
+    const primary = errcode & 0xff;
+    return primary === SQLITE_BUSY_PRIMARY_CODE || primary === SQLITE_LOCKED_PRIMARY_CODE;
+  }
+  const errstr = typeof err.errstr === 'string' ? err.errstr : '';
+  const message = typeof err.message === 'string' ? err.message : '';
+  return SQLITE_BUSY_MESSAGE_RE.test(errstr) || SQLITE_BUSY_MESSAGE_RE.test(message);
+}
+
+/**
+ * 针对 SQLite 初始化/元数据阶段的瞬时忙锁（如多进程首开 WAL 模式转换触发的锁升级 SQLITE_BUSY）
+ * 执行带指数退避与随机抖动的有界同步重试，总等待时长严格受 maxWaitMs（与 busyTimeoutMs 对齐）约束。
+ * 非忙锁错误立即抛出，不吞错、不无限重试。
+ */
+export function retryOnSqliteBusy(fn, options = {}) {
+  const {
+    maxWaitMs = DEFAULT_BUSY_TIMEOUT_MS,
+    baseDelayMs = DEFAULT_INIT_RETRY_BASE_MS,
+    maxDelayMs = DEFAULT_INIT_RETRY_MAX_DELAY_MS,
+    shouldRetry = isSqliteBusyError,
+    nowMs = () => performance.now(),
+    sleep = sleepSync,
+    random = Math.random,
+  } = options;
+
+  const budgetMs = Math.max(0, Number(maxWaitMs) || 0);
+  const startMs = nowMs();
+  const deadlineMs = startMs + budgetMs;
+
+  let attempt = 0;
+  for (;;) {
+    const remainingBeforeAttempt = Math.max(0, Math.ceil(deadlineMs - nowMs()));
+    try {
+      return fn({ attempt, remainingMs: remainingBeforeAttempt });
+    } catch (err) {
+      if (!shouldRetry(err)) {
+        throw err;
+      }
+      const remainingMs = deadlineMs - nowMs();
+      if (remainingMs < 1) {
+        throw err;
+      }
+      const cappedStep = Math.min(maxDelayMs, baseDelayMs * (2 ** Math.min(attempt, 6)));
+      const rawRandom = Number(random());
+      const boundedRandom = Number.isFinite(rawRandom) ? Math.max(0, Math.min(1, rawRandom)) : 0.5;
+      const jitterRatio = 0.5 + boundedRandom * 0.5;
+      const delayMs = Math.max(1, Math.min(Math.ceil(cappedStep * jitterRatio), Math.floor(remainingMs)));
+      sleep(delayMs);
+      attempt += 1;
+    }
+  }
+}
 
 let cachedBuiltinSqlite = null;
 let cachedBuiltinSqliteError = null;
@@ -209,9 +280,65 @@ export function openDatabase(options = {}) {
     rawDb.exec('PRAGMA foreign_keys = ON;');
     rawDb.exec('PRAGMA recursive_triggers = ON;');
     rawDb.exec('PRAGMA synchronous = FULL;');
-    rawDb.exec('PRAGMA journal_mode = WAL;');
 
-    const pragmas = readDatabasePragmas(rawDb);
+    const initDeadlineMs = performance.now() + busyTimeoutMs;
+    const getRemainingInitBudgetMs = () => Math.max(0, Math.ceil(initDeadlineMs - performance.now()));
+    let timeoutClamped = false;
+
+    const restoreBusyTimeoutIfClamped = () => {
+      if (!timeoutClamped) return;
+      rawDb.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+      timeoutClamped = false;
+    };
+
+    if (inMemory) {
+      rawDb.exec('PRAGMA journal_mode = WAL;');
+    } else {
+      retryOnSqliteBusy(
+        ({ attempt, remainingMs }) => {
+          if (attempt > 0) {
+            const clampedTimeout = Math.max(1, Math.min(busyTimeoutMs, remainingMs || 1));
+            rawDb.exec(`PRAGMA busy_timeout = ${clampedTimeout};`);
+            timeoutClamped = true;
+          }
+          const row = rawDb.prepare('PRAGMA journal_mode = WAL').get();
+          const mode = String(row?.journal_mode || '').toLowerCase();
+          if (mode !== 'wal') {
+            const err = new Error(`SQLite PRAGMA journal_mode 未成功开启 WAL（当前：${mode}）`);
+            err[RETRYABLE_WAL_MODE] = true;
+            throw err;
+          }
+        },
+        {
+          maxWaitMs: busyTimeoutMs,
+          shouldRetry: err => isSqliteBusyError(err) || Boolean(err?.[RETRYABLE_WAL_MODE]),
+        }
+      );
+      restoreBusyTimeoutIfClamped();
+    }
+
+    const pragmas = inMemory
+      ? readDatabasePragmas(rawDb)
+      : retryOnSqliteBusy(
+          ({ attempt, remainingMs }) => {
+            if (attempt > 0) {
+              const clampedTimeout = Math.max(1, Math.min(busyTimeoutMs, remainingMs || 1));
+              rawDb.exec(`PRAGMA busy_timeout = ${clampedTimeout};`);
+              timeoutClamped = true;
+            }
+            const current = readDatabasePragmas(rawDb);
+            if (timeoutClamped) {
+              restoreBusyTimeoutIfClamped();
+              const restoredRow = rawDb.prepare('PRAGMA busy_timeout').get();
+              current.busyTimeoutMs = Number(restoredRow?.timeout ?? restoredRow?.busy_timeout ?? 0);
+            }
+            return current;
+          },
+          {
+            maxWaitMs: getRemainingInitBudgetMs(),
+            shouldRetry: isSqliteBusyError,
+          }
+        );
 
     if (!pragmas.foreignKeys) {
       throw new Error('SQLite PRAGMA foreign_keys 未成功开启');
