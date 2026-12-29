@@ -56,6 +56,7 @@ import {
   RollbackGateError,
   StorageConfigError,
   auditJsonSourceState,
+  compareCanonicalSchemas,
   compareJsonAndSqlite,
   createInventoryRepository,
   createSqliteStoreService,
@@ -2689,4 +2690,403 @@ test('PR18 P1-04-R3 Schema指纹精确过滤SQLite内部对象：普通与sqlite
       err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' && err.details?.mismatches?.some(m => m.kind === 'missing_views')
     );
   }
+});
+
+test('PR18 P1-04-R4 Schema对象映射无原型字典与指纹边界：__proto__/constructor等JS内置属性冲突对象名全类进入指纹且拒绝恢复、原库不变', t => {
+  const dir = makeTempDir('xunwei-p104-r4-extra-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const { state, clock } = buildRichStateWithHoldsAndReceipts();
+  const jsonPath = join(dir, 'demo.json');
+  const targetDbPath = join(dir, 'pilot.sqlite');
+  const backupDir = join(dir, 'backups');
+  mkdirSync(backupDir, { recursive: true });
+  writeFileSync(jsonPath, JSON.stringify(state, null, 2));
+
+  assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: targetDbPath, now: clock }).ok, true);
+  const validBackup = runSqliteBackup({ source: targetDbPath, backupDir, now: clock });
+  const targetHashBefore = sha256File(targetDbPath);
+
+  let baselineSchema;
+  const baselineRo = openReadOnlyDatabase({ path: validBackup.backupPath });
+  try {
+    baselineSchema = extractCanonicalDatabaseSchema(baselineRo);
+  } finally {
+    baselineRo.close();
+  }
+  assert.equal(Object.getPrototypeOf(baselineSchema.tables), null, 'tables 映射必须为无原型字典');
+  assert.equal(Object.getPrototypeOf(baselineSchema.indexes), null, 'indexes 映射必须为无原型字典');
+  assert.equal(Object.getPrototypeOf(baselineSchema.triggers), null, 'triggers 映射必须为无原型字典');
+  assert.equal(Object.getPrototypeOf(baselineSchema.views), null, 'views 映射必须为无原型字典');
+  assert.equal(baselineSchema.fingerprint.length, 64);
+
+  // isSqliteInternalObject 对 JS 内置属性冲突名称一律返回 false
+  for (const reservedName of ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', 'toJSON']) {
+    for (const type of ['table', 'index', 'trigger', 'view']) {
+      assert.equal(
+        isSqliteInternalObject({ type, name: reservedName, tbl_name: reservedName, sql: `CREATE ${type.toUpperCase()} "${reservedName}" (id INT)` }),
+        false,
+        `isSqliteInternalObject 不得误判冲突名 ${type}:${reservedName}`
+      );
+    }
+  }
+
+  const cloneMutateAndSign = (name, mutator, baseBackupPath = validBackup.backupPath) => {
+    const tmp = join(dir, `${name}.sqlite`);
+    writeFileSync(tmp, readFileSync(baseBackupPath));
+    const db = new DatabaseSync(tmp);
+    try {
+      mutator(db);
+    } finally {
+      db.close();
+    }
+    return makeSignedSqliteCopy(tmp, backupDir, name);
+  };
+
+  // 覆盖表 / 索引 / 触发器 / 视图四类 × JS 内置属性冲突合法对象名（__proto__ / constructor / toString / valueOf / hasOwnProperty / toJSON）
+  const collidingCases = [
+    {
+      id: 'table-proto',
+      category: 'tables',
+      objName: '__proto__',
+      expectedKind: 'unexpected_tables',
+      ddl: 'CREATE TABLE "__proto__" (id INTEGER PRIMARY KEY, note TEXT);',
+    },
+    {
+      id: 'table-constructor',
+      category: 'tables',
+      objName: 'constructor',
+      expectedKind: 'unexpected_tables',
+      ddl: 'CREATE TABLE "constructor" (id INTEGER PRIMARY KEY, note TEXT);',
+    },
+    {
+      id: 'table-toString',
+      category: 'tables',
+      objName: 'toString',
+      expectedKind: 'unexpected_tables',
+      ddl: 'CREATE TABLE "toString" (id INTEGER PRIMARY KEY, note TEXT);',
+    },
+    {
+      id: 'table-hasOwnProperty',
+      category: 'tables',
+      objName: 'hasOwnProperty',
+      expectedKind: 'unexpected_tables',
+      ddl: 'CREATE TABLE "hasOwnProperty" (id INTEGER PRIMARY KEY, note TEXT);',
+    },
+    {
+      id: 'table-toJSON',
+      category: 'tables',
+      objName: 'toJSON',
+      expectedKind: 'unexpected_tables',
+      ddl: 'CREATE TABLE "toJSON" (id INTEGER PRIMARY KEY, note TEXT);',
+    },
+    {
+      id: 'index-proto',
+      category: 'indexes',
+      objName: '__proto__',
+      expectedKind: 'unexpected_indexes',
+      ddl: 'CREATE INDEX "__proto__" ON orders (status);',
+    },
+    {
+      id: 'index-constructor',
+      category: 'indexes',
+      objName: 'constructor',
+      expectedKind: 'unexpected_indexes',
+      ddl: 'CREATE INDEX "constructor" ON orders (status);',
+    },
+    {
+      id: 'index-valueOf',
+      category: 'indexes',
+      objName: 'valueOf',
+      expectedKind: 'unexpected_indexes',
+      ddl: 'CREATE INDEX "valueOf" ON orders (status);',
+    },
+    {
+      id: 'trigger-proto',
+      category: 'triggers',
+      objName: '__proto__',
+      expectedKind: 'unexpected_triggers',
+      ddl: 'CREATE TRIGGER "__proto__" AFTER INSERT ON orders BEGIN SELECT 1; END;',
+    },
+    {
+      id: 'trigger-constructor',
+      category: 'triggers',
+      objName: 'constructor',
+      expectedKind: 'unexpected_triggers',
+      ddl: 'CREATE TRIGGER "constructor" AFTER INSERT ON orders BEGIN SELECT 1; END;',
+    },
+    {
+      id: 'trigger-toString',
+      category: 'triggers',
+      objName: 'toString',
+      expectedKind: 'unexpected_triggers',
+      ddl: 'CREATE TRIGGER "toString" AFTER INSERT ON orders BEGIN SELECT 1; END;',
+    },
+    {
+      id: 'view-proto',
+      category: 'views',
+      objName: '__proto__',
+      expectedKind: 'unexpected_views',
+      ddl: 'CREATE VIEW "__proto__" AS SELECT id FROM orders;',
+    },
+    {
+      id: 'view-constructor',
+      category: 'views',
+      objName: 'constructor',
+      expectedKind: 'unexpected_views',
+      ddl: 'CREATE VIEW "constructor" AS SELECT id FROM orders;',
+    },
+    {
+      id: 'view-hasOwnProperty',
+      category: 'views',
+      objName: 'hasOwnProperty',
+      expectedKind: 'unexpected_views',
+      ddl: 'CREATE VIEW "hasOwnProperty" AS SELECT id FROM orders;',
+    },
+    {
+      id: 'view-toJSON',
+      category: 'views',
+      objName: 'toJSON',
+      expectedKind: 'unexpected_views',
+      ddl: 'CREATE VIEW "toJSON" AS SELECT id FROM orders;',
+    },
+  ];
+
+  const seenFingerprints = new Set([baselineSchema.fingerprint]);
+  for (const tc of collidingCases) {
+    const signed = cloneMutateAndSign(tc.id, db => {
+      db.exec(tc.ddl);
+    });
+
+    const ro = openReadOnlyDatabase({ path: signed });
+    let actualSchema;
+    try {
+      actualSchema = extractCanonicalDatabaseSchema(ro);
+    } finally {
+      ro.close();
+    }
+
+    assert.equal(Object.getPrototypeOf(actualSchema[tc.category]), null, `${tc.id}: ${tc.category} 必须保持无原型`);
+    assert.equal(Object.hasOwn(actualSchema[tc.category], tc.objName), true, `${tc.id}: 冲突对象名必须作为自有属性进入 ${tc.category}`);
+    assert.notEqual(actualSchema.fingerprint, baselineSchema.fingerprint, `${tc.id}: 冲突对象名必须改变 Schema Fingerprint`);
+    seenFingerprints.add(actualSchema.fingerprint);
+
+    // compareCanonicalSchemas 必须准确识别出对应的 unexpected_* 及准确名称（不得被 Object.prototype 遮蔽）
+    const diff = compareCanonicalSchemas(baselineSchema, actualSchema);
+    assert.equal(diff.ok, false, `${tc.id}: compareCanonicalSchemas 必须判定不通过`);
+    const matched = diff.mismatches.find(m => m.kind === tc.expectedKind);
+    assert.ok(matched, `${tc.id}: 必须产出 ${tc.expectedKind}（实际: ${JSON.stringify(diff.mismatches)}）`);
+    assert.ok(matched.names.includes(tc.objName), `${tc.id}: mismatch.names 必须包含 ${tc.objName}`);
+
+    // verifySqliteBackup 与 runSqliteRestore 均明确拒绝，且原目标库字节完全未变
+    assert.throws(
+      () => verifySqliteBackup(signed),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' &&
+        err.details?.mismatches?.some(m => m.kind === tc.expectedKind && m.names?.includes(tc.objName)),
+      `${tc.id}: verifySqliteBackup 必须拒绝并给出精确 mismatch`
+    );
+    assert.throws(
+      () => runSqliteRestore({ from: signed, target: targetDbPath, backupDir, now: clock }),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH',
+      `${tc.id}: runSqliteRestore 必须拒绝恢复`
+    );
+    assert.equal(sha256File(targetDbPath), targetHashBefore, `${tc.id}: 拒绝恢复后原库字节必须完全不变`);
+  }
+  assert.equal(seenFingerprints.size, collidingCases.length + 1, '全部冲突名场景必须各自产生唯一不同的指纹');
+});
+
+test('PR18 P1-04-R4 冲突名迁移合法通过/缺失与修改拦截、自有属性存在性直调边界及内部对象与历史版本不误报', t => {
+  const dir = makeTempDir('xunwei-p104-r4-mig-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const { state, clock } = buildRichStateWithHoldsAndReceipts();
+  const jsonPath = join(dir, 'demo.json');
+  const v8DbPath = join(dir, 'v8-pilot.sqlite');
+  const v9DbPath = join(dir, 'v9-pilot.sqlite');
+  const backupDir = join(dir, 'backups');
+  mkdirSync(backupDir, { recursive: true });
+  writeFileSync(jsonPath, JSON.stringify(state, null, 2));
+
+  assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: v8DbPath, now: clock }).ok, true);
+  const v8Bak = runSqliteBackup({ source: v8DbPath, backupDir, now: clock });
+
+  // 构造含冲突对象名（表 constructor、索引 __proto__、触发器 toString、视图 hasOwnProperty）及 AUTOINCREMENT 表的 v9 迁移
+  const migDirV9 = join(dir, 'migrations-v9-proto-names');
+  mkdirSync(migDirV9, { recursive: true });
+  for (const f of readdirSync(DEFAULT_MIGRATIONS_DIR).filter(x => x.endsWith('.sql')).sort()) {
+    copyFileSync(join(DEFAULT_MIGRATIONS_DIR, f), join(migDirV9, f));
+  }
+  writeFileSync(
+    join(migDirV9, '009_proto_name_boundary.sql'),
+    `CREATE TABLE "constructor" (
+      seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      note TEXT NOT NULL
+    );
+    CREATE INDEX "__proto__" ON orders (status);
+    CREATE TRIGGER "toString" AFTER INSERT ON "constructor" BEGIN SELECT 1; END;
+    CREATE VIEW "hasOwnProperty" AS SELECT id, status FROM orders;
+    `
+  );
+
+  // 1) 历史 v8 备份在 v9 迁移目录下不误报
+  const histVerified = verifySqliteBackup(v8Bak.backupPath, { migrationsDir: migDirV9 });
+  assert.equal(histVerified.ok, true);
+  assert.equal(histVerified.schemaVersion, 8);
+  assert.equal(histVerified.isHistoricalSchemaVersion, true);
+
+  // 2) 合法 v9 备份（同时含 sqlite_sequence 与 ANALYZE 生成的 sqlite_stat1）必须校验通过且不误报
+  assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: v9DbPath, now: clock }).ok, true);
+  const v9Db = openDatabase({ path: v9DbPath });
+  try {
+    const mRes = runMigrations(v9Db, { migrationsDir: migDirV9, now: () => clock });
+    assert.equal(mRes.currentVersion, 9);
+    v9Db.run(`INSERT INTO "constructor" (note) VALUES ('seed-seq')`);
+    v9Db.exec('ANALYZE;');
+    assert.ok(v9Db.get("SELECT name FROM sqlite_master WHERE name = 'sqlite_sequence'"));
+    assert.ok(v9Db.get("SELECT name FROM sqlite_master WHERE name = 'sqlite_stat1'"));
+  } finally {
+    v9Db.close();
+  }
+  const v9Bak = runSqliteBackup({ source: v9DbPath, backupDir, migrationsDir: migDirV9, now: clock });
+  const v9HashBefore = sha256File(v9DbPath);
+  const v9Verified = verifySqliteBackup(v9Bak.backupPath, { migrationsDir: migDirV9 });
+  assert.equal(v9Verified.ok, true, '含冲突对象名与合法 sqlite_sequence/sqlite_stat1 的 v9 备份必须通过验证');
+
+  const v9Ro = openReadOnlyDatabase({ path: v9Bak.backupPath });
+  let v9Schema;
+  try {
+    v9Schema = extractCanonicalDatabaseSchema(v9Ro);
+  } finally {
+    v9Ro.close();
+  }
+  assert.equal(Object.hasOwn(v9Schema.tables, 'constructor'), true);
+  assert.equal(Object.hasOwn(v9Schema.indexes, '__proto__'), true);
+  assert.equal(Object.hasOwn(v9Schema.triggers, 'toString'), true);
+  assert.equal(Object.hasOwn(v9Schema.views, 'hasOwnProperty'), true);
+  assert.equal(Object.hasOwn(v9Schema.tables, 'sqlite_sequence'), false);
+  assert.equal(Object.hasOwn(v9Schema.tables, 'sqlite_stat1'), false);
+
+  const cloneMutateAndSign = (name, mutator) => {
+    const tmp = join(dir, `${name}.sqlite`);
+    writeFileSync(tmp, readFileSync(v9Bak.backupPath));
+    const db = new DatabaseSync(tmp);
+    try {
+      mutator(db);
+    } finally {
+      db.close();
+    }
+    return makeSignedSqliteCopy(tmp, backupDir, name);
+  };
+
+  // 3) 缺失或篡改迁移声明的冲突名对象均必须精准报对应 missing_* / *_mismatch 并拒绝恢复且原库不变
+  const dropCases = [
+    {
+      name: 'drop-proto-index',
+      ddl: 'DROP INDEX "__proto__";',
+      expectedKind: 'missing_indexes',
+      expectedName: '__proto__',
+    },
+    {
+      name: 'drop-toString-trigger',
+      ddl: 'DROP TRIGGER "toString";',
+      expectedKind: 'missing_triggers',
+      expectedName: 'toString',
+    },
+    {
+      name: 'drop-hasOwnProperty-view',
+      ddl: 'DROP VIEW "hasOwnProperty";',
+      expectedKind: 'missing_views',
+      expectedName: 'hasOwnProperty',
+    },
+  ];
+  for (const dc of dropCases) {
+    const broken = cloneMutateAndSign(dc.name, db => db.exec(dc.ddl));
+    assert.throws(
+      () => verifySqliteBackup(broken, { migrationsDir: migDirV9 }),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' &&
+        err.details?.mismatches?.some(m => m.kind === dc.expectedKind && m.names?.includes(dc.expectedName)),
+      `${dc.name}: 必须识别缺失 ${dc.expectedKind}:${dc.expectedName}`
+    );
+    assert.throws(
+      () => runSqliteRestore({ from: broken, target: v9DbPath, backupDir, migrationsDir: migDirV9, now: clock }),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH'
+    );
+    assert.equal(sha256File(v9DbPath), v9HashBefore);
+  }
+
+  // 修改冲突名视图定义
+  const modView = cloneMutateAndSign('mod-hasOwnProperty-view', db => {
+    db.exec('DROP VIEW "hasOwnProperty";');
+    db.exec(`CREATE VIEW "hasOwnProperty" AS SELECT id FROM orders WHERE status = 'paid';`);
+  });
+  assert.throws(
+    () => verifySqliteBackup(modView, { migrationsDir: migDirV9 }),
+    err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' &&
+      err.details?.mismatches?.some(m => m.kind === 'view_mismatch' && m.view === 'hasOwnProperty')
+  );
+
+  // 删除冲突名表 constructor：verifySqliteBackup 拒绝，且 compareCanonicalSchemas 精确报告 missing_tables: ['constructor']
+  const dropTable = cloneMutateAndSign('drop-constructor-table', db => {
+    db.exec('DROP TRIGGER "toString";');
+    db.exec('DROP TABLE "constructor";');
+  });
+  assert.throws(() => verifySqliteBackup(dropTable, { migrationsDir: migDirV9 }));
+  const dropTableRo = openReadOnlyDatabase({ path: dropTable });
+  try {
+    const brokenSchema = extractCanonicalDatabaseSchema(dropTableRo);
+    const diff = compareCanonicalSchemas(v9Schema, brokenSchema);
+    assert.equal(diff.ok, false);
+    assert.ok(diff.mismatches.some(m => m.kind === 'missing_tables' && m.names?.includes('constructor')));
+    assert.ok(diff.mismatches.some(m => m.kind === 'missing_triggers' && m.names?.includes('toString')));
+  } finally {
+    dropTableRo.close();
+  }
+
+  // 4) 直接调用 compareCanonicalSchemas 时即使入参是普通对象 {} 或 Map，自有属性存在性判断也不得受原型链污染
+  const plainExpected = {
+    tables: { constructor: { columns: [], foreignKeys: [], uniqueConstraints: [], sql: 'CREATE TABLE "constructor"(ID INT)' } },
+    indexes: { toString: { table: 'orders', unique: false, partial: false, columns: [], sql: 'CREATE INDEX "toString" ON ORDERS(STATUS)' } },
+    triggers: { valueOf: { table: 'orders', sql: 'CREATE TRIGGER "valueOf" AFTER INSERT ON ORDERS BEGIN SELECT 1; END' } },
+    views: { hasOwnProperty: { sql: 'CREATE VIEW "hasOwnProperty" AS SELECT 1' } },
+    fingerprint: 'exp-fp',
+  };
+  const plainEmptyActual = {
+    tables: {},
+    indexes: {},
+    triggers: {},
+    views: {},
+    fingerprint: 'act-fp',
+  };
+  const missingDiff = compareCanonicalSchemas(plainExpected, plainEmptyActual);
+  assert.equal(missingDiff.ok, false);
+  assert.ok(missingDiff.mismatches.some(m => m.kind === 'missing_tables' && m.names.includes('constructor')));
+  assert.ok(missingDiff.mismatches.some(m => m.kind === 'missing_indexes' && m.names.includes('toString')));
+  assert.ok(missingDiff.mismatches.some(m => m.kind === 'missing_triggers' && m.names.includes('valueOf')));
+  assert.ok(missingDiff.mismatches.some(m => m.kind === 'missing_views' && m.names.includes('hasOwnProperty')));
+
+  const extraDiff = compareCanonicalSchemas(plainEmptyActual, plainExpected);
+  assert.equal(extraDiff.ok, false);
+  assert.ok(extraDiff.mismatches.some(m => m.kind === 'unexpected_tables' && m.names.includes('constructor')));
+  assert.ok(extraDiff.mismatches.some(m => m.kind === 'unexpected_indexes' && m.names.includes('toString')));
+  assert.ok(extraDiff.mismatches.some(m => m.kind === 'unexpected_triggers' && m.names.includes('valueOf')));
+  assert.ok(extraDiff.mismatches.some(m => m.kind === 'unexpected_views' && m.names.includes('hasOwnProperty')));
+
+  const mapExpected = {
+    tables: new Map([['__proto__', { columns: [], foreignKeys: [], uniqueConstraints: [], sql: 'CREATE TABLE "__proto__"(ID INT)' }]]),
+    indexes: new Map(),
+    triggers: new Map(),
+    views: new Map(),
+    fingerprint: 'map-exp',
+  };
+  const mapActual = {
+    tables: new Map(),
+    indexes: new Map([['__proto__', { table: 'orders', unique: false, partial: false, columns: [], sql: 'CREATE INDEX "__proto__" ON ORDERS(STATUS)' }]]),
+    triggers: new Map(),
+    views: new Map(),
+    fingerprint: 'map-act',
+  };
+  const mapDiff = compareCanonicalSchemas(mapExpected, mapActual);
+  assert.equal(mapDiff.ok, false);
+  assert.ok(mapDiff.mismatches.some(m => m.kind === 'missing_tables' && m.names.includes('__proto__')));
+  assert.ok(mapDiff.mismatches.some(m => m.kind === 'unexpected_indexes' && m.names.includes('__proto__')));
 });

@@ -363,13 +363,56 @@ export function normalizeSqliteDdl(sql) {
   return out.replace(/;+$/g, '').trim();
 }
 
-const SQLITE_INTERNAL_TABLE_DDL = Object.freeze({
+const SQLITE_INTERNAL_TABLE_DDL = Object.freeze(Object.assign(Object.create(null), {
   sqlite_sequence: 'CREATE TABLE SQLITE_SEQUENCE(NAME, SEQ)',
   sqlite_stat1: 'CREATE TABLE SQLITE_STAT1(TBL, IDX, STAT)',
   sqlite_stat2: 'CREATE TABLE SQLITE_STAT2(TBL, IDX, SAMPLENO, SAMPLE)',
   sqlite_stat3: 'CREATE TABLE SQLITE_STAT3(TBL, IDX, NLT, NEQ, NDV, SAMPLE)',
   sqlite_stat4: 'CREATE TABLE SQLITE_STAT4(TBL, IDX, NEQ, NLT, NDLT, SAMPLE)',
-});
+}));
+
+function createSchemaObjectDict() {
+  return Object.create(null);
+}
+
+function setSchemaObjectEntry(dict, name, value) {
+  Object.defineProperty(dict, String(name), {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function hasOwnSchemaObject(dict, name) {
+  if (!dict || typeof dict !== 'object') return false;
+  if (dict instanceof Map) return dict.has(name);
+  return Object.hasOwn(dict, name);
+}
+
+function getSchemaObject(dict, name) {
+  if (!hasOwnSchemaObject(dict, name)) return undefined;
+  return dict instanceof Map ? dict.get(name) : dict[name];
+}
+
+function getSortedSchemaObjectNames(dict) {
+  if (!dict || typeof dict !== 'object') return [];
+  const names = dict instanceof Map ? [...dict.keys()] : Object.keys(dict);
+  return names.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+function serializeSchemaObjectDict(dict) {
+  return getSortedSchemaObjectNames(dict).map(name => [name, getSchemaObject(dict, name)]);
+}
+
+function diffSchemaObjectCategory(expectedDict, actualDict) {
+  const expectedNames = getSortedSchemaObjectNames(expectedDict);
+  const actualNames = getSortedSchemaObjectNames(actualDict);
+  const missingNames = expectedNames.filter(name => !hasOwnSchemaObject(actualDict, name));
+  const extraNames = actualNames.filter(name => !hasOwnSchemaObject(expectedDict, name));
+  const commonNames = expectedNames.filter(name => hasOwnSchemaObject(actualDict, name));
+  return { expectedNames, actualNames, missingNames, extraNames, commonNames };
+}
 
 /**
  * 精确识别 SQLite 真正内部对象（绝不使用未转义 LIKE 'sqlite_%' 宽泛通配）：
@@ -384,8 +427,8 @@ export function isSqliteInternalObject(row) {
   const name = String(row.name || '');
   const lowerName = name.toLowerCase();
   if (type === 'table') {
+    if (!Object.hasOwn(SQLITE_INTERNAL_TABLE_DDL, lowerName)) return false;
     const expectedDdl = SQLITE_INTERNAL_TABLE_DDL[lowerName];
-    if (!expectedDdl) return false;
     return (
       String(row.tbl_name || '').toLowerCase() === lowerName &&
       normalizeSqliteDdl(row.sql || '') === expectedDdl
@@ -409,10 +452,10 @@ export function extractCanonicalDatabaseSchema(db) {
       ORDER BY type ASC, name ASC`
   ).filter(row => !isSqliteInternalObject(row));
 
-  const tables = {};
-  const indexes = {};
-  const triggers = {};
-  const views = {};
+  const tables = createSchemaObjectDict();
+  const indexes = createSchemaObjectDict();
+  const triggers = createSchemaObjectDict();
+  const views = createSchemaObjectDict();
 
   for (const row of masterRows) {
     const normalizedSql = normalizeSqliteDdl(row.sql || '');
@@ -468,12 +511,12 @@ export function extractCanonicalDatabaseSchema(db) {
         })
         .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 
-      tables[row.name] = {
+      setSchemaObjectEntry(tables, row.name, {
         columns,
         foreignKeys,
         uniqueConstraints,
         sql: normalizedSql,
-      };
+      });
     } else if (row.type === 'index') {
       const idxList = db.all(`PRAGMA index_list(${quoteSqliteIdent(row.tbl_name)})`);
       const meta = idxList.find(i => i.name === row.name);
@@ -485,27 +528,33 @@ export function extractCanonicalDatabaseSchema(db) {
           desc: Number(ic.desc) === 1,
           coll: String(ic.coll || 'BINARY').toUpperCase(),
         }));
-      indexes[row.name] = {
+      setSchemaObjectEntry(indexes, row.name, {
         table: row.tbl_name,
         unique: Number(meta?.unique ?? 0) === 1,
         partial: Number(meta?.partial ?? 0) === 1,
         columns: cols,
         sql: normalizedSql,
-      };
+      });
     } else if (row.type === 'trigger') {
-      triggers[row.name] = {
+      setSchemaObjectEntry(triggers, row.name, {
         table: row.tbl_name,
         sql: normalizedSql,
-      };
+      });
     } else if (row.type === 'view') {
-      views[row.name] = {
+      setSchemaObjectEntry(views, row.name, {
         sql: normalizedSql,
-      };
+      });
     }
   }
 
   const canonical = { tables, indexes, triggers, views };
-  const fingerprint = createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+  const fingerprintPayload = {
+    tables: serializeSchemaObjectDict(tables),
+    indexes: serializeSchemaObjectDict(indexes),
+    triggers: serializeSchemaObjectDict(triggers),
+    views: serializeSchemaObjectDict(views),
+  };
+  const fingerprint = createHash('sha256').update(JSON.stringify(fingerprintPayload)).digest('hex');
   return { ...canonical, fingerprint };
 }
 
@@ -534,21 +583,17 @@ function getReferenceSchemaForMigrations(migrationsDir, diskMigrations, targetVe
 export function compareCanonicalSchemas(expected, actual) {
   const mismatches = [];
 
-  const expectedTables = Object.keys(expected.tables).sort();
-  const actualTables = Object.keys(actual.tables).sort();
-  const missingTables = expectedTables.filter(t => !actual.tables[t]);
-  const extraTables = actualTables.filter(t => !expected.tables[t]);
-  if (missingTables.length > 0) {
-    mismatches.push({ kind: 'missing_tables', names: missingTables, message: `缺少数据表: ${missingTables.join(', ')}` });
+  const tableDiff = diffSchemaObjectCategory(expected?.tables, actual?.tables);
+  if (tableDiff.missingNames.length > 0) {
+    mismatches.push({ kind: 'missing_tables', names: tableDiff.missingNames, message: `缺少数据表: ${tableDiff.missingNames.join(', ')}` });
   }
-  if (extraTables.length > 0) {
-    mismatches.push({ kind: 'unexpected_tables', names: extraTables, message: `存在超出迁移版本的额外数据表: ${extraTables.join(', ')}` });
+  if (tableDiff.extraNames.length > 0) {
+    mismatches.push({ kind: 'unexpected_tables', names: tableDiff.extraNames, message: `存在超出迁移版本的额外数据表: ${tableDiff.extraNames.join(', ')}` });
   }
 
-  for (const tbl of expectedTables) {
-    if (!actual.tables[tbl]) continue;
-    const exp = expected.tables[tbl];
-    const act = actual.tables[tbl];
+  for (const tbl of tableDiff.commonNames) {
+    const exp = getSchemaObject(expected.tables, tbl);
+    const act = getSchemaObject(actual.tables, tbl);
     if (JSON.stringify(exp.columns) !== JSON.stringify(act.columns)) {
       mismatches.push({ kind: 'table_columns_mismatch', table: tbl, message: `数据表 ${tbl} 字段定义/主键/非空或默认值与标准迁移结构不一致` });
     }
@@ -563,65 +608,59 @@ export function compareCanonicalSchemas(expected, actual) {
     }
   }
 
-  const expectedIndexes = Object.keys(expected.indexes).sort();
-  const actualIndexes = Object.keys(actual.indexes).sort();
-  const missingIndexes = expectedIndexes.filter(i => !actual.indexes[i]);
-  const extraIndexes = actualIndexes.filter(i => !expected.indexes[i]);
-  if (missingIndexes.length > 0) {
-    const missingUnique = missingIndexes.filter(i => expected.indexes[i]?.unique);
+  const indexDiff = diffSchemaObjectCategory(expected?.indexes, actual?.indexes);
+  if (indexDiff.missingNames.length > 0) {
+    const missingUnique = indexDiff.missingNames.filter(i => Boolean(getSchemaObject(expected.indexes, i)?.unique));
     mismatches.push({
       kind: missingUnique.length > 0 ? 'missing_unique_indexes' : 'missing_indexes',
-      names: missingIndexes,
+      names: indexDiff.missingNames,
       message: missingUnique.length > 0
-        ? `缺少唯一索引或业务索引: ${missingIndexes.join(', ')}`
-        : `缺少业务索引: ${missingIndexes.join(', ')}`,
+        ? `缺少唯一索引或业务索引: ${indexDiff.missingNames.join(', ')}`
+        : `缺少业务索引: ${indexDiff.missingNames.join(', ')}`,
     });
   }
-  if (extraIndexes.length > 0) {
-    mismatches.push({ kind: 'unexpected_indexes', names: extraIndexes, message: `存在超出迁移版本的额外索引: ${extraIndexes.join(', ')}` });
+  if (indexDiff.extraNames.length > 0) {
+    mismatches.push({ kind: 'unexpected_indexes', names: indexDiff.extraNames, message: `存在超出迁移版本的额外索引: ${indexDiff.extraNames.join(', ')}` });
   }
-  for (const idx of expectedIndexes) {
-    if (!actual.indexes[idx]) continue;
-    if (JSON.stringify(expected.indexes[idx]) !== JSON.stringify(actual.indexes[idx])) {
+  for (const idx of indexDiff.commonNames) {
+    const expIdx = getSchemaObject(expected.indexes, idx);
+    const actIdx = getSchemaObject(actual.indexes, idx);
+    if (JSON.stringify(expIdx) !== JSON.stringify(actIdx)) {
       mismatches.push({
-        kind: expected.indexes[idx].unique ? 'unique_index_mismatch' : 'index_mismatch',
+        kind: expIdx.unique ? 'unique_index_mismatch' : 'index_mismatch',
         index: idx,
-        table: expected.indexes[idx].table,
-        message: `${expected.indexes[idx].unique ? '唯一索引' : '业务索引'} ${idx} 定义与标准迁移结构不一致`,
+        table: expIdx.table,
+        message: `${expIdx.unique ? '唯一索引' : '业务索引'} ${idx} 定义与标准迁移结构不一致`,
       });
     }
   }
 
-  const expectedTriggers = Object.keys(expected.triggers).sort();
-  const actualTriggers = Object.keys(actual.triggers).sort();
-  const missingTriggers = expectedTriggers.filter(tr => !actual.triggers[tr]);
-  const extraTriggers = actualTriggers.filter(tr => !expected.triggers[tr]);
-  if (missingTriggers.length > 0) {
-    mismatches.push({ kind: 'missing_triggers', names: missingTriggers, message: `缺少必要触发器（${missingTriggers.length} 个）: ${missingTriggers.slice(0, 6).join(', ')}` });
+  const triggerDiff = diffSchemaObjectCategory(expected?.triggers, actual?.triggers);
+  if (triggerDiff.missingNames.length > 0) {
+    mismatches.push({ kind: 'missing_triggers', names: triggerDiff.missingNames, message: `缺少必要触发器（${triggerDiff.missingNames.length} 个）: ${triggerDiff.missingNames.slice(0, 6).join(', ')}` });
   }
-  if (extraTriggers.length > 0) {
-    mismatches.push({ kind: 'unexpected_triggers', names: extraTriggers, message: `存在超出迁移版本的额外触发器: ${extraTriggers.slice(0, 6).join(', ')}` });
+  if (triggerDiff.extraNames.length > 0) {
+    mismatches.push({ kind: 'unexpected_triggers', names: triggerDiff.extraNames, message: `存在超出迁移版本的额外触发器: ${triggerDiff.extraNames.slice(0, 6).join(', ')}` });
   }
-  for (const tr of expectedTriggers) {
-    if (!actual.triggers[tr]) continue;
-    if (expected.triggers[tr].table !== actual.triggers[tr].table || expected.triggers[tr].sql !== actual.triggers[tr].sql) {
-      mismatches.push({ kind: 'trigger_mismatch', trigger: tr, table: expected.triggers[tr].table, message: `必要触发器 ${tr} 定义被修改或与标准迁移结构不一致` });
+  for (const tr of triggerDiff.commonNames) {
+    const expTr = getSchemaObject(expected.triggers, tr);
+    const actTr = getSchemaObject(actual.triggers, tr);
+    if (expTr.table !== actTr.table || expTr.sql !== actTr.sql) {
+      mismatches.push({ kind: 'trigger_mismatch', trigger: tr, table: expTr.table, message: `必要触发器 ${tr} 定义被修改或与标准迁移结构不一致` });
     }
   }
 
-  const expectedViews = Object.keys(expected.views).sort();
-  const actualViews = Object.keys(actual.views).sort();
-  const missingViews = expectedViews.filter(v => !actual.views[v]);
-  const extraViews = actualViews.filter(v => !expected.views[v]);
-  if (missingViews.length > 0) {
-    mismatches.push({ kind: 'missing_views', names: missingViews, message: `缺少视图: ${missingViews.join(', ')}` });
+  const viewDiff = diffSchemaObjectCategory(expected?.views, actual?.views);
+  if (viewDiff.missingNames.length > 0) {
+    mismatches.push({ kind: 'missing_views', names: viewDiff.missingNames, message: `缺少视图: ${viewDiff.missingNames.join(', ')}` });
   }
-  if (extraViews.length > 0) {
-    mismatches.push({ kind: 'unexpected_views', names: extraViews, message: `存在额外视图: ${extraViews.join(', ')}` });
+  if (viewDiff.extraNames.length > 0) {
+    mismatches.push({ kind: 'unexpected_views', names: viewDiff.extraNames, message: `存在额外视图: ${viewDiff.extraNames.join(', ')}` });
   }
-  for (const v of expectedViews) {
-    if (!actual.views[v]) continue;
-    if (expected.views[v].sql !== actual.views[v].sql) {
+  for (const v of viewDiff.commonNames) {
+    const expView = getSchemaObject(expected.views, v);
+    const actView = getSchemaObject(actual.views, v);
+    if (expView.sql !== actView.sql) {
       mismatches.push({ kind: 'view_mismatch', view: v, message: `视图 ${v} 定义与标准迁移结构不一致` });
     }
   }
