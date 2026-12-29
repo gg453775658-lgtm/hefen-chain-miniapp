@@ -14,6 +14,7 @@ export {
   isSqliteBusyError,
   retryOnSqliteBusy,
   openDatabase,
+  openReadOnlyDatabase,
   closeDatabase,
   getSqliteEngineVersion,
   isRawDbInTransaction,
@@ -103,3 +104,28 @@ export {
   extractDomainDetails,
   compareJsonAndSqlite,
 } from './dual-read.mjs';
+
+export {
+  ANOMALY_CATEGORIES,
+  computeStateSha256,
+  auditJsonSourceState,
+  reconcileJsonAndSqlite,
+  formatReconciliationSummary,
+} from './reconcile.mjs';
+
+export {
+  DEFAULT_JSON_SOURCE_PATH,
+  JsonImportError,
+  inspectImportTarget,
+  importJsonToSqlite,
+} from './import-json.mjs';
+
+export {
+  DEFAULT_SQLITE_BACKUP_DIR,
+  DEFAULT_SQLITE_BACKUP_KEEP,
+  DEFAULT_SQLITE_BACKUP_LOCK_TIMEOUT_MS,
+  extractSqliteBackupSha256,
+  verifySqliteBackup,
+  runSqliteBackup,
+  runSqliteRestore,
+} from './backup.mjs';
