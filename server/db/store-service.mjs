@@ -678,7 +678,6 @@ export function createSqliteStoreService({
     const meta = createCatalogRepository(db).getOrganizationMetadata(orgId);
     const count = Number.isSafeInteger(meta.businessWriteCount) ? meta.businessWriteCount : 0;
     if (count > lastNotifiedWriteCount) {
-      lastNotifiedWriteCount = count;
       onBusinessWrite({
         storageId: meta.storageId || storageBinding?.storageId || null,
         businessWriteCount: count,
@@ -687,6 +686,7 @@ export function createSqliteStoreService({
         lastBusinessWriteId: meta.lastBusinessWriteId || null,
         schemaVersion: migrationResult.currentVersion,
       });
+      lastNotifiedWriteCount = count;
     }
   }
 
@@ -888,6 +888,11 @@ export function createSqliteStoreService({
         transitioned.push({ orderId, storeId: sId });
       }
     }
+
+    // 仅当本次超时处理真实变更了预占释放、订单状态或审计记录时，才在同事务内登记业务写入并更新恢复保护指纹
+    if (expiredEntries.length > 0 || transitioned.length > 0) {
+      createCatalogRepository(tx).recordBusinessWrite(orgId, 'order.expire', clock);
+    }
     return transitioned;
   }
 
@@ -929,7 +934,7 @@ export function createSqliteStoreService({
     exportLegacyStateProjection,
 
     expireTimedOutOrders(clock = now(), { storeId = null } = {}) {
-      return withTransaction(db, tx => expireTimedOutOrdersOnTx(tx, clock, { storeId }));
+      return runServiceTx(tx => expireTimedOutOrdersOnTx(tx, clock, { storeId }));
     },
 
     // ================= READ VIEWS =================
@@ -1230,9 +1235,9 @@ export function createSqliteStoreService({
         throw new Fault('无权操作订单付款', 403);
       }
 
-      // 2) 权限通过后再清理该订单可能已超时的预占（独立短事务落库 expired，防止后续 409 回滚丢失超时状态）
+      // 2) 权限通过后再清理该订单可能已超时的预占（独立短事务落库 expired 并同步业务写入清单，防止后续 409 回滚丢失超时状态）
       if (preOrder.status === 'pending_payment' && pendingExpired(preApi, clock)) {
-        withTransaction(db, tx => {
+        runServiceTx(tx => {
           expireTimedOutOrdersOnTx(tx, clock, { storeId: preOrder.storeId });
         });
       }

@@ -1682,3 +1682,474 @@ test('PR17 二轮 P1-03 超时订单重放：超 15 分钟重放（无键/同键
   assert.equal((await js.call('/api/procurement', undefined, jsStore)).data.inventory.heldRiceGrams, 0);
   assert.equal((await js.call(`/api/orders/${jCreated.data.id}/pay`, { clientId: 'r2-p103-json-client' })).status, 409);
 });
+
+// ============================================================================
+// PR17 三轮 P1：订单超时变更须同事务登记业务写入并更新恢复保护指纹（manifest 同步）
+// ============================================================================
+
+test('PR17 三轮 P1 独立超时入口（expireTimedOutOrders）：单批次真实落库登记业务写入、同步 manifest，且恢复超时前旧库拒启', async t => {
+  const baseDir = makeTempDir(t, 'xunwei-r3-p1-standalone-');
+  const jsonDir = join(baseDir, 'json-store');
+  const sqliteDir = join(baseDir, 'sqlite-store');
+  const backupDir = join(baseDir, 'backups');
+  mkdirSync(jsonDir, { recursive: true });
+  mkdirSync(sqliteDir, { recursive: true });
+  mkdirSync(backupDir, { recursive: true });
+
+  const jsonFile = join(jsonDir, 'demo.json');
+  const sqliteFile = join(sqliteDir, 'xunwei.sqlite');
+  const backupBeforeTimeout = join(backupDir, 'before-timeout.sqlite');
+  const backupAfterTimeout = join(backupDir, 'after-timeout.sqlite');
+  const jsonManifestPath = deriveStorageStatePath(jsonFile);
+  const sqliteManifestPath = deriveStorageStatePath(sqliteFile);
+
+  const t0 = new Date('2026-12-16T05:00:00Z');
+  const tBeforeExpire = new Date('2026-12-16T05:10:00Z');
+  const tExpire = new Date('2026-12-16T05:16:00Z');
+
+  const removeSqliteSidecars = target => {
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { rmSync(target + suffix, { force: true }); } catch { /* ignore */ }
+    }
+  };
+
+  // 1) 创建两笔待付款订单（count=2），确认未超时前调用清理不变更计数/指纹，并备份超时前旧库
+  let o1Id;
+  let o2Id;
+  let beforeGate;
+  {
+    let clock = t0;
+    const ctx1 = await startServerHttp(t, {
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => clock,
+      env: { DEMO_MODE: '1' },
+    });
+    const r1 = await ctx1.call('/api/orders', {
+      storeId: 'longxu',
+      clientId: 'r3-p1-client-01',
+      requestId: 'r3-p1-req-01',
+      items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+    });
+    const r2 = await ctx1.call('/api/orders', {
+      storeId: 'longxu',
+      clientId: 'r3-p1-client-02',
+      requestId: 'r3-p1-req-02',
+      items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    o1Id = r1.data.id;
+    o2Id = r2.data.id;
+
+    beforeGate = ctx1.server.sqliteService.getRollbackGateStatus();
+    assert.equal(beforeGate.businessWriteCount, 2);
+    assert.equal(beforeGate.lastBusinessWriteAction, 'order.create');
+    assert.ok(beforeGate.lastBusinessWriteId);
+
+    // 未到 15 分钟时清理：无变更，计数与指纹不变
+    clock = tBeforeExpire;
+    const noOp = ctx1.server.sqliteService.expireTimedOutOrders(tBeforeExpire);
+    assert.deepEqual(noOp, []);
+    const stillGate = ctx1.server.sqliteService.getRollbackGateStatus();
+    assert.equal(stillGate.businessWriteCount, 2);
+    assert.equal(stillGate.lastBusinessWriteId, beforeGate.lastBusinessWriteId);
+    assert.equal(stillGate.lastBusinessWriteAt, beforeGate.lastBusinessWriteAt);
+
+    await new Promise(resolveClose => ctx1.server.close(resolveClose));
+    copyFileSync(sqliteFile, backupBeforeTimeout);
+  }
+
+  // 2) 重启后在超时时刻调用独立入口 expireTimedOutOrders()：同批次 2 单过期只计 +1，指纹更新且双清单同步
+  let afterGate;
+  {
+    const ctx2 = await startServerHttp(t, {
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => tExpire,
+      env: { DEMO_MODE: '1' },
+    });
+    const expired = ctx2.server.sqliteService.expireTimedOutOrders(tExpire);
+    assert.equal(expired.length, 2);
+
+    const db = ctx2.server.sqliteService.db;
+    assert.equal(db.get('SELECT status FROM orders WHERE id = ?', [o1Id]).status, 'expired');
+    assert.equal(db.get('SELECT status FROM orders WHERE id = ?', [o2Id]).status, 'expired');
+    assert.equal(
+      db.get("SELECT reserved_qty FROM inventory_balances WHERE store_id = 'longxu' AND ingredient_id = 'rice-pho'").reserved_qty,
+      0
+    );
+    assert.equal(db.get("SELECT COUNT(*) AS cnt FROM audit_logs WHERE action = 'order.expire'").cnt, 2);
+
+    afterGate = ctx2.server.sqliteService.getRollbackGateStatus();
+    assert.equal(afterGate.businessWriteCount, 3, '单批次过期 2 笔订单应登记为 +1 次业务写入');
+    assert.equal(afterGate.lastBusinessWriteAction, 'order.expire');
+    assert.equal(afterGate.lastBusinessWriteAt, tExpire.toISOString());
+    assert.ok(afterGate.lastBusinessWriteId && afterGate.lastBusinessWriteId !== beforeGate.lastBusinessWriteId);
+
+    const jm = readStorageManifest(jsonManifestPath);
+    const sm = readStorageManifest(sqliteManifestPath);
+    for (const [label, m] of [['JSON 清单', jm], ['SQLite 清单', sm]]) {
+      assert.equal(m.cutoverLocked, true, `${label} 应保持 cutoverLocked`);
+      assert.equal(m.businessWriteCount, 3, `${label} 计数应同步为 3`);
+      assert.equal(m.lastBusinessWriteId, afterGate.lastBusinessWriteId, `${label} lastBusinessWriteId 应与库内一致`);
+      assert.equal(m.lastBusinessWriteAt, tExpire.toISOString(), `${label} lastBusinessWriteAt 应与库内一致`);
+      assert.equal(m.lastBusinessWriteAction, 'order.expire', `${label} lastBusinessWriteAction 应为 order.expire`);
+    }
+
+    await new Promise(resolveClose => ctx2.server.close(resolveClose));
+    copyFileSync(sqliteFile, backupAfterTimeout);
+  }
+
+  // 3) 用超时前旧库替换当前库 -> 启动防护必须因计数/指纹回退拒绝启动，且清单不被回退
+  removeSqliteSidecars(sqliteFile);
+  copyFileSync(backupBeforeTimeout, sqliteFile);
+  assert.throws(
+    () => createDemoServer({
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => tExpire,
+      env: { DEMO_MODE: '1' },
+    }),
+    err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_STATE_REGRESSION'
+  );
+  assert.equal(readStorageManifest(jsonManifestPath).businessWriteCount, 3);
+  assert.equal(readStorageManifest(jsonManifestPath).lastBusinessWriteId, afterGate.lastBusinessWriteId);
+  assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 3);
+  assert.equal(readStorageManifest(sqliteManifestPath).lastBusinessWriteId, afterGate.lastBusinessWriteId);
+  assert.equal(existsSync(join(jsonDir, 'server.lock')), false);
+  assert.equal(existsSync(join(sqliteDir, 'server.lock')), false);
+
+  // 4) 恢复超时后的最新库 -> 正常启动且数据与计数一致
+  removeSqliteSidecars(sqliteFile);
+  copyFileSync(backupAfterTimeout, sqliteFile);
+  const recovered = await startServerHttp(t, {
+    db: jsonFile,
+    sqlitePath: sqliteFile,
+    storageBackend: 'sqlite',
+    auditLogPath: null,
+    seed: false,
+    now: () => tExpire,
+    env: { DEMO_MODE: '1' },
+  });
+  assert.equal(recovered.server.sqliteService.getRollbackGateStatus().businessWriteCount, 3);
+  assert.equal(recovered.server.sqliteService.getRollbackGateStatus().lastBusinessWriteId, afterGate.lastBusinessWriteId);
+  await new Promise(resolveClose => recovered.server.close(resolveClose));
+});
+
+test('PR17 三轮 P1 支付前与重放前超时入口同步 manifest、旧库拒启及事务回滚不污染清单', async t => {
+  const removeSqliteSidecars = target => {
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { rmSync(target + suffix, { force: true }); } catch { /* ignore */ }
+    }
+  };
+
+  // ===== 场景 A：支付前超时清理（POST /api/orders/:id/pay 返回 409）同步清单 + 恢复超时前旧库拒启 =====
+  {
+    const dir = makeTempDir(t, 'xunwei-r3-p1-pay-');
+    const jsonFile = join(dir, 'json', 'demo.json');
+    const sqliteFile = join(dir, 'sqlite', 'xunwei.sqlite');
+    const backupBefore = join(dir, 'before-pay-timeout.sqlite');
+    mkdirSync(dirname(jsonFile), { recursive: true });
+    mkdirSync(dirname(sqliteFile), { recursive: true });
+    const jsonManifestPath = deriveStorageStatePath(jsonFile);
+    const sqliteManifestPath = deriveStorageStatePath(sqliteFile);
+
+    const t0 = new Date('2026-12-16T06:00:00Z');
+    const tExpire = new Date('2026-12-16T06:16:00Z');
+    const tAfter = new Date('2026-12-16T06:18:00Z');
+
+    let orderId;
+    let beforeId;
+    {
+      const ctx1 = await startServerHttp(t, {
+        db: jsonFile,
+        sqlitePath: sqliteFile,
+        storageBackend: 'sqlite',
+        auditLogPath: null,
+        seed: false,
+        now: () => t0,
+        env: { DEMO_MODE: '1' },
+      });
+      const created = await ctx1.call('/api/orders', {
+        storeId: 'longxu',
+        clientId: 'r3-pay-client',
+        requestId: 'r3-pay-req-01',
+        items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+      });
+      assert.equal(created.status, 200);
+      orderId = created.data.id;
+      beforeId = ctx1.server.sqliteService.getRollbackGateStatus().lastBusinessWriteId;
+      assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 1);
+      await new Promise(resolveClose => ctx1.server.close(resolveClose));
+      copyFileSync(sqliteFile, backupBefore);
+    }
+
+    let afterExpireId;
+    {
+      let clock = tExpire;
+      const ctx2 = await startServerHttp(t, {
+        db: jsonFile,
+        sqlitePath: sqliteFile,
+        storageBackend: 'sqlite',
+        auditLogPath: null,
+        seed: false,
+        now: () => clock,
+        env: { DEMO_MODE: '1' },
+      });
+
+      const latePay = await ctx2.call(`/api/orders/${orderId}/pay`, { clientId: 'r3-pay-client' });
+      assert.equal(latePay.status, 409);
+
+      const gate = ctx2.server.sqliteService.getRollbackGateStatus();
+      assert.equal(gate.businessWriteCount, 2);
+      assert.equal(gate.lastBusinessWriteAction, 'order.expire');
+      assert.equal(gate.lastBusinessWriteAt, tExpire.toISOString());
+      assert.ok(gate.lastBusinessWriteId && gate.lastBusinessWriteId !== beforeId);
+      afterExpireId = gate.lastBusinessWriteId;
+
+      const jm = readStorageManifest(jsonManifestPath);
+      const sm = readStorageManifest(sqliteManifestPath);
+      assert.equal(jm.businessWriteCount, 2);
+      assert.equal(jm.lastBusinessWriteId, afterExpireId);
+      assert.equal(jm.lastBusinessWriteAt, tExpire.toISOString());
+      assert.equal(jm.lastBusinessWriteAction, 'order.expire');
+      assert.equal(sm.businessWriteCount, 2);
+      assert.equal(sm.lastBusinessWriteId, afterExpireId);
+      assert.equal(sm.lastBusinessWriteAt, tExpire.toISOString());
+      assert.equal(sm.lastBusinessWriteAction, 'order.expire');
+
+      // 对已 expired 订单重复支付：仍返回 409，计数与指纹不变
+      clock = tAfter;
+      const repeatPay = await ctx2.call(`/api/orders/${orderId}/pay`, { clientId: 'r3-pay-client' });
+      assert.equal(repeatPay.status, 409);
+      assert.equal(ctx2.server.sqliteService.getRollbackGateStatus().businessWriteCount, 2);
+      assert.equal(ctx2.server.sqliteService.getRollbackGateStatus().lastBusinessWriteId, afterExpireId);
+      assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 2);
+      assert.equal(readStorageManifest(sqliteManifestPath).lastBusinessWriteId, afterExpireId);
+
+      await new Promise(resolveClose => ctx2.server.close(resolveClose));
+    }
+
+    // 恢复支付超时清理前的旧库 -> 拒绝启动
+    removeSqliteSidecars(sqliteFile);
+    copyFileSync(backupBefore, sqliteFile);
+    assert.throws(
+      () => createDemoServer({
+        db: jsonFile,
+        sqlitePath: sqliteFile,
+        storageBackend: 'sqlite',
+        auditLogPath: null,
+        seed: false,
+        now: () => tAfter,
+        env: { DEMO_MODE: '1' },
+      }),
+      err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_STATE_REGRESSION'
+    );
+    assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 2);
+    assert.equal(readStorageManifest(sqliteManifestPath).lastBusinessWriteId, afterExpireId);
+  }
+
+  // ===== 场景 B：下单重放前超时清理同步 manifest + 事务失败回滚不得更新 manifest =====
+  {
+    const dir = makeTempDir(t, 'xunwei-r3-p1-replay-');
+    const jsonFile = join(dir, 'json', 'demo.json');
+    const sqliteFile = join(dir, 'sqlite', 'xunwei.sqlite');
+    mkdirSync(dirname(jsonFile), { recursive: true });
+    mkdirSync(dirname(sqliteFile), { recursive: true });
+    const jsonManifestPath = deriveStorageStatePath(jsonFile);
+    const sqliteManifestPath = deriveStorageStatePath(sqliteFile);
+
+    const t0 = new Date('2026-12-16T07:00:00Z');
+    const tExpire = new Date('2026-12-16T07:16:00Z');
+    const tAfter = new Date('2026-12-16T07:18:00Z');
+    let clock = t0;
+
+    const ctx = await startServerHttp(t, {
+      db: jsonFile,
+      sqlitePath: sqliteFile,
+      storageBackend: 'sqlite',
+      auditLogPath: null,
+      seed: false,
+      now: () => clock,
+      env: { DEMO_MODE: '1' },
+    });
+    const storeHeaders = await ctx.login('store', 'longxu');
+
+    const payload = {
+      storeId: 'longxu',
+      clientId: 'r3-replay-client',
+      requestId: 'r3-replay-req-01',
+      items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+    };
+    const created = await ctx.call('/api/orders', payload, { 'idempotency-key': 'r3-replay-idem-01' });
+    assert.equal(created.status, 200);
+    assert.equal(created.data.status, 'pending_payment');
+
+    // 先打烊（count=2）
+    const closed = await ctx.call('/api/store/status', { isOpen: false }, storeHeaders);
+    assert.equal(closed.status, 200);
+    const beforeFailGate = ctx.server.sqliteService.getRollbackGateStatus();
+    assert.equal(beforeFailGate.businessWriteCount, 2);
+
+    // 推进至超时后，发起新下单命中 STORE_CLOSED 导致事务整体回滚 -> 库内与清单计数/指纹均不得变更
+    clock = tExpire;
+    const failedNew = await ctx.call('/api/orders', {
+      storeId: 'longxu',
+      clientId: 'r3-replay-other',
+      requestId: 'r3-replay-other-req',
+      items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+    });
+    assert.equal(failedNew.status, 409);
+    assert.equal(failedNew.data.code, 'STORE_CLOSED');
+    assert.equal(
+      ctx.server.sqliteService.db.get('SELECT status FROM orders WHERE id = ?', [created.data.id]).status,
+      'pending_payment',
+      '事务失败回滚后原订单不得落库 expired'
+    );
+    assert.equal(ctx.server.sqliteService.getRollbackGateStatus().businessWriteCount, 2);
+    assert.equal(ctx.server.sqliteService.getRollbackGateStatus().lastBusinessWriteId, beforeFailGate.lastBusinessWriteId);
+    assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 2);
+    assert.equal(readStorageManifest(sqliteManifestPath).lastBusinessWriteId, beforeFailGate.lastBusinessWriteId);
+
+    // 携带原幂等键重放 -> 事务提交超时过期落库并返回 expired，计数 +1 且双清单同步一致
+    const replayed = await ctx.call('/api/orders', payload, { 'idempotency-key': 'r3-replay-idem-01' });
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.data.status, 'expired');
+
+    const afterReplayGate = ctx.server.sqliteService.getRollbackGateStatus();
+    assert.equal(afterReplayGate.businessWriteCount, 3);
+    assert.equal(afterReplayGate.lastBusinessWriteAction, 'order.expire');
+    assert.equal(afterReplayGate.lastBusinessWriteAt, tExpire.toISOString());
+    assert.ok(afterReplayGate.lastBusinessWriteId && afterReplayGate.lastBusinessWriteId !== beforeFailGate.lastBusinessWriteId);
+
+    assert.equal(readStorageManifest(jsonManifestPath).businessWriteCount, 3);
+    assert.equal(readStorageManifest(jsonManifestPath).lastBusinessWriteId, afterReplayGate.lastBusinessWriteId);
+    assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 3);
+    assert.equal(readStorageManifest(sqliteManifestPath).lastBusinessWriteId, afterReplayGate.lastBusinessWriteId);
+
+    // 再次重放已 expired 订单 -> 不重复计数、指纹不变
+    clock = tAfter;
+    const replayedAgain = await ctx.call('/api/orders', payload, { 'idempotency-key': 'r3-replay-idem-01' });
+    assert.equal(replayedAgain.status, 200);
+    assert.equal(replayedAgain.data.status, 'expired');
+    assert.equal(ctx.server.sqliteService.getRollbackGateStatus().businessWriteCount, 3);
+    assert.equal(ctx.server.sqliteService.getRollbackGateStatus().lastBusinessWriteId, afterReplayGate.lastBusinessWriteId);
+    assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 3);
+    assert.equal(readStorageManifest(sqliteManifestPath).lastBusinessWriteId, afterReplayGate.lastBusinessWriteId);
+  }
+});
+
+test('PR17 三轮 P1 无效重复清理不虚增计数与孤立超时预占释放边界校验', async t => {
+  const dir = makeTempDir(t, 'xunwei-r3-p1-noop-');
+  const jsonFile = join(dir, 'json', 'demo.json');
+  const sqliteFile = join(dir, 'sqlite', 'xunwei.sqlite');
+  mkdirSync(dirname(jsonFile), { recursive: true });
+  mkdirSync(dirname(sqliteFile), { recursive: true });
+  const jsonManifestPath = deriveStorageStatePath(jsonFile);
+  const sqliteManifestPath = deriveStorageStatePath(sqliteFile);
+
+  const t0 = new Date('2026-12-16T08:00:00Z');
+  const t1 = new Date('2026-12-16T08:16:00Z');
+  const t2 = new Date('2026-12-16T08:20:00Z');
+  const t3 = new Date('2026-12-16T08:25:00Z');
+  let clock = t0;
+
+  const ctx = await startServerHttp(t, {
+    db: jsonFile,
+    sqlitePath: sqliteFile,
+    storageBackend: 'sqlite',
+    auditLogPath: null,
+    seed: false,
+    now: () => clock,
+    env: { DEMO_MODE: '1' },
+  });
+  const svc = ctx.server.sqliteService;
+
+  // 1) 无任何订单时多次调用超时清理：计数保持 0，cutoverLocked=false，指纹保持 null
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(svc.expireTimedOutOrders(t0), []);
+    const g = svc.getRollbackGateStatus();
+    assert.equal(g.businessWriteCount, 0);
+    assert.equal(g.lastBusinessWriteId, null);
+    assert.equal(g.lastBusinessWriteAt, null);
+    assert.equal(g.lastBusinessWriteAction, null);
+    assert.equal(readStorageManifest(jsonManifestPath).businessWriteCount, 0);
+    assert.equal(readStorageManifest(jsonManifestPath).cutoverLocked, false);
+    assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 0);
+    assert.equal(readStorageManifest(sqliteManifestPath).cutoverLocked, false);
+  }
+
+  // 2) 创建待付款订单并超时清理 1 次 -> count=2；后续反复清理已 expired 订单 -> 计数与指纹恒定
+  const created = await ctx.call('/api/orders', {
+    storeId: 'longxu',
+    clientId: 'r3-noop-client',
+    requestId: 'r3-noop-req-01',
+    items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  });
+  assert.equal(created.status, 200);
+  assert.equal(svc.getRollbackGateStatus().businessWriteCount, 1);
+
+  clock = t1;
+  assert.equal(svc.expireTimedOutOrders(t1).length, 1);
+  const afterFirst = svc.getRollbackGateStatus();
+  assert.equal(afterFirst.businessWriteCount, 2);
+  assert.equal(afterFirst.lastBusinessWriteAction, 'order.expire');
+  assert.equal(afterFirst.lastBusinessWriteAt, t1.toISOString());
+
+  clock = t2;
+  assert.deepEqual(svc.expireTimedOutOrders(t2), []);
+  assert.deepEqual(svc.expireTimedOutOrders(t2, { storeId: 'longxu' }), []);
+  assert.deepEqual(svc.expireTimedOutOrders(t2, { storeId: 'wanxiu' }), []);
+  const afterRepeats = svc.getRollbackGateStatus();
+  assert.equal(afterRepeats.businessWriteCount, 2);
+  assert.equal(afterRepeats.lastBusinessWriteId, afterFirst.lastBusinessWriteId);
+  assert.equal(afterRepeats.lastBusinessWriteAt, afterFirst.lastBusinessWriteAt);
+  assert.equal(readStorageManifest(jsonManifestPath).businessWriteCount, 2);
+  assert.equal(readStorageManifest(jsonManifestPath).lastBusinessWriteId, afterFirst.lastBusinessWriteId);
+  assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 2);
+  assert.equal(readStorageManifest(sqliteManifestPath).lastBusinessWriteId, afterFirst.lastBusinessWriteId);
+
+  // 3) 边界场景：订单已为 expired 但存在残留超时 active 预占 -> 释放预占真实落库后仍登记业务写入并同步清单
+  const db = svc.db;
+  db.run(
+    `UPDATE inventory_reservations
+        SET status = 'active', released_at = NULL, expires_at = ?
+      WHERE order_id = ? AND ingredient_id = 'rice-pho'`,
+    [t2.toISOString(), created.data.id]
+  );
+  db.run(
+    `UPDATE inventory_balances
+        SET reserved_qty = reserved_qty + 200,
+            available_qty = available_qty - 200
+      WHERE store_id = 'longxu' AND ingredient_id = 'rice-pho'`
+  );
+
+  clock = t3;
+  assert.deepEqual(svc.expireTimedOutOrders(t3, { storeId: 'longxu' }), []);
+  const afterOrphanRelease = svc.getRollbackGateStatus();
+  assert.equal(afterOrphanRelease.businessWriteCount, 3);
+  assert.equal(afterOrphanRelease.lastBusinessWriteAction, 'order.expire');
+  assert.equal(afterOrphanRelease.lastBusinessWriteAt, t3.toISOString());
+  assert.notEqual(afterOrphanRelease.lastBusinessWriteId, afterFirst.lastBusinessWriteId);
+  assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 3);
+  assert.equal(readStorageManifest(sqliteManifestPath).lastBusinessWriteId, afterOrphanRelease.lastBusinessWriteId);
+  assert.equal(
+    db.get("SELECT reserved_qty FROM inventory_balances WHERE store_id = 'longxu' AND ingredient_id = 'rice-pho'").reserved_qty,
+    0
+  );
+
+  // 释放完孤立预占后再次重复清理 -> 计数与指纹不再变化
+  assert.deepEqual(svc.expireTimedOutOrders(t3, { storeId: 'longxu' }), []);
+  assert.equal(svc.getRollbackGateStatus().businessWriteCount, 3);
+  assert.equal(svc.getRollbackGateStatus().lastBusinessWriteId, afterOrphanRelease.lastBusinessWriteId);
+});
