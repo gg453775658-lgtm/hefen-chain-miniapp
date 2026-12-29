@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { retryOnSqliteBusy } from './connection.mjs';
 import {
   TransactionRollbackError,
   findForbiddenTransactionControlStatement,
@@ -12,6 +13,7 @@ export const DEFAULT_MIGRATIONS_DIR = resolve(
   dirname(fileURLToPath(import.meta.url)),
   'migrations'
 );
+export const DEFAULT_MIGRATION_LOCK_TIMEOUT_MS = 10000;
 
 const MIGRATION_FILE_RE = /^(\d{3})_([a-z0-9_]+)\.sql$/;
 
@@ -145,10 +147,36 @@ export function loadMigrationFiles(migrationsDir = DEFAULT_MIGRATIONS_DIR, optio
   return files;
 }
 
+function resolveMigrationLockTimeoutMs(db, explicitTimeoutMs) {
+  if (explicitTimeoutMs !== undefined && explicitTimeoutMs !== null) {
+    return Math.max(0, Number(explicitTimeoutMs) || 0);
+  }
+  const dbBusyTimeout = Number(db?.pragmas?.busyTimeoutMs);
+  if (Number.isFinite(dbBusyTimeout) && dbBusyTimeout > 0) {
+    return Math.max(dbBusyTimeout, DEFAULT_MIGRATION_LOCK_TIMEOUT_MS);
+  }
+  return 0;
+}
+
+function hasSchemaMigrationsTable(db) {
+  const rows = db.all(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+  );
+  return Array.isArray(rows) && rows.length > 0;
+}
+
 export function listAppliedMigrations(db) {
-  ensureSchemaMigrationsTable(db);
-  return db.all(
-    'SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
+  const lockTimeoutMs = resolveMigrationLockTimeoutMs(db);
+  return retryOnSqliteBusy(
+    () => {
+      if (!hasSchemaMigrationsTable(db)) {
+        ensureSchemaMigrationsTable(db);
+      }
+      return db.all(
+        'SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
+      );
+    },
+    { maxWaitMs: lockTimeoutMs }
   );
 }
 
@@ -209,7 +237,9 @@ export function runMigrations(db, options = {}) {
   const {
     migrationsDir = DEFAULT_MIGRATIONS_DIR,
     now = () => new Date(),
+    lockTimeoutMs: explicitLockTimeoutMs,
   } = options;
+  const lockTimeoutMs = resolveMigrationLockTimeoutMs(db, explicitLockTimeoutMs);
 
   // 先在磁盘侧校验非空、命名规范、无事务控制语句、版本号严格连续
   // 注意：若存在“已执行迁移文件缺失”场景，需先读取已应用记录再与磁盘核对，
@@ -220,11 +250,13 @@ export function runMigrations(db, options = {}) {
   } catch (loadErr) {
     if (loadErr instanceof MigrationError && (loadErr.code === 'ERR_MIGRATION_VERSION_GAP' || loadErr.code === 'ERR_MIGRATIONS_DIR_EMPTY')) {
       // 检查是否是因为已应用的历史迁移文件被删除导致的缺号/空目录
-      const appliedSnapshot = db.all(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
-      ).length > 0
-        ? db.all('SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC')
-        : [];
+      const appliedSnapshot = retryOnSqliteBusy(
+        () =>
+          hasSchemaMigrationsTable(db)
+            ? db.all('SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC')
+            : [],
+        { maxWaitMs: lockTimeoutMs }
+      );
       if (appliedSnapshot.length > 0) {
         const dir = resolve(migrationsDir);
         const existingFiles = new Set(
@@ -248,20 +280,24 @@ export function runMigrations(db, options = {}) {
 
   const diskByVersion = new Map(diskMigrations.map(m => [m.version, m]));
 
-  // 在写锁内初始化元数据表并核对已应用记录
-  const initialAppliedByVersion = withTransaction(db, tx => {
-    ensureSchemaMigrationsTable(tx);
-    const rows = tx.all(
-      'SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
-    );
-    return validateAppliedConsistency(diskMigrations, diskByVersion, rows);
-  });
+  // 在写锁内初始化元数据表并核对已应用记录（BEGIN IMMEDIATE 前遇忙锁自动退避重试）
+  let knownAppliedByVersion = withTransaction(
+    db,
+    tx => {
+      ensureSchemaMigrationsTable(tx);
+      const rows = tx.all(
+        'SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
+      );
+      return validateAppliedConsistency(diskMigrations, diskByVersion, rows);
+    },
+    { busyRetryTimeoutMs: lockTimeoutMs }
+  );
 
   const newlyApplied = [];
   const skipped = [];
 
   for (const migration of diskMigrations) {
-    const alreadyKnown = initialAppliedByVersion.get(migration.version);
+    const alreadyKnown = knownAppliedByVersion.get(migration.version);
     if (alreadyKnown) {
       skipped.push({
         version: alreadyKnown.version,
@@ -277,45 +313,57 @@ export function runMigrations(db, options = {}) {
     try {
       // 逐个在 BEGIN IMMEDIATE 写锁内重查 schema_migrations（防多进程并发过期快照），
       // 并将迁移 SQL 与 schema_migrations 记录在同一事务中原子提交。
-      outcome = withTransaction(db, tx => {
-        ensureSchemaMigrationsTable(tx);
-        const currentAppliedRows = tx.all(
-          'SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
-        );
-        const currentAppliedByVersion = validateAppliedConsistency(
-          diskMigrations,
-          diskByVersion,
-          currentAppliedRows
-        );
+      outcome = withTransaction(
+        db,
+        tx => {
+          ensureSchemaMigrationsTable(tx);
+          const currentAppliedRows = tx.all(
+            'SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
+          );
+          const currentAppliedByVersion = validateAppliedConsistency(
+            diskMigrations,
+            diskByVersion,
+            currentAppliedRows
+          );
 
-        const existingInLock = currentAppliedByVersion.get(migration.version);
-        if (existingInLock) {
-          return {
-            status: 'skipped',
-            record: {
-              version: existingInLock.version,
-              filename: existingInLock.filename,
-              checksum: existingInLock.checksum,
-              appliedAt: existingInLock.applied_at,
-            },
-          };
-        }
+          const existingInLock = currentAppliedByVersion.get(migration.version);
+          if (existingInLock) {
+            return {
+              status: 'skipped',
+              record: {
+                version: existingInLock.version,
+                filename: existingInLock.filename,
+                checksum: existingInLock.checksum,
+                appliedAt: existingInLock.applied_at,
+              },
+              appliedByVersion: currentAppliedByVersion,
+            };
+          }
 
-        tx.exec(migration.sql);
-        tx.run(
-          'INSERT INTO schema_migrations (version, filename, checksum, applied_at) VALUES (?, ?, ?, ?)',
-          [migration.version, migration.filename, migration.checksum, appliedAt]
-        );
-        return {
-          status: 'applied',
-          record: {
+          tx.exec(migration.sql);
+          tx.run(
+            'INSERT INTO schema_migrations (version, filename, checksum, applied_at) VALUES (?, ?, ?, ?)',
+            [migration.version, migration.filename, migration.checksum, appliedAt]
+          );
+          currentAppliedByVersion.set(migration.version, {
             version: migration.version,
             filename: migration.filename,
             checksum: migration.checksum,
-            appliedAt,
-          },
-        };
-      });
+            applied_at: appliedAt,
+          });
+          return {
+            status: 'applied',
+            record: {
+              version: migration.version,
+              filename: migration.filename,
+              checksum: migration.checksum,
+              appliedAt,
+            },
+            appliedByVersion: currentAppliedByVersion,
+          };
+        },
+        { busyRetryTimeoutMs: lockTimeoutMs }
+      );
     } catch (err) {
       if (err instanceof MigrationError) {
         throw err;
@@ -346,6 +394,10 @@ export function runMigrations(db, options = {}) {
       );
     }
 
+    if (outcome.appliedByVersion) {
+      knownAppliedByVersion = outcome.appliedByVersion;
+    }
+
     if (outcome.status === 'skipped') {
       skipped.push(outcome.record);
     } else {
@@ -353,7 +405,13 @@ export function runMigrations(db, options = {}) {
     }
   }
 
-  const finalRows = listAppliedMigrations(db);
+  const finalRows = retryOnSqliteBusy(
+    () =>
+      db.all(
+        'SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
+      ),
+    { maxWaitMs: lockTimeoutMs }
+  );
   const currentVersion = finalRows.length > 0 ? finalRows[finalRows.length - 1].version : 0;
 
   return {
@@ -372,7 +430,15 @@ export function runMigrations(db, options = {}) {
 
 export function getMigrationStatus(db, options = {}) {
   const { migrationsDir = DEFAULT_MIGRATIONS_DIR } = options;
-  ensureSchemaMigrationsTable(db);
+  const lockTimeoutMs = resolveMigrationLockTimeoutMs(db);
+  retryOnSqliteBusy(
+    () => {
+      if (!hasSchemaMigrationsTable(db)) {
+        ensureSchemaMigrationsTable(db);
+      }
+    },
+    { maxWaitMs: lockTimeoutMs }
+  );
   const diskMigrations = loadMigrationFiles(migrationsDir);
   const appliedRows = listAppliedMigrations(db);
   const appliedVersions = new Set(appliedRows.map(r => r.version));

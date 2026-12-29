@@ -174,6 +174,7 @@ export function createOrder(state,body,now=new Date(),catalog=defaultCatalog){
   }
   const items=orderItems(body.items,catalog), noteText=shortText(note,120);
   const totalFen=safeSum(items.map(i=>i.totalFen),'订单总金额');
+  requireThat(totalFen>0,'本阶段不支持零金额订单，订单总金额必须大于 0 分',400,'ZERO_AMOUNT_NOT_ALLOWED');
   requireThat(totalFen<=MAX_ORDER_TOTAL_FEN,'订单总金额超出安全上限',400);
   const existing=state.orders.find(o=>o.clientId===clientId && o.requestId===requestId);
   if(existing) {
@@ -238,6 +239,7 @@ export function createProcurement(state,storeId,body,now=new Date(),catalog=defa
     return {productId,name:p.name,unit:p.unit,qty:quantity,unitFen,totalFen};
   });
   const totalFen=safeSum(items.map(i=>i.totalFen),'采购单总金额');
+  requireThat(totalFen>0,'本阶段不支持零金额采购单，采购单总金额必须大于 0 分',400,'ZERO_AMOUNT_NOT_ALLOWED');
   requireThat(totalFen<=MAX_ORDER_TOTAL_FEN,'采购单总金额超出安全上限',400);
   const existing=state.procurement.find(o=>o.storeId===storeId && o.requestId===body.requestId);
   if(existing) {
@@ -346,14 +348,19 @@ export function seedState(now=new Date(),catalog=defaultCatalog){
   const seedAt=new Date(yesterday+'T04:00:00Z');
   for(const [i,store] of catalog.stores.entries()){
     const preferredProductId=i?'tomato-pho':'beef-pho';
-    const product=catalog.products.find(p=>p.id===preferredProductId) || catalog.products[i%catalog.products.length];
-    const size=product.sizes.find(s=>s.id==='regular') || product.sizes[0];
-    const toppingIds=product.toppings.some(t=>t.id==='egg')?['egg']:[];
-    const order=createOrder(state,{storeId:store.id,clientId:'demo-seed-'+store.id,requestId:'demo-seed-order-'+store.id,items:[{productId:product.id,sizeId:size.id,toppingIds,qty:i?3:2}]},seedAt,catalog);
-    payOrder(state,order,seedAt); order.status='completed';
+    const positiveProduct=p=>p.priceFen>0 || (p.sizes||[]).some(s=>s.priceFen>0);
+    const product=catalog.products.find(p=>p.id===preferredProductId && positiveProduct(p)) || catalog.products.find(positiveProduct) || null;
+    if(product){
+      const size=product.sizes.find(s=>s.id==='regular' && (product.priceFen+s.priceFen)>0) || product.sizes.find(s=>(product.priceFen+s.priceFen)>0) || product.sizes[0];
+      const toppingIds=product.toppings.some(t=>t.id==='egg')?['egg']:[];
+      const order=createOrder(state,{storeId:store.id,clientId:'demo-seed-'+store.id,requestId:'demo-seed-order-'+store.id,items:[{productId:product.id,sizeId:size.id,toppingIds,qty:i?3:2}]},seedAt,catalog);
+      payOrder(state,order,seedAt); order.status='completed';
+    }
     if(i===0){
-      const supply=catalog.supplies.find(s=>s.id==='rice-pho') || catalog.supplies[0];
-      createProcurement(state,store.id,{requestId:'demo-seed-procurement',items:[{productId:supply.id,qty:Math.max(2,supply.minimum)}]},seedAt,catalog);
+      const supply=catalog.supplies.find(s=>s.id==='rice-pho' && s.priceFen>0) || catalog.supplies.find(s=>s.priceFen>0) || null;
+      if(supply){
+        createProcurement(state,store.id,{requestId:'demo-seed-procurement',items:[{productId:supply.id,qty:Math.max(2,supply.minimum)}]},seedAt,catalog);
+      }
     }
   }
   return state;

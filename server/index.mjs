@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCatalog } from './catalog.mjs';
@@ -18,11 +19,26 @@ import {
 import {
   visibleCatalog, inventoryView, hqLowStockSummary,
   reserveRetail, consumeRetail, restoreRetail, canRestoreRetailOnRefund,
-  migrateLegacyHolds, pendingExpired, acceptProcurementStock,
+  migrateLegacyHolds, pendingExpired, expireTimedOutOrders, acceptProcurementStock,
 } from './inventory.mjs';
 import { buildReportsView, exportReportCsv } from './reports.mjs';
 import { createAuth } from './auth.mjs';
 import { createAuditLogger, maskIdentifier } from './audit.mjs';
+import {
+  openDatabase,
+  resolveDatabasePath,
+  IdempotencyConflictError,
+  createSqliteStoreService,
+  STORAGE_BACKENDS,
+  StorageConfigError,
+  deriveStorageStatePath,
+  readStorageManifest,
+  writeStorageManifest,
+  resolveStorageBackend,
+  inspectRollbackGate,
+  assertJsonRollbackAllowed,
+  compareJsonAndSqlite,
+} from './db/index.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const defaultDb = resolve(root, '.data/demo.json');
@@ -77,6 +93,16 @@ async function requestBody(req) {
   catch { throw new Fault('请求 JSON 无效', 400); }
   requireThat(data !== null && typeof data === 'object' && !Array.isArray(data), '请求必须是 JSON 对象'); return data;
 }
+function extractIdempotencyKey(req, body) {
+  const headerVal = req.headers['idempotency-key'];
+  if (typeof headerVal === 'string' && headerVal.trim().length > 0) {
+    return headerVal.trim();
+  }
+  if (body && typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim().length > 0) {
+    return body.idempotencyKey.trim();
+  }
+  return null;
+}
 // 总部当前明确为全门店管理员（区域分级授权留待 v0.6 RBAC）；门店严格限定归属本店。
 function canOperate(who, storeId) {
   if (who.role === 'store') return who.storeId === storeId;
@@ -93,7 +119,19 @@ function publicLogistics(order) {
   };
 }
 
-export function createDemoServer({ db = defaultDb, now = () => new Date(), env = process.env, storeAccounts, catalogPath, catalog, auditLogPath, lockPath } = {}) {
+export function createDemoServer({
+  db = defaultDb,
+  now = () => new Date(),
+  env = process.env,
+  storeAccounts,
+  catalogPath,
+  catalog,
+  auditLogPath,
+  lockPath,
+  storageBackend,
+  sqlitePath,
+  seed = true,
+} = {}) {
   if (lockPath !== undefined) {
     throw new Error('禁止自定义服务锁路径（lockPath），服务锁路径固定由数据文件路径推导');
   }
@@ -104,54 +142,512 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
     throw new Error('数据文件路径 db 无效');
   }
 
+  const resolvedBackend = resolveStorageBackend(storageBackend, env);
   const resolvedDbPath = typeof db === 'string' ? resolve(db) : null;
-  const resolvedLockPath = resolvedDbPath ? deriveServerLockPath(resolvedDbPath) : null;
 
-  // 服务启动先独占获取数据目录锁，再加载数据与监听，杜绝双实例同库或恢复期并发启动。
-  let lockHandle = null;
-  if (resolvedLockPath) {
-    lockHandle = acquireExclusiveLock(resolvedLockPath, {
+  let configuredSqlitePath = null;
+  if (sqlitePath !== undefined && sqlitePath !== null && String(sqlitePath).trim() !== '') {
+    const trimmed = String(sqlitePath).trim();
+    configuredSqlitePath = trimmed === ':memory:' ? ':memory:' : resolve(trimmed);
+  } else if ((env?.XUNWEI_DB_PATH && env.XUNWEI_DB_PATH.trim()) || (env?.SQLITE_DB_PATH && env.SQLITE_DB_PATH.trim())) {
+    configuredSqlitePath = resolveDatabasePath(undefined, env);
+  }
+
+  if (resolvedBackend === STORAGE_BACKENDS.JSON && configuredSqlitePath === ':memory:') {
+    throw new StorageConfigError(
+      'JSON 模式下禁止配置 sqlitePath=:memory:（存储配置不一致），默认拒绝启动',
+      { backend: resolvedBackend, sqlitePath: configuredSqlitePath }
+    );
+  }
+
+  let resolvedSqlitePath = resolvedBackend === STORAGE_BACKENDS.SQLITE
+    ? (configuredSqlitePath ?? (resolvedDbPath === null ? ':memory:' : resolve(dirname(resolvedDbPath), 'xunwei.sqlite')))
+    : configuredSqlitePath;
+
+  // 统一业务排他锁：先按锁路径字典序独占获取所有涉及目录的 server.lock，
+  // 取锁后再读取持久化切流状态清单并校验配置一致性与回滚闸门（彻底消除锁前竞态窗口）。
+  const lockHandles = new Map();
+  let sqliteDb = null;
+  let sqliteService = null;
+
+  function cleanupResources() {
+    process.off('exit', cleanupResources);
+    if (sqliteDb) {
+      try { sqliteDb.close(); } catch { /* ignore */ }
+      sqliteDb = null;
+    }
+    for (const handle of [...lockHandles.values()].reverse()) {
+      handle.release();
+    }
+    lockHandles.clear();
+  }
+
+  function acquireDirLock(targetFilePath) {
+    if (!targetFilePath || targetFilePath === ':memory:') return null;
+    const lockFilePath = deriveServerLockPath(targetFilePath);
+    if (lockHandles.has(lockFilePath)) return lockHandles.get(lockFilePath);
+    const handle = acquireExclusiveLock(lockFilePath, {
       owner: 'server',
-      meta: { dbPath: resolvedDbPath },
+      meta: { dbPath: targetFilePath, backend: resolvedBackend },
       now,
       timeoutMs: 0,
       onConflictMessage: existing => (
         existing.owner === 'restore'
-          ? `检测到数据恢复任务正在执行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝启动服务，请等待恢复完成后再启动！`
-          : `检测到同一数据文件已有存活服务实例在运行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝重复启动！`
+          ? `检测到数据恢复任务正在执行（锁文件 ${lockFilePath}，PID=${existing.pid}），拒绝启动服务，请等待恢复完成后再启动！`
+          : `检测到同一数据文件已有存活服务实例在运行（锁文件 ${lockFilePath}，PID=${existing.pid}），拒绝重复启动！`
       ),
     });
+    lockHandles.set(lockFilePath, handle);
+    return handle;
   }
 
-  function releaseServerLock() {
-    process.off('exit', releaseServerLock);
-    if (lockHandle) {
-      lockHandle.release();
+  const initialLockTargets = new Map();
+  if (resolvedDbPath) {
+    initialLockTargets.set(deriveServerLockPath(resolvedDbPath), resolvedDbPath);
+  }
+  if (resolvedSqlitePath && resolvedSqlitePath !== ':memory:') {
+    const sqLock = deriveServerLockPath(resolvedSqlitePath);
+    if (!initialLockTargets.has(sqLock)) {
+      initialLockTargets.set(sqLock, resolvedSqlitePath);
     }
   }
-  if (lockHandle) {
-    process.on('exit', releaseServerLock);
+  try {
+    for (const lockFilePath of [...initialLockTargets.keys()].sort()) {
+      acquireDirLock(initialLockTargets.get(lockFilePath));
+    }
+  } catch (err) {
+    cleanupResources();
+    throw err;
+  }
+
+  if (lockHandles.size > 0) {
+    process.on('exit', cleanupResources);
   }
 
   let activeCatalog;
   let stores;
   let products;
-  let state;
+  let state = null;
   let auth;
   let audit;
+  let storageId = null;
+  let manifestTargets = [];
+  let storageManifestState = null;
+
+  function persistStorageManifest(patch = {}) {
+    if (manifestTargets.length === 0 || !storageManifestState) return;
+    const nextWriteCount = Number.isSafeInteger(patch.businessWriteCount)
+      ? Math.max(storageManifestState.businessWriteCount, patch.businessWriteCount)
+      : storageManifestState.businessWriteCount;
+    storageManifestState = {
+      ...storageManifestState,
+      ...patch,
+      businessWriteCount: nextWriteCount,
+      cutoverLocked: Boolean(storageManifestState.cutoverLocked || patch.cutoverLocked || nextWriteCount > 0),
+      updatedAt: patch.updatedAt || now().toISOString(),
+    };
+    for (const target of manifestTargets) {
+      writeStorageManifest(target, storageManifestState);
+    }
+  }
+
   try {
+    // 1) 在持有统一排他锁的前提下，读取 JSON/SQLite 目录的持久化存储身份与切流状态清单
+    const dbManifestPath = resolvedDbPath ? deriveStorageStatePath(resolvedDbPath) : null;
+    const dbManifest = dbManifestPath ? readStorageManifest(dbManifestPath) : null;
+    if (dbManifest?.sqlitePath) {
+      acquireDirLock(dbManifest.sqlitePath);
+    }
+
+    const sqliteManifestPath = resolvedSqlitePath && resolvedSqlitePath !== ':memory:'
+      ? deriveStorageStatePath(resolvedSqlitePath)
+      : null;
+    const sqliteManifest = sqliteManifestPath && sqliteManifestPath !== dbManifestPath
+      ? readStorageManifest(sqliteManifestPath)
+      : null;
+    if (sqliteManifest?.jsonPath) {
+      acquireDirLock(sqliteManifest.jsonPath);
+    }
+    if (sqliteManifest?.sqlitePath) {
+      acquireDirLock(sqliteManifest.sqlitePath);
+    }
+
+    const boundSqliteManifestPath = dbManifest?.sqlitePath
+      ? deriveStorageStatePath(dbManifest.sqlitePath)
+      : null;
+    const boundSqliteManifest = boundSqliteManifestPath &&
+      boundSqliteManifestPath !== dbManifestPath &&
+      boundSqliteManifestPath !== sqliteManifestPath
+      ? readStorageManifest(boundSqliteManifestPath)
+      : null;
+
+    // 2) 配置一致性校验（任何路径/存储身份不一致一律默认拒绝，防止异路径绕过回滚闸门或脑裂）
+    if (dbManifest) {
+      if (dbManifest.jsonPath !== null && resolvedDbPath !== dbManifest.jsonPath) {
+        throw new StorageConfigError(
+          `数据目录已绑定 JSON 路径 ${dbManifest.jsonPath}，与当前配置 ${resolvedDbPath ?? '<none>'} 不一致，默认拒绝启动`,
+          { expectedJsonPath: dbManifest.jsonPath, actualJsonPath: resolvedDbPath, storageId: dbManifest.storageId }
+        );
+      }
+      if (dbManifest.sqlitePath !== null) {
+        if (resolvedBackend === STORAGE_BACKENDS.SQLITE && resolvedSqlitePath !== dbManifest.sqlitePath) {
+          throw new StorageConfigError(
+            `数据目录已绑定 SQLite 路径 ${dbManifest.sqlitePath}，与当前配置 ${resolvedSqlitePath ?? '<none>'} 不一致，默认拒绝启动`,
+            { expectedSqlitePath: dbManifest.sqlitePath, actualSqlitePath: resolvedSqlitePath, storageId: dbManifest.storageId }
+          );
+        }
+        if (resolvedBackend === STORAGE_BACKENDS.JSON && configuredSqlitePath && configuredSqlitePath !== dbManifest.sqlitePath) {
+          throw new StorageConfigError(
+            `数据目录已绑定 SQLite 路径 ${dbManifest.sqlitePath}，与当前配置 ${configuredSqlitePath} 不一致，默认拒绝启动`,
+            { expectedSqlitePath: dbManifest.sqlitePath, actualSqlitePath: configuredSqlitePath, storageId: dbManifest.storageId }
+          );
+        }
+      }
+    }
+
+    if (sqliteManifest) {
+      if (sqliteManifest.sqlitePath !== null && resolvedSqlitePath && resolvedSqlitePath !== ':memory:' && sqliteManifest.sqlitePath !== resolvedSqlitePath) {
+        throw new StorageConfigError(
+          `SQLite 目录已绑定数据库路径 ${sqliteManifest.sqlitePath}，与当前配置 ${resolvedSqlitePath} 不一致，默认拒绝启动`,
+          { expectedSqlitePath: sqliteManifest.sqlitePath, actualSqlitePath: resolvedSqlitePath, storageId: sqliteManifest.storageId }
+        );
+      }
+      if (sqliteManifest.jsonPath !== null && resolvedDbPath !== sqliteManifest.jsonPath) {
+        throw new StorageConfigError(
+          `SQLite 目录已绑定 JSON 数据路径 ${sqliteManifest.jsonPath}，与当前配置 ${resolvedDbPath ?? '<none>'} 不一致，默认拒绝启动`,
+          { expectedJsonPath: sqliteManifest.jsonPath, actualJsonPath: resolvedDbPath, storageId: sqliteManifest.storageId }
+        );
+      }
+      if (dbManifest && dbManifest.storageId !== sqliteManifest.storageId) {
+        throw new StorageConfigError(
+          `JSON 目录与 SQLite 目录存储身份 storageId 不一致（${dbManifest.storageId} !== ${sqliteManifest.storageId}），默认拒绝启动`,
+          { jsonStorageId: dbManifest.storageId, sqliteStorageId: sqliteManifest.storageId }
+        );
+      }
+    }
+
+    if (boundSqliteManifest && dbManifest && boundSqliteManifest.storageId !== dbManifest.storageId) {
+      throw new StorageConfigError(
+        `数据目录与已绑定 SQLite 目录的 storageId 不一致（${dbManifest.storageId} !== ${boundSqliteManifest.storageId}），默认拒绝启动`,
+        { jsonStorageId: dbManifest.storageId, sqliteStorageId: boundSqliteManifest.storageId }
+      );
+    }
+
+    // JSON 模式下自动关联清单绑定的 SQLite 路径或同目录默认 xunwei.sqlite，并防止通过异路径空库绕过同目录已写入库
+    const siblingSqlite = resolvedDbPath ? resolve(dirname(resolvedDbPath), 'xunwei.sqlite') : null;
+    if (resolvedBackend === STORAGE_BACKENDS.JSON) {
+      if (!resolvedSqlitePath && dbManifest?.sqlitePath) {
+        resolvedSqlitePath = dbManifest.sqlitePath;
+      } else if (!resolvedSqlitePath && siblingSqlite && existsSync(siblingSqlite)) {
+        resolvedSqlitePath = siblingSqlite;
+      }
+    }
+
+    if (siblingSqlite && resolvedSqlitePath && resolvedSqlitePath !== ':memory:' && siblingSqlite !== resolvedSqlitePath && existsSync(siblingSqlite)) {
+      const siblingGate = inspectRollbackGate(siblingSqlite);
+      const knownStorageId = dbManifest?.storageId || sqliteManifest?.storageId || null;
+      if (
+        siblingGate.locked ||
+        (siblingGate.boundJsonPath && siblingGate.boundJsonPath === resolvedDbPath) ||
+        (knownStorageId && siblingGate.storageId && siblingGate.storageId !== knownStorageId)
+      ) {
+        throw new StorageConfigError(
+          `同目录已存在关联或已写入的 SQLite 数据库 ${siblingSqlite}，与当前配置路径 ${resolvedSqlitePath} 不一致，默认拒绝启动`,
+          { siblingSqlitePath: siblingSqlite, configuredSqlitePath: resolvedSqlitePath }
+        );
+      }
+    }
+
+    // 3) 检查目标 SQLite 元数据与清单一致性
+    const sqliteGate = resolvedSqlitePath && resolvedSqlitePath !== ':memory:'
+      ? inspectRollbackGate(resolvedSqlitePath)
+      : null;
+
+    if (sqliteGate && sqliteGate.exists) {
+      const dbStorageId = sqliteGate.sqliteStorageId ?? sqliteGate.storageId;
+      if (dbStorageId) {
+        if (dbManifest && dbManifest.storageId !== dbStorageId) {
+          throw new StorageConfigError(
+            `SQLite 数据库存储身份 storageId（${dbStorageId}）与 JSON 目录状态（${dbManifest.storageId}）不一致，默认拒绝启动`,
+            { dbStorageId, manifestStorageId: dbManifest.storageId }
+          );
+        }
+        if (sqliteManifest && sqliteManifest.storageId !== dbStorageId) {
+          throw new StorageConfigError(
+            `SQLite 数据库存储身份 storageId（${dbStorageId}）与目录状态（${sqliteManifest.storageId}）不一致，默认拒绝启动`,
+            { dbStorageId, manifestStorageId: sqliteManifest.storageId }
+          );
+        }
+      }
+      if (sqliteGate.boundJsonPath !== null && resolvedDbPath !== sqliteGate.boundJsonPath) {
+        throw new StorageConfigError(
+          `SQLite 数据库已绑定 JSON 数据路径 ${sqliteGate.boundJsonPath}，与当前配置 ${resolvedDbPath ?? '<none>'} 不一致，默认拒绝启动`,
+          { expectedJsonPath: sqliteGate.boundJsonPath, actualJsonPath: resolvedDbPath }
+        );
+      }
+      if (sqliteGate.boundSqlitePath !== null && resolvedSqlitePath !== sqliteGate.boundSqlitePath) {
+        throw new StorageConfigError(
+          `SQLite 数据库已绑定路径 ${sqliteGate.boundSqlitePath}，与当前路径 ${resolvedSqlitePath} 不一致，默认拒绝启动`,
+          { expectedSqlitePath: sqliteGate.boundSqlitePath, actualSqlitePath: resolvedSqlitePath }
+        );
+      }
+    }
+
+    const manifests = [dbManifest, sqliteManifest, boundSqliteManifest].filter(Boolean);
+    const manifestStorageId = manifests[0]?.storageId || null;
+    const manifestBusinessWriteCount = manifests.reduce((max, m) => Math.max(max, m.businessWriteCount || 0), 0);
+    const manifestCutoverLocked = manifests.some(m => m.cutoverLocked) || manifestBusinessWriteCount > 0;
+    const manifestSchemaVersion = manifests.reduce((max, m) => Math.max(max, m.schemaVersion || 0), 0);
+    const authoritativeManifest = [...manifests]
+      .filter(m => (m.businessWriteCount || 0) > 0 || m.cutoverLocked)
+      .sort((a, b) => (b.businessWriteCount - a.businessWriteCount) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] || null;
+
+    // 3.5) 已切流 SQLite 数据库完整性防护：文件缺失、空库替换或旧版本恢复一律拒绝正常启动，严禁自动初始化空库或清零业务写入计数
+    if (resolvedBackend === STORAGE_BACKENDS.SQLITE && resolvedSqlitePath && resolvedSqlitePath !== ':memory:') {
+      if (manifestCutoverLocked) {
+        if (!sqliteGate || !sqliteGate.exists) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库文件缺失（期望路径：${resolvedSqlitePath}，已记录业务写入 ${manifestBusinessWriteCount} 次，storageId=${manifestStorageId}），拒绝启动并禁止自动初始化空库；请先从完整备份恢复数据库`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedBusinessWriteCount: manifestBusinessWriteCount,
+            },
+            'ERR_SQLITE_DB_MISSING'
+          );
+        }
+        if (sqliteGate.emptyFile || !sqliteGate.hasOrgTable || !sqliteGate.hasOrgRow) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库被替换为空文件或未初始化空库（路径：${resolvedSqlitePath}，已记录业务写入 ${manifestBusinessWriteCount} 次，storageId=${manifestStorageId}），拒绝启动并禁止自动初始化空库`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedBusinessWriteCount: manifestBusinessWriteCount,
+              emptyFile: Boolean(sqliteGate.emptyFile),
+              hasOrgTable: Boolean(sqliteGate.hasOrgTable),
+              hasOrgRow: Boolean(sqliteGate.hasOrgRow),
+            },
+            'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
+          );
+        }
+        if (!sqliteGate.sqliteStorageId || (manifestStorageId && sqliteGate.sqliteStorageId !== manifestStorageId)) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库存储身份缺失或不匹配（期望：${manifestStorageId || '<none>'}，实际：${sqliteGate.sqliteStorageId || '<none>'}），疑似空库或异库替换，拒绝启动`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              expectedStorageId: manifestStorageId,
+              actualStorageId: sqliteGate.sqliteStorageId,
+            },
+            'ERR_STORAGE_CONFIG_MISMATCH'
+          );
+        }
+        if (
+          (authoritativeManifest?.jsonPath && sqliteGate.boundJsonPath !== authoritativeManifest.jsonPath) ||
+          (authoritativeManifest?.sqlitePath && sqliteGate.boundSqlitePath !== authoritativeManifest.sqlitePath)
+        ) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库内部绑定路径缺失或不匹配，疑似空库替换，拒绝启动`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              expectedJsonPath: authoritativeManifest?.jsonPath ?? null,
+              actualJsonPath: sqliteGate.boundJsonPath,
+              expectedSqlitePath: authoritativeManifest?.sqlitePath ?? null,
+              actualSqlitePath: sqliteGate.boundSqlitePath,
+            },
+            'ERR_STORAGE_CONFIG_MISMATCH'
+          );
+        }
+        if (sqliteGate.sqliteBusinessWriteCount === 0 || sqliteGate.sqliteBusinessWriteCount < manifestBusinessWriteCount) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库业务写入计数异常回退（期望 >= ${manifestBusinessWriteCount}，数据库实际：${sqliteGate.sqliteBusinessWriteCount}，疑似空库替换或旧版本恢复），拒绝启动并保留原切流计数`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedBusinessWriteCount: manifestBusinessWriteCount,
+              actualBusinessWriteCount: sqliteGate.sqliteBusinessWriteCount,
+            },
+            'ERR_SQLITE_STATE_REGRESSION'
+          );
+        }
+        if (sqliteGate.sqliteBusinessWriteCount === manifestBusinessWriteCount && manifestBusinessWriteCount > 0) {
+          const idMismatch = Boolean(
+            authoritativeManifest?.lastBusinessWriteId &&
+            sqliteGate.sqliteLastBusinessWriteId !== authoritativeManifest.lastBusinessWriteId
+          );
+          const timeMismatch = Boolean(
+            authoritativeManifest?.lastBusinessWriteAt &&
+            sqliteGate.sqliteLastBusinessWriteAt !== authoritativeManifest.lastBusinessWriteAt
+          );
+          if (idMismatch || timeMismatch) {
+            throw new StorageConfigError(
+              `检测到已切流 SQLite 数据库最近写入指纹与持久化切流清单不一致（疑似旧版本或分叉备份恢复），拒绝启动`,
+              {
+                sqlitePath: resolvedSqlitePath,
+                storageId: manifestStorageId,
+                expectedBusinessWriteCount: manifestBusinessWriteCount,
+                expectedLastBusinessWriteId: authoritativeManifest?.lastBusinessWriteId ?? null,
+                actualLastBusinessWriteId: sqliteGate.sqliteLastBusinessWriteId,
+                expectedLastBusinessWriteAt: authoritativeManifest?.lastBusinessWriteAt ?? null,
+                actualLastBusinessWriteAt: sqliteGate.sqliteLastBusinessWriteAt,
+              },
+              'ERR_SQLITE_STATE_REGRESSION'
+            );
+          }
+        }
+        if (manifestSchemaVersion > 0 && sqliteGate.sqliteSchemaVersion < manifestSchemaVersion) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库迁移版本回退（期望 >= ${manifestSchemaVersion}，数据库实际：${sqliteGate.sqliteSchemaVersion}，疑似旧版本恢复），拒绝启动`,
+            {
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedSchemaVersion: manifestSchemaVersion,
+              actualSchemaVersion: sqliteGate.sqliteSchemaVersion,
+            },
+            'ERR_SQLITE_SCHEMA_REGRESSION'
+          );
+        }
+      } else if (
+        sqliteGate?.exists &&
+        sqliteGate.emptyFile &&
+        manifests.some(m => m.activeBackend === STORAGE_BACKENDS.SQLITE && m.sqlitePath === resolvedSqlitePath)
+      ) {
+        throw new StorageConfigError(
+          `检测到已绑定 SQLite 数据库文件被替换为空文件（0 字节，路径：${resolvedSqlitePath}），拒绝启动并禁止自动初始化空库`,
+          { sqlitePath: resolvedSqlitePath, storageId: manifestStorageId },
+          'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
+        );
+      }
+    }
+
+    storageId = manifestStorageId || sqliteGate?.sqliteStorageId || sqliteGate?.storageId || randomUUID();
+    const sqliteRawWrites = sqliteGate?.exists ? (sqliteGate.sqliteBusinessWriteCount || 0) : 0;
+    const sqliteAheadOrEqual = Boolean(sqliteGate?.exists && sqliteRawWrites >= manifestBusinessWriteCount && sqliteRawWrites > 0);
+    const mergedBusinessWriteCount = Math.max(
+      sqliteGate?.businessWriteCount || 0,
+      sqliteRawWrites,
+      manifestBusinessWriteCount
+    );
+    const mergedCutoverLocked = Boolean(
+      sqliteGate?.locked ||
+      manifestCutoverLocked ||
+      mergedBusinessWriteCount > 0
+    );
+    const mergedLastWriteAt =
+      (sqliteAheadOrEqual ? sqliteGate.sqliteLastBusinessWriteAt : null) ||
+      authoritativeManifest?.lastBusinessWriteAt ||
+      sqliteGate?.lastBusinessWriteAt ||
+      null;
+    const mergedLastWriteAction =
+      (sqliteAheadOrEqual ? sqliteGate.sqliteLastBusinessWriteAction : null) ||
+      authoritativeManifest?.lastBusinessWriteAction ||
+      sqliteGate?.lastBusinessWriteAction ||
+      null;
+    const mergedLastWriteId =
+      (sqliteAheadOrEqual ? sqliteGate.sqliteLastBusinessWriteId : null) ||
+      authoritativeManifest?.lastBusinessWriteId ||
+      sqliteGate?.lastBusinessWriteId ||
+      null;
+    const mergedSchemaVersion = Math.max(
+      sqliteGate?.sqliteSchemaVersion || 0,
+      manifestSchemaVersion
+    ) || null;
+
+    // 4) 持锁状态下执行 JSON 回滚闸门判定：SQLite 已产生业务写入后，无论同路径还是异路径，默认拒绝回退至 JSON
+    if (resolvedBackend === STORAGE_BACKENDS.JSON && mergedCutoverLocked) {
+      assertJsonRollbackAllowed(resolvedSqlitePath, env, {
+        precomputedGate: {
+          exists: Boolean(sqliteGate?.exists),
+          locked: true,
+          rollbackAllowed: false,
+          storageId,
+          boundJsonPath: resolvedDbPath,
+          boundSqlitePath: resolvedSqlitePath,
+          businessWriteCount: mergedBusinessWriteCount,
+          lastBusinessWriteAt: mergedLastWriteAt,
+          lastBusinessWriteAction: mergedLastWriteAction,
+          sqlitePath: resolvedSqlitePath,
+          reason: sqliteGate?.locked
+            ? sqliteGate.reason
+            : `持久化存储状态（storageId=${storageId}）已锁定 SQLite 业务写入（共 ${mergedBusinessWriteCount} 次，目标库：${resolvedSqlitePath || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`,
+        },
+      });
+    }
+
+    manifestTargets = [...new Set([
+      resolvedDbPath ? deriveStorageStatePath(resolvedDbPath) : null,
+      resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? deriveStorageStatePath(resolvedSqlitePath) : null,
+    ].filter(Boolean))];
+    storageManifestState = {
+      schema: 1,
+      storageId,
+      activeBackend: resolvedBackend,
+      jsonPath: resolvedDbPath,
+      sqlitePath: resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null,
+      cutoverLocked: mergedCutoverLocked,
+      businessWriteCount: mergedBusinessWriteCount,
+      lastBusinessWriteAt: mergedLastWriteAt,
+      lastBusinessWriteAction: mergedLastWriteAction,
+      lastBusinessWriteId: mergedLastWriteId,
+      schemaVersion: mergedSchemaVersion,
+      updatedAt: now().toISOString(),
+    };
+
     activeCatalog = catalog ?? loadCatalog(catalogPath ?? env?.CATALOG_CONFIG_PATH);
     ({ stores, products } = activeCatalog);
-    state = load(resolvedDbPath, now(), activeCatalog);
+
+    if (resolvedBackend === STORAGE_BACKENDS.SQLITE) {
+      sqliteDb = openDatabase({ path: resolvedSqlitePath, env });
+      sqliteService = createSqliteStoreService({
+        db: sqliteDb,
+        catalog: activeCatalog,
+        now,
+        seed,
+        storageBinding: {
+          storageId,
+          jsonPath: resolvedDbPath,
+          sqlitePath: resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null,
+        },
+        onBusinessWrite: meta => {
+          persistStorageManifest({
+            activeBackend: STORAGE_BACKENDS.SQLITE,
+            cutoverLocked: true,
+            businessWriteCount: meta.businessWriteCount,
+            lastBusinessWriteAt: meta.lastBusinessWriteAt,
+            lastBusinessWriteAction: meta.lastBusinessWriteAction,
+            lastBusinessWriteId: meta.lastBusinessWriteId,
+            schemaVersion: meta.schemaVersion,
+          });
+        },
+      });
+    } else {
+      state = load(resolvedDbPath, now(), activeCatalog);
+    }
+
     auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
+    const lockSourcePath = resolvedBackend === STORAGE_BACKENDS.SQLITE
+      ? (resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null)
+      : resolvedDbPath;
+    const defaultAuditDirPath = lockSourcePath
+      ? resolve(dirname(lockSourcePath), 'audit.log')
+      : (resolvedDbPath ? resolve(dirname(resolvedDbPath), 'audit.log') : null);
     const resolvedAuditPath = auditLogPath !== undefined
       ? auditLogPath
-      : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : (resolvedDbPath ? resolve(dirname(resolvedDbPath), 'audit.log') : null));
+      : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : defaultAuditDirPath);
     audit = createAuditLogger({ filePath: resolvedAuditPath, now });
+
+    // 数据与认证初始化全部通过后再落盘持久化存储身份与切流状态，避免损坏启动残留脏清单
+    persistStorageManifest({
+      activeBackend: resolvedBackend,
+      ...(sqliteService?.migrationResult?.currentVersion
+        ? { schemaVersion: sqliteService.migrationResult.currentVersion }
+        : {}),
+    });
   } catch (err) {
-    releaseServerLock();
+    cleanupResources();
     throw err;
   }
+
+  const isSqlite = resolvedBackend === STORAGE_BACKENDS.SQLITE;
 
   const server = createServer(async (req, res) => {
     try {
@@ -174,11 +670,18 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           mode: 'simulation',
           businessDate: day,
           audit: audit.getHealth(),
+          storage: {
+            backend: resolvedBackend,
+          },
         });
       }
       if (pathname === '/api/stores' && method === 'GET') return json(res, { stores });
       if (pathname === '/api/catalog' && method === 'GET') {
-        const store = storeById(searchParams.get('storeId') || stores[0].id, activeCatalog);
+        const targetStoreId = searchParams.get('storeId') || stores[0].id;
+        if (isSqlite) {
+          return json(res, sqliteService.getCatalogView(targetStoreId, clock));
+        }
+        const store = storeById(targetStoreId, activeCatalog);
         return json(res, { store, stores, banner: state.banner, ...visibleCatalog(state, store.id, products, clock, activeCatalog) });
       }
       if (pathname === '/api/auth/me' && method === 'GET') {
@@ -189,7 +692,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       if (pathname === '/api/auth/logout' && method === 'POST') {
         const session = auth.resolveSession(req);
         const logoutResult = auth.logout(req);
-        audit.log({
+        const logoutAudit = {
           session,
           action: 'auth.logout',
           target: session?.storeId ? `store:${session.storeId}` : (session ? `role:${session.role}` : 'session'),
@@ -198,7 +701,9 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
             role: session?.role || null,
             storeId: session?.storeId || null,
           },
-        });
+        };
+        audit.log(logoutAudit);
+        if (isSqlite) sqliteService.recordAuthAudit({ ...logoutAudit, outcome: 'success' }, clock);
         return json(res, logoutResult);
       }
       if (method === 'POST' && ['/api/auth/login', '/api/auth/store/login', '/api/auth/hq/login', '/api/auth/logistics/login'].includes(pathname)) {
@@ -219,7 +724,7 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           attemptedUsername = typeof body.username === 'string' && body.username.trim() ? body.username.trim() : null;
           attemptedStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
           const issued = auth.login(role, body);
-          audit.log({
+          const successAudit = {
             session: { role: issued.role, username: issued.username, storeId: issued.storeId },
             action: 'auth.login.success',
             target: issued.storeId ? `store:${issued.storeId}` : `role:${issued.role}`,
@@ -228,14 +733,16 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
               storeId: issued.storeId || null,
               outcome: 'success',
             },
-          });
+          };
+          audit.log(successAudit);
+          if (isSqlite) sqliteService.recordAuthAudit({ ...successAudit, outcome: 'success' }, clock);
           return json(res, issued);
         } catch (err) {
           const safeRole = ['store', 'hq', 'logistics'].includes(role) ? role : 'unknown';
           const safeStoreId = attemptedStoreId
             ? (stores.some(s => s.id === attemptedStoreId) ? attemptedStoreId : maskIdentifier(attemptedStoreId))
             : null;
-          audit.log({
+          const failAudit = {
             session: existingSession,
             action: 'auth.login.failure',
             target: safeStoreId ? `store:${safeStoreId}` : `role:${safeRole}`,
@@ -248,13 +755,69 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
               reason: err instanceof Fault ? err.message : '登录异常',
               outcome: 'failure',
             },
-          });
+          };
+          audit.log(failAudit);
+          if (isSqlite) sqliteService.recordAuthAudit({ ...failAudit, outcome: 'failure' }, clock);
           throw err;
         }
       }
 
       const session = auth.resolveSession(req);
       const who = auth.actor(req);
+
+      // ===== 批次C 运维与双读校验接口（仅总部可查）=====
+      if (pathname === '/api/hq/storage/status' && method === 'GET') {
+        requireHQ(who);
+        if (isSqlite) {
+          const info = sqliteDb.getInfo();
+          return json(res, {
+            backend: resolvedBackend,
+            storageId,
+            inMemory: info.inMemory,
+            sqliteVersion: info.sqliteVersion,
+            pragmas: info.pragmas,
+            migrationVersion: sqliteService.migrationResult.currentVersion,
+            rollbackGate: sqliteService.getRollbackGateStatus(),
+            hasJsonSource: Boolean(resolvedDbPath && existsSync(resolvedDbPath)),
+          });
+        }
+        return json(res, {
+          backend: resolvedBackend,
+          storageId,
+          inMemory: resolvedDbPath === null,
+          sqliteVersion: null,
+          pragmas: null,
+          migrationVersion: null,
+          rollbackGate: inspectRollbackGate(resolvedSqlitePath),
+          hasJsonSource: Boolean(resolvedDbPath && existsSync(resolvedDbPath)),
+        });
+      }
+
+      if (pathname === '/api/hq/storage/verify' && method === 'GET') {
+        requireHQ(who);
+        if (isSqlite) {
+          requireThat(resolvedDbPath && existsSync(resolvedDbPath), '未找到用于双读比对的 JSON 源文件', 404);
+          const jsonState = load(resolvedDbPath, clock, activeCatalog);
+          return json(res, {
+            backend: resolvedBackend,
+            ...compareJsonAndSqlite(jsonState, sqliteService, { catalog: activeCatalog, now: clock }),
+          });
+        }
+        requireThat(resolvedSqlitePath && existsSync(resolvedSqlitePath), '未找到用于双读比对的 SQLite 数据库文件', 404);
+        const tmpDb = openDatabase({ path: resolvedSqlitePath, env });
+        try {
+          const hasCoreTables = tmpDb.all(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('organizations', 'orders', 'inventory_balances', 'purchase_orders', 'ledger_entries', 'settlement_batches')"
+          ).length === 6;
+          requireThat(hasCoreTables, 'SQLite 数据库尚未初始化完整业务表，无法执行双读校验', 409);
+          return json(res, {
+            backend: resolvedBackend,
+            ...compareJsonAndSqlite(state, tmpDb, { catalog: activeCatalog, now: clock }),
+          });
+        } finally {
+          tmpDb.close();
+        }
+      }
 
       if (pathname === '/api/orders' && method === 'GET') {
         const clientId = searchParams.get('clientId');
@@ -270,6 +833,9 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           requireThat(channel !== 'pos', '顾客不能查询线下 POS 订单', 403);
           requireThat(typeof clientId === 'string' && /^[\w-]{8,90}$/.test(clientId), '缺少有效客户端编号', 400);
         }
+        if (isSqlite) {
+          return json(res, sqliteService.listOrders({ who, storeId, clientId, channel }, clock));
+        }
         const list = state.orders.filter(x => {
           if (who.role === 'customer' && x.channel !== 'mini') return false;
           if (storeId && x.storeId !== storeId) return false;
@@ -283,12 +849,18 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
         requireThat(who.role === 'store', '采购仅供已登录门店使用', 403);
         const qStore = searchParams.get('storeId');
         if (qStore) requireThat(qStore === who.storeId, '不能查看其他门店的采购信息', 403);
+        if (isSqlite) {
+          return json(res, sqliteService.getProcurementView(who.storeId, clock));
+        }
         return json(res, { ...supplyView(state, who.storeId, clock, activeCatalog), inventory: inventoryView(state, who.storeId, clock, activeCatalog) });
       }
       if (pathname === '/api/store/operations' && method === 'GET') {
         requireThat(who.role === 'store', '门店营业状态与售罄设置仅供已登录本店账号操作', 403);
         const qStore = searchParams.get('storeId');
         if (qStore) requireThat(qStore === who.storeId, '不能查看其他门店的营业状态或售罄设置', 403);
+        if (isSqlite) {
+          return json(res, sqliteService.getStoreOperationsView(who.storeId, clock));
+        }
         const ops = getStoreOps(state, who.storeId, activeCatalog);
         const view = visibleCatalog(state, who.storeId, products, clock, activeCatalog);
         const inv = inventoryView(state, who.storeId, clock, activeCatalog);
@@ -296,10 +868,16 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       }
       if (pathname === '/api/supply/payables' && method === 'GET') {
         requireHQ(who);
+        if (isSqlite) {
+          return json(res, sqliteService.getSupplyPayables(null, clock));
+        }
         return json(res, supplyPayables(state, null, clock, activeCatalog));
       }
       if (pathname === '/api/supply/overview' && method === 'GET') {
         requireThat(who.role === 'hq' || who.role === 'logistics', '采购配送仅供已登录总部或配送员查看', 403);
+        if (isSqlite) {
+          return json(res, sqliteService.getSupplyOverview(who, clock));
+        }
         const v = supplyView(state, null, clock, activeCatalog);
         if (who.role === 'logistics') return json(res, { stores, orders: v.orders.filter(x => ['in_transit', 'delivered'].includes(x.deliveryStatus)).map(publicLogistics) });
         return json(res, {
@@ -314,7 +892,11 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       }
       if (pathname === '/api/hq' && method === 'GET') {
         requireHQ(who);
-        return json(res, hqView(state, searchParams.get('date') || day, activeCatalog));
+        const targetDate = searchParams.get('date') || day;
+        if (isSqlite) {
+          return json(res, sqliteService.getHqView(targetDate, clock));
+        }
+        return json(res, hqView(state, targetDate, activeCatalog));
       }
       if (pathname === '/api/hq/reports' && method === 'GET') {
         requireHQ(who);
@@ -323,6 +905,9 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           endDate: searchParams.get('endDate') || undefined,
           storeId: searchParams.get('storeId') || undefined,
         };
+        if (isSqlite) {
+          return json(res, sqliteService.getReportsView(options, clock));
+        }
         return json(res, buildReportsView(state, options, clock, activeCatalog));
       }
       if (pathname === '/api/hq/reports/export' && method === 'GET') {
@@ -333,7 +918,9 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           endDate: searchParams.get('endDate') || undefined,
           storeId: searchParams.get('storeId') || undefined,
         };
-        const exported = exportReportCsv(state, type, options, clock, activeCatalog);
+        const exported = isSqlite
+          ? sqliteService.exportReportCsv(type, options, clock)
+          : exportReportCsv(state, type, options, clock, activeCatalog);
         res.writeHead(200, {
           'content-type': exported.contentType,
           'content-disposition': 'attachment; filename="' + exported.filename + '"',
@@ -345,6 +932,104 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
 
       if (method !== 'POST') throw new Fault('找不到接口', 404);
       const body = await requestBody(req);
+      const idempotencyKey = extractIdempotencyKey(req, body);
+
+      if (isSqlite) {
+        let result;
+        let auditEntry = null;
+
+        if (pathname === '/api/orders') {
+          requireThat(who.role !== 'logistics', '配送角色不能创建门店订单', 403);
+          if (who.role === 'store') {
+            requireThat(typeof body.storeId === 'string' && body.storeId === who.storeId, '已登录门店账号只能操作本店订单', 403);
+          } else if (who.role === 'customer') {
+            requireThat(body.channel !== 'pos', '线下开单仅供已登录门店或总部使用', 403);
+            requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
+          } else if (who.role !== 'hq') {
+            throw new Fault('无权创建门店订单', 403);
+          }
+          result = sqliteService.createOrder(who, body, clock, { session, idempotencyKey });
+        } else if (pathname === '/api/procurement') {
+          result = sqliteService.placeSupplyOrder(who, body, clock, { session, idempotencyKey });
+        } else if (pathname === '/api/store/status') {
+          const out = sqliteService.setStoreStatus(who, body, clock, { session });
+          result = out.result;
+          auditEntry = {
+            session,
+            action: 'store.status.change',
+            target: `store:${result.storeId}`,
+            detail: out.auditDetail,
+          };
+        } else if (pathname === '/api/store/sold-out') {
+          result = sqliteService.setProductSoldOut(who, body, clock, { session });
+        } else if (pathname.startsWith('/api/supply/orders/')) {
+          const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel|approval|discrepancy)$/);
+          requireThat(match, '找不到采购接口', 404);
+          const [, orderId, action] = match;
+          if (action === 'approval') {
+            result = sqliteService.approveSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
+            auditEntry = {
+              session,
+              action: body.action === 'approve' ? 'supply.approval.approve' : 'supply.approval.reject',
+              target: `supply_order:${result.id}`,
+              detail: {
+                orderId: result.id,
+                orderNumber: result.number,
+                storeId: result.storeId,
+                decision: body.action,
+                approvalStatus: result.approvalStatus,
+                hasReason: Boolean(result.approvalReason),
+                reasonLength: typeof result.approvalReason === 'string' ? result.approvalReason.length : 0,
+                totalFen: result.totalFen,
+              },
+            };
+          } else if (action === 'discrepancy') {
+            result = sqliteService.resolveSupplyDiscrepancy(who, orderId, body, clock, { session, idempotencyKey });
+          } else if (action === 'dispatch') {
+            result = sqliteService.dispatchSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
+          } else if (action === 'pay') {
+            result = sqliteService.paySupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
+          } else if (action === 'cancel') {
+            result = sqliteService.cancelSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
+          } else {
+            result = sqliteService.receiptSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
+          }
+        } else if (pathname === '/api/hq/settle') {
+          const out = sqliteService.settleDay(who, body, clock, { session, idempotencyKey });
+          result = out.result;
+          auditEntry = {
+            session,
+            action: 'hq.settle',
+            target: `settlement:${body.date ?? day}`,
+            detail: out.auditDetail,
+          };
+        } else if (pathname === '/api/hq/banner') {
+          result = sqliteService.updateBanner(who, body, clock, { session });
+        } else {
+          const match = pathname.match(/^\/api\/orders\/([a-f0-9-]+)\/(pay|refund|status)$/);
+          requireThat(match, '找不到接口', 404);
+          const [, orderId, action] = match;
+          if (action === 'pay') {
+            result = sqliteService.payOrder(who, orderId, body, clock, { session, idempotencyKey });
+          } else if (action === 'refund') {
+            const out = sqliteService.refundOrder(who, orderId, body, clock, { session, idempotencyKey });
+            result = out.order;
+            auditEntry = {
+              session,
+              action: 'order.refund',
+              target: `order:${result.id}`,
+              detail: out.auditDetail,
+            };
+          } else {
+            result = sqliteService.changeOrderStatus(who, orderId, body, clock, { session });
+          }
+        }
+
+        if (auditEntry) audit.log(auditEntry);
+        return json(res, result);
+      }
+
+      // ===== JSON 兼容写入路径 =====
       const next = structuredClone(state);
       let result;
       let auditEntry = null;
@@ -358,6 +1043,9 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
           requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
         } else if (who.role !== 'hq') {
           throw new Fault('无权创建门店订单', 403);
+        }
+        if (typeof body.storeId === 'string' && activeCatalog.stores.some(s => s.id === body.storeId)) {
+          expireTimedOutOrders(next, clock, activeCatalog, { storeId: body.storeId });
         }
         result = createOrder(next, body, clock, activeCatalog);
         reserveRetail(next, result, clock, activeCatalog);
@@ -509,18 +1197,24 @@ export function createDemoServer({ db = defaultDb, now = () => new Date(), env =
       if (auditEntry) audit.log(auditEntry);
       return json(res, result);
     } catch (error) {
-      const status = error instanceof Fault ? error.status : 500;
+      const isConflict = error instanceof IdempotencyConflictError;
+      const status = error instanceof Fault ? error.status : (isConflict ? 409 : 500);
       if (status === 500) console.error(error.message);
       if (!res.headersSent && !res.destroyed) {
-        json(res, { error: statusText[status] || error.message, ...(error instanceof Fault && error.code ? { code: error.code } : {}) }, status);
+        const code = (error instanceof Fault || isConflict) && error.code ? { code: error.code } : {};
+        json(res, { error: statusText[status] || error.message, ...code }, status);
       }
     }
   });
 
+  server.storageBackend = resolvedBackend;
+  server.storageId = storageId;
+  server.sqliteService = sqliteService;
+
   server.on('error', () => {
-    if (!server.listening) releaseServerLock();
+    if (!server.listening) cleanupResources();
   });
-  server.on('close', releaseServerLock);
+  server.on('close', cleanupResources);
   return server;
 }
 
@@ -545,7 +1239,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   });
   server.listen(port, '127.0.0.1', () => {
     const actualPort = server.address()?.port ?? port;
-    console.log('河粉工厂｜本地模拟已启动：');
+    console.log(`河粉工厂｜本地模拟已启动（存储后端：${server.storageBackend}）：`);
     console.log('  顾客点单：http://127.0.0.1:' + actualPort + '/');
     console.log('  门店工作台：http://127.0.0.1:' + actualPort + '/store');
     console.log('  总部运营：http://127.0.0.1:' + actualPort + '/hq');

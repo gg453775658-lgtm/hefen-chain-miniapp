@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import {
   chmodSync,
   cpSync,
@@ -23,7 +24,9 @@ import {
   assertSqliteAvailable,
   getSqliteEngineVersion,
   isRawDbInTransaction,
+  isSqliteBusyError,
   openDatabase,
+  retryOnSqliteBusy,
 } from '../server/db/connection.mjs';
 import {
   DEFAULT_MIGRATIONS_DIR,
@@ -3679,5 +3682,543 @@ test('PR16 三轮 P1-04B 结算作废流水占用（方案 A）：pending_payout
     assert.deepEqual(unsettled.map(e => e.id), [le2.id]);
   } finally {
     db.close();
+  }
+});
+
+test('PR17 P2 并发迁移初始化：多进程与多线程多连接同时初始化同一新库零锁失败且迁移仅应用一次', async () => {
+  // 1. 验证 SQLITE_BUSY/SQLITE_LOCKED 识别与有界退避重试行为（非忙锁错误立即抛出不重试）
+  assert.equal(isSqliteBusyError({ errcode: 5, message: 'database is locked' }), true);
+  assert.equal(isSqliteBusyError({ errcode: 261, message: 'SQLITE_BUSY_RECOVERY' }), true);
+  assert.equal(isSqliteBusyError({ errcode: 517, message: 'SQLITE_BUSY_SNAPSHOT' }), true);
+  assert.equal(isSqliteBusyError({ errcode: 6, message: 'database table is locked' }), true);
+  assert.equal(isSqliteBusyError({ errcode: 19, message: 'UNIQUE constraint failed' }), false);
+  assert.equal(isSqliteBusyError(new Error('syntax error')), false);
+
+  let nonBusyAttempts = 0;
+  assert.throws(
+    () =>
+      retryOnSqliteBusy(
+        () => {
+          nonBusyAttempts += 1;
+          const err = new Error('UNIQUE constraint failed');
+          err.errcode = 19;
+          throw err;
+        },
+        { maxWaitMs: 500, baseDelayMs: 5, maxDelayMs: 20 }
+      ),
+    /UNIQUE constraint failed/
+  );
+  assert.equal(nonBusyAttempts, 1, '非忙锁错误不得重试');
+
+  let transientAttempts = 0;
+  const retryResult = retryOnSqliteBusy(
+    () => {
+      transientAttempts += 1;
+      if (transientAttempts < 3) {
+        const err = new Error('database is locked');
+        err.errcode = 5;
+        throw err;
+      }
+      return 'ok-after-retry';
+    },
+    { maxWaitMs: 1000, baseDelayMs: 5, maxDelayMs: 20 }
+  );
+  assert.equal(retryResult, 'ok-after-retry');
+  assert.equal(transientAttempts, 3);
+
+  const dir = makeTempDir('xunwei-pr17-p2-concurrent-');
+  const connUrl = new URL('../server/db/connection.mjs', import.meta.url).href;
+  const migUrl = new URL('../server/db/migrate.mjs', import.meta.url).href;
+
+  try {
+    // 2. 多进程（6 个子进程）使用默认 busyTimeoutMs 并发初始化同一全新数据库
+    const multiProcDir = join(dir, 'proc-private-dir');
+    const multiProcDbPath = join(multiProcDir, 'concurrent-init.sqlite');
+    const procWorkerScript = join(dir, 'proc-init-worker.mjs');
+    writeFileSync(
+      procWorkerScript,
+      `import { openDatabase } from ${JSON.stringify(connUrl)};
+import { runMigrations } from ${JSON.stringify(migUrl)};
+const db = openDatabase({ path: process.argv[2] });
+try {
+  const res = runMigrations(db);
+  process.stdout.write(JSON.stringify({
+    journalMode: db.pragmas.journalMode,
+    foreignKeys: db.pragmas.foreignKeys,
+    recursiveTriggers: db.pragmas.recursiveTriggers,
+    synchronous: db.pragmas.synchronous,
+    currentVersion: res.currentVersion,
+    appliedVersions: res.applied.map(m => m.version),
+    skippedVersions: res.skipped.map(m => m.version),
+    totalApplied: res.totalApplied,
+  }));
+} finally {
+  db.close();
+}
+`,
+      'utf8'
+    );
+
+    const runChild = () =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const child = spawn(process.execPath, [procWorkerScript, multiProcDbPath], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', chunk => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', chunk => {
+          stderr += chunk.toString('utf8');
+        });
+        child.on('error', rejectPromise);
+        child.on('close', code => {
+          if (code !== 0) {
+            rejectPromise(new Error(`多进程并发初始化失败（退出码 ${code}）: ${stderr}`));
+          } else {
+            resolvePromise(JSON.parse(stdout));
+          }
+        });
+      });
+
+    const procResults = await Promise.all(Array.from({ length: 6 }, () => runChild()));
+    const procApplied = procResults.flatMap(r => r.appliedVersions).sort((a, b) => a - b);
+    assert.deepEqual(procApplied, [1, 2, 3, 4, 5, 6, 7, 8]);
+    for (const r of procResults) {
+      assert.equal(r.journalMode, 'wal');
+      assert.equal(r.foreignKeys, true);
+      assert.equal(r.recursiveTriggers, true);
+      assert.equal(r.synchronous, 'FULL');
+      assert.equal(r.currentVersion, 8);
+      assert.equal(r.totalApplied, 8);
+    }
+
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(multiProcDir).mode & 0o777, 0o700, '新建专用数据目录应保持 0700 权限');
+      assert.equal(statSync(multiProcDbPath).mode & 0o777, 0o600, 'SQLite 主库文件应保持 0600 权限');
+    }
+
+    const verifyProcDb = openDatabase({ path: multiProcDbPath });
+    try {
+      assert.deepEqual(listDatabaseTables(verifyProcDb), EXPECTED_CORE_TABLES);
+      assert.equal(verifyProcDb.get('SELECT COUNT(*) AS cnt FROM schema_migrations').cnt, 8);
+    } finally {
+      verifyProcDb.close();
+    }
+
+    // 3. 多线程多连接（6 个 worker_threads）在较短 busyTimeoutMs(500ms) 下并发初始化同一全新数据库
+    const multiThreadDbPath = join(dir, 'thread-private-dir', 'threaded-init.sqlite');
+    const threadWorkerCode = `
+      import { parentPort, workerData } from 'node:worker_threads';
+      import { openDatabase } from ${JSON.stringify(connUrl)};
+      import { runMigrations } from ${JSON.stringify(migUrl)};
+      const db = openDatabase({ path: workerData.dbPath, busyTimeoutMs: 500 });
+      try {
+        const res = runMigrations(db);
+        parentPort.postMessage({
+          journalMode: db.pragmas.journalMode,
+          currentVersion: res.currentVersion,
+          appliedVersions: res.applied.map(m => m.version),
+          skippedVersions: res.skipped.map(m => m.version),
+          totalApplied: res.totalApplied,
+        });
+      } finally {
+        db.close();
+      }
+    `;
+
+    const runThread = () =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const worker = new Worker(threadWorkerCode, {
+          eval: true,
+          workerData: { dbPath: multiThreadDbPath },
+        });
+        let settled = false;
+        worker.once('message', msg => {
+          settled = true;
+          resolvePromise(msg);
+        });
+        worker.once('error', err => {
+          settled = true;
+          rejectPromise(err);
+        });
+        worker.once('exit', code => {
+          if (!settled && code !== 0) {
+            rejectPromise(new Error(`多线程并发初始化失败（退出码 ${code}）`));
+          }
+        });
+      });
+
+    const threadResults = await Promise.all(Array.from({ length: 6 }, () => runThread()));
+    const threadApplied = threadResults.flatMap(r => r.appliedVersions).sort((a, b) => a - b);
+    assert.deepEqual(threadApplied, [1, 2, 3, 4, 5, 6, 7, 8]);
+    for (const r of threadResults) {
+      assert.equal(r.journalMode, 'wal');
+      assert.equal(r.currentVersion, 8);
+      assert.equal(r.totalApplied, 8);
+    }
+
+    const verifyThreadDb = openDatabase({ path: multiThreadDbPath });
+    try {
+      assert.deepEqual(listDatabaseTables(verifyThreadDb), EXPECTED_CORE_TABLES);
+      assert.equal(verifyThreadDb.get('SELECT COUNT(*) AS cnt FROM schema_migrations').cnt, 8);
+    } finally {
+      verifyThreadDb.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR17 四审 P2 回归：WAL 并发首开（IPC 屏障同步）、锁升级忙锁退避恢复、超预算抛错且绝不降级非 WAL', async () => {
+  const dir = makeTempDir('xunwei-pr17-r4-wal-');
+  const connUrl = new URL('../server/db/connection.mjs', import.meta.url).href;
+  const migUrl = new URL('../server/db/migrate.mjs', import.meta.url).href;
+
+  try {
+    // 1. 模拟 sqliteModule 验证 openDatabase 的 WAL 重试语义、busy_timeout 恢复、不吞错与不降级
+    const createMockSqliteModule = ({ onWalAttempt }) => {
+      const state = {
+        walAttempts: 0,
+        closedCount: 0,
+        busyTimeout: 0,
+        journalMode: 'delete',
+      };
+      class MockDatabaseSync {
+        exec(sql) {
+          const m = String(sql).match(/PRAGMA\s+busy_timeout\s*=\s*(\d+)/i);
+          if (m) state.busyTimeout = Number(m[1]);
+        }
+        prepare(sql) {
+          const text = String(sql).trim();
+          return {
+            get: () => {
+              if (/^PRAGMA\s+journal_mode\s*=\s*WAL$/i.test(text)) {
+                state.walAttempts += 1;
+                const res = onWalAttempt(state.walAttempts, state);
+                state.journalMode = res;
+                return { journal_mode: res };
+              }
+              if (/^PRAGMA\s+journal_mode$/i.test(text)) return { journal_mode: state.journalMode };
+              if (/^PRAGMA\s+foreign_keys$/i.test(text)) return { foreign_keys: 1 };
+              if (/^PRAGMA\s+recursive_triggers$/i.test(text)) return { recursive_triggers: 1 };
+              if (/^PRAGMA\s+synchronous$/i.test(text)) return { synchronous: 2 };
+              if (/^PRAGMA\s+busy_timeout$/i.test(text)) return { timeout: state.busyTimeout };
+              if (/sqlite_version/i.test(text)) return { version: '3.49.0' };
+              return null;
+            },
+          };
+        }
+        close() {
+          state.closedCount += 1;
+        }
+      }
+      return { sqliteModule: { DatabaseSync: MockDatabaseSync }, state };
+    };
+
+    // 1a. 瞬时 SQLITE_BUSY（2 次）后成功切到 WAL，且精确恢复 busyTimeoutMs 与全套 PRAGMA 校验
+    const transientBusy = createMockSqliteModule({
+      onWalAttempt(attempt) {
+        if (attempt <= 2) {
+          const err = new Error('database is locked');
+          err.code = 'ERR_SQLITE_ERROR';
+          err.errcode = 5;
+          err.errstr = 'database is locked';
+          throw err;
+        }
+        return 'wal';
+      },
+    });
+    const recoveredDb = openDatabase({
+      path: join(dir, 'mock-transient-busy.sqlite'),
+      busyTimeoutMs: 500,
+      sqliteModule: transientBusy.sqliteModule,
+    });
+    assert.equal(transientBusy.state.walAttempts, 3);
+    assert.equal(recoveredDb.pragmas.journalMode, 'wal');
+    assert.equal(recoveredDb.pragmas.busyTimeoutMs, 500);
+    assert.equal(recoveredDb.pragmas.foreignKeys, true);
+    assert.equal(recoveredDb.pragmas.recursiveTriggers, true);
+    assert.equal(recoveredDb.pragmas.synchronousCode, 2);
+    recoveredDb.close();
+
+    // 1b. 瞬时返回非 WAL（delete）后重试切到 WAL；持续返回非 WAL 超预算后抛错、关闭句柄、绝不降级
+    const transientDelete = createMockSqliteModule({
+      onWalAttempt(attempt) {
+        return attempt <= 2 ? 'delete' : 'wal';
+      },
+    });
+    const recoveredFromDelete = openDatabase({
+      path: join(dir, 'mock-transient-delete.sqlite'),
+      busyTimeoutMs: 500,
+      sqliteModule: transientDelete.sqliteModule,
+    });
+    assert.equal(transientDelete.state.walAttempts, 3);
+    assert.equal(recoveredFromDelete.pragmas.journalMode, 'wal');
+    recoveredFromDelete.close();
+
+    const persistentDelete = createMockSqliteModule({
+      onWalAttempt() {
+        return 'delete';
+      },
+    });
+    const tDelStart = performance.now();
+    assert.throws(
+      () =>
+        openDatabase({
+          path: join(dir, 'mock-persistent-delete.sqlite'),
+          busyTimeoutMs: 120,
+          sqliteModule: persistentDelete.sqliteModule,
+        }),
+      /journal_mode 未成功开启 WAL（当前：delete）/
+    );
+    const tDelElapsed = performance.now() - tDelStart;
+    assert.ok(persistentDelete.state.walAttempts >= 2, '非 WAL 返回应在预算内重试');
+    assert.equal(persistentDelete.state.closedCount, 1, '初始化失败必须关闭底层句柄');
+    assert.ok(tDelElapsed >= 100 && tDelElapsed < 1500, `非 WAL 重试时长应受预算约束，实际=${tDelElapsed}ms`);
+
+    // 1c. 非忙锁错误（SQLITE_READONLY=8）立即抛错不重试且关闭句柄
+    const readonlyMock = createMockSqliteModule({
+      onWalAttempt() {
+        const err = new Error('attempt to write a readonly database');
+        err.code = 'ERR_SQLITE_ERROR';
+        err.errcode = 8;
+        throw err;
+      },
+    });
+    assert.throws(
+      () =>
+        openDatabase({
+          path: join(dir, 'mock-readonly.sqlite'),
+          busyTimeoutMs: 500,
+          sqliteModule: readonlyMock.sqliteModule,
+        }),
+      /readonly/i
+    );
+    assert.equal(readonlyMock.state.walAttempts, 1, '非忙锁错误不得重试');
+    assert.equal(readonlyMock.state.closedCount, 1, '非忙锁失败必须关闭底层句柄');
+
+    // 2. 真实多进程 IPC 屏障同步首开：4 轮 × 8 进程同一毫秒竞争新建库 WAL 切换与全量迁移，0 失败
+    const barrierWorkerScript = join(dir, 'barrier-wal-worker.mjs');
+    writeFileSync(
+      barrierWorkerScript,
+      `import { openDatabase } from ${JSON.stringify(connUrl)};
+import { runMigrations } from ${JSON.stringify(migUrl)};
+process.send({ type: 'ready' });
+process.once('message', () => {
+  const db = openDatabase({ path: process.argv[2], busyTimeoutMs: 5000 });
+  try {
+    const res = runMigrations(db);
+    process.stdout.write(JSON.stringify({
+      journalMode: db.pragmas.journalMode,
+      foreignKeys: db.pragmas.foreignKeys,
+      recursiveTriggers: db.pragmas.recursiveTriggers,
+      synchronous: db.pragmas.synchronous,
+      busyTimeoutMs: db.pragmas.busyTimeoutMs,
+      currentVersion: res.currentVersion,
+      appliedVersions: res.applied.map(m => m.version),
+      totalApplied: res.totalApplied,
+    }));
+  } finally {
+    db.close();
+  }
+  process.exit(0);
+});
+`,
+      'utf8'
+    );
+
+    for (let round = 0; round < 4; round++) {
+      const roundDbPath = join(dir, `barrier-round-${round}`, 'cold.sqlite');
+      const workers = Array.from({ length: 8 }, () => {
+        const child = spawn(process.execPath, [barrierWorkerScript, roundDbPath], {
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', chunk => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', chunk => {
+          stderr += chunk.toString('utf8');
+        });
+        const ready = new Promise((resolveReady, rejectReady) => {
+          child.once('message', msg => {
+            if (msg?.type === 'ready') resolveReady();
+          });
+          child.once('error', rejectReady);
+          child.once('close', code => {
+            if (code !== 0) rejectReady(new Error(`屏障子进程提前退出(${code}): ${stderr}`));
+          });
+        });
+        const done = new Promise((resolveDone, rejectDone) => {
+          child.once('error', rejectDone);
+          child.once('close', code => {
+            if (code !== 0) {
+              rejectDone(new Error(`第 ${round} 轮屏障并发首开失败(${code}): ${stderr}`));
+            } else {
+              resolveDone(JSON.parse(stdout));
+            }
+          });
+        });
+        return { child, ready, done };
+      });
+
+      await Promise.all(workers.map(w => w.ready));
+      for (const w of workers) w.child.send({ type: 'go' });
+      const results = await Promise.all(workers.map(w => w.done));
+      const allApplied = results.flatMap(r => r.appliedVersions).sort((a, b) => a - b);
+      assert.deepEqual(allApplied, [1, 2, 3, 4, 5, 6, 7, 8]);
+      for (const r of results) {
+        assert.equal(r.journalMode, 'wal');
+        assert.equal(r.foreignKeys, true);
+        assert.equal(r.recursiveTriggers, true);
+        assert.equal(r.synchronous, 'FULL');
+        assert.equal(r.busyTimeoutMs, 5000);
+        assert.equal(r.currentVersion, 8);
+        assert.equal(r.totalApplied, 8);
+      }
+    }
+
+    // 3. 真实 SQLite 非 WAL 库 BEGIN IMMEDIATE 持锁竞争（SQLite 原生 0ms 返回 SQLITE_BUSY 场景）：
+    //    3a. 持锁 80ms 后释放 -> openDatabase(busyTimeoutMs=2000) 退避重试自动恢复并确认 WAL
+    //    3b. 持续持锁超过 busyTimeoutMs=150 -> 有界退避后如实抛出 SQLITE_BUSY，不吞错、不降级非 WAL
+    const holderScript = join(dir, 'delete-mode-holder.mjs');
+    writeFileSync(
+      holderScript,
+      `import { DatabaseSync } from 'node:sqlite';
+const db = new DatabaseSync(process.argv[2]);
+db.exec('CREATE TABLE IF NOT EXISTS seed_lock_probe (id INTEGER PRIMARY KEY);');
+db.exec('BEGIN IMMEDIATE;');
+process.send({ type: 'locked' });
+process.once('message', msg => {
+  if (msg?.type === 'release') {
+    db.exec('ROLLBACK;');
+    db.close();
+    process.send({ type: 'released' }, () => process.exit(0));
+  }
+});
+`,
+      'utf8'
+    );
+    const openerScript = join(dir, 'wal-opener.mjs');
+    writeFileSync(
+      openerScript,
+      `import { openDatabase } from ${JSON.stringify(connUrl)};
+const dbPath = process.argv[2];
+const busyTimeoutMs = Number(process.argv[3]);
+const t0 = performance.now();
+try {
+  const db = openDatabase({ path: dbPath, busyTimeoutMs });
+  const info = db.getInfo();
+  db.close();
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    elapsedMs: Math.round(performance.now() - t0),
+    pragmas: info.pragmas,
+  }));
+} catch (err) {
+  process.stdout.write(JSON.stringify({
+    ok: false,
+    elapsedMs: Math.round(performance.now() - t0),
+    errcode: err.errcode ?? null,
+    message: err.message,
+  }));
+}
+`,
+      'utf8'
+    );
+
+    const startHolder = targetDbPath =>
+      new Promise((resolveHolder, rejectHolder) => {
+        const child = spawn(process.execPath, [holderScript, targetDbPath], {
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        });
+        let stderr = '';
+        child.stderr.on('data', chunk => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('error', rejectHolder);
+        child.once('message', msg => {
+          if (msg?.type === 'locked') {
+            resolveHolder({
+              release: () =>
+                new Promise(res => {
+                  child.once('close', () => res());
+                  child.send({ type: 'release' });
+                }),
+              kill: () => {
+                if (child.exitCode === null) {
+                  try { child.kill('SIGKILL'); } catch { /* ignore */ }
+                }
+              },
+            });
+          }
+        });
+        child.once('close', code => {
+          if (code !== 0) rejectHolder(new Error(`holder 异常退出(${code}): ${stderr}`));
+        });
+      });
+
+    const runOpener = (targetDbPath, busyTimeoutMs) =>
+      new Promise((resolveOpener, rejectOpener) => {
+        const child = spawn(process.execPath, [openerScript, targetDbPath, String(busyTimeoutMs)], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', chunk => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', chunk => {
+          stderr += chunk.toString('utf8');
+        });
+        child.once('error', rejectOpener);
+        child.once('close', code => {
+          if (code !== 0) {
+            rejectOpener(new Error(`opener 进程异常(${code}): ${stderr}`));
+          } else {
+            resolveOpener(JSON.parse(stdout));
+          }
+        });
+      });
+
+    // 3a. 80ms 后释放锁 -> 自动退避重试并成功开启 WAL
+    const recoverDbPath = join(dir, 'lock-recover.sqlite');
+    const holderA = await startHolder(recoverDbPath);
+    try {
+      const openerPromise = runOpener(recoverDbPath, 2000);
+      await new Promise(res => setTimeout(res, 80));
+      await holderA.release();
+      const recoverRes = await openerPromise;
+      assert.equal(recoverRes.ok, true, `短暂持锁释放后应恢复 WAL 初始化，实际: ${JSON.stringify(recoverRes)}`);
+      assert.equal(recoverRes.pragmas.journalMode, 'wal');
+      assert.equal(recoverRes.pragmas.busyTimeoutMs, 2000);
+      assert.equal(recoverRes.pragmas.foreignKeys, true);
+      assert.equal(recoverRes.pragmas.recursiveTriggers, true);
+      assert.equal(recoverRes.pragmas.synchronousCode, 2);
+    } finally {
+      holderA.kill();
+    }
+
+    // 3b. 持续持锁 -> 在 busyTimeoutMs=150 有界时长内重试后抛 SQLITE_BUSY，不吞错、不降级
+    const exhaustDbPath = join(dir, 'lock-exhaust.sqlite');
+    const holderB = await startHolder(exhaustDbPath);
+    try {
+      const exhaustRes = await runOpener(exhaustDbPath, 150);
+      assert.equal(exhaustRes.ok, false, '持续持锁超预算必须抛错，不得吞错或降级非 WAL');
+      assert.equal(exhaustRes.errcode, 5);
+      assert.match(exhaustRes.message, /database is locked/i);
+      assert.ok(
+        exhaustRes.elapsedMs >= 120 && exhaustRes.elapsedMs < 1500,
+        `应按 busyTimeoutMs=150 执行有界退避重试（而非 0ms 秒败或无限等待），实际=${exhaustRes.elapsedMs}ms`
+      );
+    } finally {
+      await holderB.release();
+      holderB.kill();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
