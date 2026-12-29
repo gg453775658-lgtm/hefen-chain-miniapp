@@ -465,6 +465,127 @@ export function closeDatabase(connection) {
   }
 }
 
+/**
+ * 以只读模式打开已有 SQLite 文件（不修改 journal_mode、不创建 WAL/SHM、不改动文件字节），
+ * 适用于快照完整性检验、只读勾稽与离线巡检。
+ */
+export function openReadOnlyDatabase(options = {}) {
+  const {
+    path: dbPath,
+    busyTimeoutMs: rawBusyTimeoutMs = process.env.SQLITE_BUSY_TIMEOUT_MS
+      ? Number(process.env.SQLITE_BUSY_TIMEOUT_MS)
+      : DEFAULT_BUSY_TIMEOUT_MS,
+    sqliteModule = cachedBuiltinSqlite,
+    loadError = cachedBuiltinSqliteError,
+    env = process.env,
+  } = options;
+
+  const sqlite = assertSqliteAvailable({ sqliteModule, loadError });
+  const resolvedPath = resolveDatabasePath(dbPath, env);
+  if (resolvedPath === ':memory:') {
+    throw new RangeError('openReadOnlyDatabase 仅支持文件路径，不支持 :memory:');
+  }
+  if (!existsSync(resolvedPath)) {
+    const err = new Error(`SQLite 数据库文件不存在: ${resolvedPath}`);
+    err.code = 'ERR_SQLITE_DB_MISSING';
+    throw err;
+  }
+  const busyTimeoutMs = normalizeBusyTimeoutMs(rawBusyTimeoutMs);
+  const rawDb = new sqlite.DatabaseSync(resolvedPath, { readOnly: true });
+  let closed = false;
+
+  try {
+    rawDb.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+    rawDb.exec('PRAGMA foreign_keys = ON;');
+    const pragmas = readDatabasePragmas(rawDb);
+
+    const ensureOpen = () => {
+      if (closed) {
+        const err = new Error('数据库连接已关闭，无法执行操作');
+        err.code = 'ERR_DB_CLOSED';
+        throw err;
+      }
+    };
+
+    return {
+      dialect: 'sqlite',
+      path: resolvedPath,
+      inMemory: false,
+      readOnly: true,
+      sqliteVersion: pragmas.sqliteVersion,
+      nodeVersion: process.version,
+      pragmas,
+
+      get(sql, params) {
+        ensureOpen();
+        const row = invokeStatement(rawDb.prepare(sql), 'get', params);
+        return row === undefined ? null : toPlainObject(row);
+      },
+
+      all(sql, params) {
+        ensureOpen();
+        const rows = invokeStatement(rawDb.prepare(sql), 'all', params);
+        return rows.map(toPlainObject);
+      },
+
+      run() {
+        const err = new Error('只读数据库连接禁止执行写入操作');
+        err.code = 'ERR_DB_READ_ONLY';
+        throw err;
+      },
+
+      exec() {
+        const err = new Error('只读数据库连接禁止执行写入操作');
+        err.code = 'ERR_DB_READ_ONLY';
+        throw err;
+      },
+
+      getInfo() {
+        ensureOpen();
+        const current = readDatabasePragmas(rawDb);
+        return {
+          dialect: 'sqlite',
+          path: resolvedPath,
+          inMemory: false,
+          readOnly: true,
+          sqliteVersion: current.sqliteVersion,
+          nodeVersion: process.version,
+          pragmas: {
+            journalMode: current.journalMode,
+            foreignKeys: current.foreignKeys,
+            recursiveTriggers: current.recursiveTriggers,
+            synchronous: current.synchronous,
+            synchronousCode: current.synchronousCode,
+            busyTimeoutMs: current.busyTimeoutMs,
+          },
+        };
+      },
+
+      isClosed() {
+        return closed;
+      },
+
+      get isTransaction() {
+        return false;
+      },
+
+      close() {
+        if (closed) return;
+        closed = true;
+        rawDb.close();
+      },
+    };
+  } catch (err) {
+    closed = true;
+    try {
+      rawDb.close();
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
 export function getSqliteEngineVersion(connection) {
   if (!connection || typeof connection.get !== 'function') {
     throw new TypeError('需要有效的数据库连接对象');

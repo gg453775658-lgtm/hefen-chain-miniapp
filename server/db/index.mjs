@@ -14,6 +14,7 @@ export {
   isSqliteBusyError,
   retryOnSqliteBusy,
   openDatabase,
+  openReadOnlyDatabase,
   closeDatabase,
   getSqliteEngineVersion,
   isRawDbInTransaction,
@@ -57,7 +58,11 @@ export {
   DEFAULT_ORG_NAME,
   createCatalogRepository,
 } from './repositories/catalog.mjs';
-export { createInventoryRepository } from './repositories/inventory.mjs';
+export {
+  createInventoryRepository,
+  isReservationExpired,
+  normalizeReservationExpiresAt,
+} from './repositories/inventory.mjs';
 export {
   mapDbDeliveryStatusToApi,
   mapApiDeliveryStatusToDb,
@@ -93,6 +98,10 @@ export {
   STORAGE_STATE_SCHEMA_VERSION,
   RollbackGateError,
   StorageConfigError,
+  normalizeRecoveryEpoch,
+  parseRecoveryEpochSeq,
+  createInitialRecoveryEpoch,
+  createNextRecoveryEpoch,
   deriveStorageStatePath,
   readStorageManifest,
   writeStorageManifest,
@@ -103,3 +112,32 @@ export {
   extractDomainDetails,
   compareJsonAndSqlite,
 } from './dual-read.mjs';
+
+export {
+  ANOMALY_CATEGORIES,
+  computeStateSha256,
+  auditJsonSourceState,
+  reconcileJsonAndSqlite,
+  formatReconciliationSummary,
+} from './reconcile.mjs';
+
+export {
+  DEFAULT_JSON_SOURCE_PATH,
+  JsonImportError,
+  inspectImportTarget,
+  importJsonToSqlite,
+} from './import-json.mjs';
+
+export {
+  DEFAULT_SQLITE_BACKUP_DIR,
+  DEFAULT_SQLITE_BACKUP_KEEP,
+  DEFAULT_SQLITE_BACKUP_LOCK_TIMEOUT_MS,
+  normalizeSqliteDdl,
+  isSqliteInternalObject,
+  extractCanonicalDatabaseSchema,
+  compareCanonicalSchemas,
+  extractSqliteBackupSha256,
+  verifySqliteBackup,
+  runSqliteBackup,
+  runSqliteRestore,
+} from './backup.mjs';

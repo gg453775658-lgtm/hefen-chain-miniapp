@@ -2,8 +2,58 @@ import { randomUUID } from 'node:crypto';
 import { BUILTIN_CATALOG, MAX_STOCK_QTY } from '../../catalog.mjs';
 import { Fault, bizDate, offsetDate, safeAdd, safeMul, safeSub } from '../../model.mjs';
 
+const ISO_TIMESTAMP_WITH_TZ_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+function toClockDate(now) {
+  if (now instanceof Date) return now;
+  if (now === undefined || now === null) return new Date();
+  return new Date(now);
+}
+
 function nowIso(now) {
-  return (now instanceof Date ? now : new Date()).toISOString();
+  return toClockDate(now).toISOString();
+}
+
+/**
+ * 规范化预占到期时间为统一毫秒时间戳与 UTC ISO-8601（YYYY-MM-DDTHH:mm:ss.sssZ）。
+ * 同一实际时刻的不同合法格式（如 Date、毫秒时间戳、无毫秒 Z、带毫秒 Z、±HH:MM 偏移）归一为相同口径，
+ * 任何实际时刻差异（哪怕 1 毫秒）均被精确区分；非法或缺失时区的时间戳返回 null。
+ */
+export function normalizeReservationExpiresAt(value) {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    if (!Number.isFinite(ms)) return null;
+    return { ms, iso: new Date(ms).toISOString() };
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    const ms = Math.trunc(value);
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return null;
+    return { ms, iso: d.toISOString() };
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!ISO_TIMESTAMP_WITH_TZ_RE.test(trimmed)) return null;
+    const ms = Date.parse(trimmed);
+    if (!Number.isFinite(ms)) return null;
+    return { ms, iso: new Date(ms).toISOString() };
+  }
+  return null;
+}
+
+/**
+ * 统一判断库存预占在指定时刻是否已到期（实际时间戳口径，与勾稽/双读/读取/释放/扣减完全一致）。
+ * 无法解析或缺少显式时区的非法 expires_at 一律视为已失效。
+ */
+export function isReservationExpired(expiresAt, now = new Date()) {
+  const clockMs = toClockDate(now).getTime();
+  if (!Number.isFinite(clockMs)) {
+    throw new RangeError('判断库存预占是否到期需要有效时钟时间');
+  }
+  const norm = normalizeReservationExpiresAt(expiresAt);
+  return !norm || norm.ms <= clockMs;
 }
 
 function parseJsonSafe(raw, fallback) {
@@ -77,20 +127,21 @@ export function createInventoryRepository(db) {
      * 并同步回补 inventory_balances.reserved_qty / available_qty，返回被释放的 orderId 列表。
      */
     releaseExpiredReservations(now = new Date(), { storeId = null } = {}) {
-      const ts = nowIso(now);
-      const expiredRows = storeId
+      const clock = toClockDate(now);
+      const ts = clock.toISOString();
+      const activeRows = storeId
         ? db.all(
             `SELECT * FROM inventory_reservations
-              WHERE store_id = ? AND status = 'active' AND expires_at <= ?
+              WHERE store_id = ? AND status = 'active'
               ORDER BY order_id ASC, ingredient_id ASC`,
-            [storeId, ts]
+            [storeId]
           )
         : db.all(
             `SELECT * FROM inventory_reservations
-              WHERE status = 'active' AND expires_at <= ?
-              ORDER BY store_id ASC, order_id ASC, ingredient_id ASC`,
-            [ts]
+              WHERE status = 'active'
+              ORDER BY store_id ASC, order_id ASC, ingredient_id ASC`
           );
+      const expiredRows = activeRows.filter(resv => isReservationExpired(resv.expires_at, clock));
 
       const affectedOrders = new Map();
       for (const resv of expiredRows) {
@@ -129,6 +180,11 @@ export function createInventoryRepository(db) {
      */
     reserveOrderUsage(orgId, storeId, orderId, usage, expiresAtIso, catalog, now = new Date()) {
       const ts = nowIso(now);
+      const normExpiresAt = normalizeReservationExpiresAt(expiresAtIso);
+      if (!normExpiresAt) {
+        throw new Fault('库存预占到期时间格式无效，必须提供带时区的 ISO-8601 时间或毫秒时间戳', 400);
+      }
+      const canonicalExpiresAt = normExpiresAt.iso;
       const needed = [];
       if (usage.grams > 0) {
         needed.push({ ingredientId: 'rice-pho', qty: usage.grams, isRice: true });
@@ -175,7 +231,7 @@ export function createInventoryRepository(db) {
             id, organization_id, store_id, order_id, ingredient_id, qty, status,
             expires_at, consumed_at, released_at, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, NULL, NULL, ?, ?)`,
-          [randomUUID(), orgId, storeId, orderId, item.ingredientId, item.qty, expiresAtIso, ts, ts]
+          [randomUUID(), orgId, storeId, orderId, item.ingredientId, item.qty, canonicalExpiresAt, ts, ts]
         );
       }
       return needed;
@@ -186,8 +242,9 @@ export function createInventoryRepository(db) {
      * 并写入 inventory_movements（movement_type = 'order_deduct'）。
      */
     consumeOrderReservations(orgId, storeId, order, now = new Date(), createdBy = null) {
-      const ts = nowIso(now);
-      const day = bizDate(now);
+      const clock = toClockDate(now);
+      const ts = clock.toISOString();
+      const day = bizDate(clock);
       const reservations = db.all(
         `SELECT * FROM inventory_reservations
           WHERE order_id = ? AND store_id = ? AND status = 'active'
@@ -207,7 +264,7 @@ export function createInventoryRepository(db) {
 
       const consumed = [];
       for (const resv of reservations) {
-        if (resv.expires_at <= ts) {
+        if (isReservationExpired(resv.expires_at, clock)) {
           throw new Fault('订单已过库存保留时间，请重新下单', 409);
         }
         const upd = db.run(
@@ -463,12 +520,13 @@ export function createInventoryRepository(db) {
     },
 
     listActiveReservationsByStore(storeId, now = new Date()) {
-      const ts = nowIso(now);
+      const clock = toClockDate(now);
       return db.all(
         `SELECT * FROM inventory_reservations
-          WHERE store_id = ? AND status = 'active' AND expires_at > ?`,
-        [storeId, ts]
-      );
+          WHERE store_id = ? AND status = 'active'
+          ORDER BY order_id ASC, ingredient_id ASC`,
+        [storeId]
+      ).filter(r => !isReservationExpired(r.expires_at, clock));
     },
 
     listBatchesByStore(storeId) {
@@ -494,16 +552,20 @@ export function createInventoryRepository(db) {
     },
 
     computeLiveAvailableByStore(storeId, now = new Date()) {
-      const ts = nowIso(now);
+      const clock = toClockDate(now);
       const balances = this.listBalancesByStore(storeId);
-      const expiredHoldRows = db.all(
-        `SELECT ingredient_id, COALESCE(SUM(qty), 0) AS expired_qty
+      const activeRows = db.all(
+        `SELECT ingredient_id, qty, expires_at
            FROM inventory_reservations
-          WHERE store_id = ? AND status = 'active' AND expires_at <= ?
-          GROUP BY ingredient_id`,
-        [storeId, ts]
+          WHERE store_id = ? AND status = 'active'`,
+        [storeId]
       );
-      const expiredByIng = new Map(expiredHoldRows.map(r => [r.ingredient_id, Number(r.expired_qty)]));
+      const expiredByIng = new Map();
+      for (const r of activeRows) {
+        if (isReservationExpired(r.expires_at, clock)) {
+          expiredByIng.set(r.ingredient_id, (expiredByIng.get(r.ingredient_id) || 0) + Number(r.qty || 0));
+        }
+      }
       const out = new Map();
       for (const bal of balances) {
         const expiredQty = expiredByIng.get(bal.ingredient_id) || 0;

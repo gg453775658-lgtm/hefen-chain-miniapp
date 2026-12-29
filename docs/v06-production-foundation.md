@@ -391,12 +391,22 @@ STORAGE_BACKEND=sqlite XUNWEI_DB_PATH=.data/pilot.sqlite DEMO_DB_PATH=.data/demo
 
 ---
 
-## 7. 未完成项（后续批次规划）
+## 7. 批次 D：JSON 导入、10 项勾稽与 WAL 热备（已完成）
 
-以下生产级基础设施能力尚未在批次 A/B/C 完成，按架构审查排期在后续批次推进：
+批次 D 已完成交付，详细流程、参数语义、10 项勾稽清单、源数据异常阻断、`demo.sqlite` / `pilot.sqlite` 分离约定、WAL 热备恢复与切流前检查单见专项文档 [v06-batchD-migration-guide.md](./v06-batchD-migration-guide.md)。
 
-- **批次 D — 旧 JSON 一次性导入、勾稽与回滚演练**：
-  - 建设 `scripts/import-legacy-json.mjs` 与 `scripts/verify-migration.mjs`，复用批次 C 的 `compareJsonAndSqlite` / `summarizeDomainState`，实现冻结写入 → 备份 → 建库迁移 → `schema=1` 导入 → 门店/商品/订单/金额分/库存三量/采购余额流水/五类差异/签收/结算/外键逐项勾稽；明确区分 `demo.sqlite` 与 `pilot.sqlite`，并补齐 WAL 模式一致性热备与恢复演练。
+核心交付入口：
+- 导入脚本：`scripts/db-import-json.mjs`（`npm run db:import`），引擎位于 `server/db/import-json.mjs`；
+- 勾稽核验：`scripts/db-verify-migration.mjs`（`npm run db:verify`），引擎位于 `server/db/reconcile.mjs`（复用并扩展批次 C `compareJsonAndSqlite` / `summarizeDomainState` / `extractDomainDetails`）；
+- WAL 一致性热备与恢复：`scripts/db-backup.mjs`（`npm run db:backup`，基于 `VACUUM INTO ?`）、`scripts/db-restore.mjs`（`npm run db:restore`），引擎位于 `server/db/backup.mjs`；
+- 自动化测试：`tests/batchD-migration-backup.test.mjs`。
+
+---
+
+## 8. 未完成项（后续批次规划）
+
+以下生产级基础设施能力尚未在批次 A/B/C/D 完成，按架构审查排期在后续批次推进：
+
 - **批次 E — XW-502 细粒度 RBAC、会话与审计联动**：
   - 基于 002/008 表落地独立个人账号、角色权限与组织/门店范围校验、数据库持久化不透明会话（员工 8h/闲置 30min、顾客 `<=7` 天、登出/禁用/改密撤销）、密码 `scrypt`/`argon2id` 与微信 OpenID 绑定，关键操作与 `audit_logs` 同事务落库。
 - **批次 F — 并发安全、压测与恢复验收**：

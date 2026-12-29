@@ -290,6 +290,7 @@ export function createCatalogRepository(db) {
       const ts = nowIso(now);
       const next = {
         ...current,
+        cutoverLocked: true,
         businessWriteCount: count,
         lastBusinessWriteAt: ts,
         lastBusinessWriteAction: String(action || 'business.write'),

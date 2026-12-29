@@ -43,7 +43,11 @@ import { createOrdersRepository } from './repositories/orders.mjs';
 import { createLedgerRepository } from './repositories/ledger.mjs';
 import { createIdempotencyRepository } from './repositories/idempotency.mjs';
 import { createCatalogRepository, DEFAULT_ORG_ID } from './repositories/catalog.mjs';
-import { createInventoryRepository } from './repositories/inventory.mjs';
+import {
+  createInventoryRepository,
+  isReservationExpired,
+  normalizeReservationExpiresAt,
+} from './repositories/inventory.mjs';
 import { createProcurementRepository } from './repositories/procurement.mjs';
 import { createPaymentsRepository } from './repositories/payments.mjs';
 import { createAuditRepository } from './repositories/audit.mjs';
@@ -486,7 +490,13 @@ export function exportSqliteStateProjection(
     let riceGrams = 0;
     const ingredients = {};
     const supplies = {};
+    const balanceSnapshot = {};
     for (const b of balances) {
+      balanceSnapshot[b.ingredient_id] = {
+        onHandQty: b.on_hand_qty,
+        reservedQty: b.reserved_qty,
+        availableQty: b.available_qty,
+      };
       if (b.ingredient_id === 'rice-pho') {
         riceGrams = b.on_hand_qty;
       } else if (ingIds.has(b.ingredient_id)) {
@@ -497,15 +507,34 @@ export function exportSqliteStateProjection(
     }
 
     const holds = {};
-    const activeResvs = invRepo.listActiveReservationsByStore(store.id, clock);
-    for (const r of activeResvs) {
+    const expiredActiveReservations = {};
+    const clockMs = clock.getTime();
+    const allStoreActiveResvs = db.all(
+      `SELECT * FROM inventory_reservations
+        WHERE store_id = ? AND status = 'active'
+        ORDER BY order_id ASC, ingredient_id ASC`,
+      [store.id]
+    );
+    for (const r of allStoreActiveResvs) {
+      const normExp = normalizeReservationExpiresAt(r.expires_at);
+      if (!normExp || normExp.ms <= clockMs) {
+        expiredActiveReservations[r.ingredient_id] =
+          (expiredActiveReservations[r.ingredient_id] || 0) + Number(r.qty || 0);
+        continue;
+      }
+      const expMs = normExp.ms;
+      const expIso = normExp.iso;
       if (!holds[r.order_id]) {
-        holds[r.order_id] = { grams: 0, ingredients: {}, expiresAt: Date.parse(r.expires_at) };
+        holds[r.order_id] = { grams: 0, ingredients: {}, expiresAt: expMs, itemExpiresAt: {} };
+      }
+      holds[r.order_id].itemExpiresAt[r.ingredient_id] = expIso;
+      if (expMs < holds[r.order_id].expiresAt) {
+        holds[r.order_id].expiresAt = expMs;
       }
       if (r.ingredient_id === 'rice-pho') {
-        holds[r.order_id].grams = r.qty;
-      } else if (ingIds.has(r.ingredient_id)) {
-        holds[r.order_id].ingredients[r.ingredient_id] = r.qty;
+        holds[r.order_id].grams += r.qty;
+      } else {
+        holds[r.order_id].ingredients[r.ingredient_id] = (holds[r.order_id].ingredients[r.ingredient_id] || 0) + r.qty;
       }
     }
 
@@ -582,6 +611,8 @@ export function exportSqliteStateProjection(
       supplies,
       batches: batchRecords,
       movements,
+      balanceSnapshot,
+      expiredActiveReservations,
     };
   }
 
@@ -656,6 +687,16 @@ export function createSqliteStoreService({
         ) {
           patch.boundSqlitePath = storageBinding.sqlitePath;
         }
+        if (
+          typeof storageBinding.recoveryEpoch === 'string' &&
+          storageBinding.recoveryEpoch.trim() &&
+          !meta.recoveryEpoch
+        ) {
+          patch.recoveryEpoch = storageBinding.recoveryEpoch.trim();
+          patch.recoveryEpochSeq = Number.isSafeInteger(storageBinding.recoveryEpochSeq) && storageBinding.recoveryEpochSeq >= 0
+            ? storageBinding.recoveryEpochSeq
+            : 0;
+        }
         if (Object.keys(patch).length > 0) {
           catRepo.updateOrganizationMetadata(orgId, patch, now());
         }
@@ -698,6 +739,8 @@ export function createSqliteStoreService({
         lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
         lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
         lastBusinessWriteId: meta.lastBusinessWriteId || null,
+        recoveryEpoch: typeof meta.recoveryEpoch === 'string' && meta.recoveryEpoch.trim() ? meta.recoveryEpoch.trim() : null,
+        recoveryEpochSeq: Number.isSafeInteger(meta.recoveryEpochSeq) && meta.recoveryEpochSeq >= 0 ? meta.recoveryEpochSeq : 0,
         schemaVersion: migrationResult.currentVersion,
       });
       lastNotifiedWriteCount = count;
@@ -852,17 +895,20 @@ export function createSqliteStoreService({
     const ts = clock.toISOString();
     const expiredEntries = invRepo.releaseExpiredReservations(clock, { storeId });
 
-    // 同时检查超过 HOLD_MS 但尚未标 expired 的待付款订单
-    const cutoffIso = new Date(clock.getTime() - HOLD_MS).toISOString();
-    const staleOrders = storeId
+    // 同时检查超过 HOLD_MS 但尚未标 expired 的待付款订单（按实际时间戳比较，与 pendingExpired 口径一致）
+    const cutoffMs = clock.getTime() - HOLD_MS;
+    const pendingOrders = storeId
       ? tx.all(
-          "SELECT id, store_id, order_no FROM orders WHERE store_id = ? AND status = 'pending_payment' AND created_at <= ?",
-          [storeId, cutoffIso]
+          "SELECT id, store_id, order_no, created_at FROM orders WHERE store_id = ? AND status = 'pending_payment'",
+          [storeId]
         )
       : tx.all(
-          "SELECT id, store_id, order_no FROM orders WHERE status = 'pending_payment' AND created_at <= ?",
-          [cutoffIso]
+          "SELECT id, store_id, order_no, created_at FROM orders WHERE status = 'pending_payment'"
         );
+    const staleOrders = pendingOrders.filter(row => {
+      const created = normalizeReservationExpiresAt(row.created_at);
+      return Boolean(created && created.ms <= cutoffMs);
+    });
 
     const expiredOrderIds = new Map();
     for (const item of expiredEntries) {
@@ -928,7 +974,7 @@ export function createSqliteStoreService({
       const catRepo = createCatalogRepository(db);
       const meta = catRepo.getOrganizationMetadata(orgId);
       const businessWriteCount = Number.isSafeInteger(meta.businessWriteCount) ? meta.businessWriteCount : 0;
-      const locked = businessWriteCount > 0;
+      const locked = Boolean(meta.cutoverLocked) || businessWriteCount > 0;
       return {
         locked,
         rollbackAllowed: !locked,
@@ -939,8 +985,15 @@ export function createSqliteStoreService({
         lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
         lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
         lastBusinessWriteId: meta.lastBusinessWriteId || null,
+        recoveryEpoch: typeof meta.recoveryEpoch === 'string' && meta.recoveryEpoch.trim() ? meta.recoveryEpoch.trim() : null,
+        recoveryEpochSeq: Number.isSafeInteger(meta.recoveryEpochSeq) && meta.recoveryEpochSeq >= 0 ? meta.recoveryEpochSeq : 0,
+        lastRecovery: meta.lastRecovery && typeof meta.lastRecovery === 'object' ? meta.lastRecovery : null,
         reason: locked
-          ? `SQLite 已产生 ${businessWriteCount} 次业务写入（最近一次：${meta.lastBusinessWriteAction || 'unknown'} @ ${meta.lastBusinessWriteAt || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`
+          ? (
+              businessWriteCount > 0
+                ? `SQLite 已产生 ${businessWriteCount} 次业务写入（最近一次：${meta.lastBusinessWriteAction || 'unknown'} @ ${meta.lastBusinessWriteAt || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`
+                : 'SQLite 环境已锁定正式切流保护（历史恢复或重导不得自动解除），禁止回滚至 JSON 写入路径'
+            )
           : 'SQLite 尚未产生业务写入，允许安全回退至 JSON',
       };
     },
@@ -1250,7 +1303,12 @@ export function createSqliteStoreService({
       }
 
       // 2) 权限通过后再清理该订单可能已超时的预占（独立短事务落库 expired 并同步业务写入清单，防止后续 409 回滚丢失超时状态）
-      if (preOrder.status === 'pending_payment' && pendingExpired(preApi, clock)) {
+      const hasExpiredActiveResv = preOrder.status === 'pending_payment' && db.all(
+        `SELECT expires_at FROM inventory_reservations
+          WHERE order_id = ? AND store_id = ? AND status = 'active'`,
+        [preOrder.id, preOrder.storeId]
+      ).some(r => isReservationExpired(r.expires_at, clock));
+      if (preOrder.status === 'pending_payment' && (pendingExpired(preApi, clock) || hasExpiredActiveResv)) {
         runServiceTx(tx => {
           expireTimedOutOrdersOnTx(tx, clock, { storeId: preOrder.storeId });
         });
