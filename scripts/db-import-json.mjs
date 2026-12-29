@@ -36,6 +36,14 @@ export function parseDbImportArgs(argv, env = process.env) {
       opts.allowOverwriteBusinessData = true;
     } else if (arg === '--no-verify') {
       opts.verify = false;
+    } else if (arg === '--expected-sha256') {
+      const val = argv[++i];
+      if (!val) throw new Error('--expected-sha256 缺少摘要值');
+      opts.expectedSourceSha256 = val;
+    } else if (arg.startsWith('--expected-sha256=')) {
+      const val = arg.slice('--expected-sha256='.length);
+      if (!val.trim()) throw new Error('--expected-sha256 缺少摘要值');
+      opts.expectedSourceSha256 = val;
     } else if (arg === '--json') {
       opts.json = true;
     } else if (arg === '--source' || arg === '--src' || arg === '--from') {
@@ -77,6 +85,12 @@ export function parseDbImportArgs(argv, env = process.env) {
     }
   }
 
+  if (!opts.dryRun && opts.verify === false) {
+    throw new JsonImportError('正式导入禁止传入 --no-verify 跳过强制勾稽验收', {
+      code: 'ERR_IMPORT_VERIFY_MANDATORY',
+    });
+  }
+
   return opts;
 }
 
@@ -104,7 +118,7 @@ function formatImportHumanSummary(result) {
 function printUsage() {
   console.log(
     [
-      '用法: node scripts/db-import-json.mjs --source <.data/demo.json> --db <.data/pilot.sqlite> [--dry-run] [--force] [--allow-overwrite-business-data] [--backup-dir backups] [--report report.json] [--json]',
+      '用法: node scripts/db-import-json.mjs --source <.data/demo.json> --db <.data/pilot.sqlite> [--dry-run] [--force] [--allow-overwrite-business-data] [--expected-sha256 <sha256>] [--backup-dir backups] [--report report.json] [--json]',
       '说明:',
       '  --dry-run                        仅校验源 JSON 异常并预演导入计划，不创建或修改目标 SQLite',
       '  --force                          允许覆盖已有数据但 businessWriteCount=0 的非空目标库（先自动热备）',

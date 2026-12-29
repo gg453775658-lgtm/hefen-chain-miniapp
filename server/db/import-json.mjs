@@ -1,15 +1,19 @@
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { dirname, resolve } from 'node:path';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { catalog as defaultCatalog, BUILTIN_CATALOG, loadCatalog } from '../catalog.mjs';
 import { bizDate, getStoreOps, offsetDate, safeSub, safeSum } from '../model.mjs';
@@ -36,6 +40,7 @@ import {
 } from './reconcile.mjs';
 import {
   DEFAULT_SQLITE_BACKUP_DIR,
+  isUnsupportedFsyncError,
   runSqliteBackup,
 } from './backup.mjs';
 import { DEFAULT_ORG_ID, createCatalogRepository } from './repositories/catalog.mjs';
@@ -56,6 +61,7 @@ import { createAuditRepository } from './repositories/audit.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const DEFAULT_JSON_SOURCE_PATH = resolve(root, '.data/demo.json');
+const EMBEDDED_JSON_SHA256_RE = /-sha256-([0-9a-f]{64})\.json$/i;
 
 export class JsonImportError extends Error {
   constructor(message, { code = 'ERR_JSON_IMPORT_FAILED', details = null } = {}) {
@@ -63,6 +69,62 @@ export class JsonImportError extends Error {
     this.name = 'JsonImportError';
     this.code = code;
     this.details = details;
+  }
+}
+
+function extractJsonSnapshotSha256(filePath) {
+  if (!filePath || typeof filePath !== 'string') return null;
+  const m = basename(filePath).match(EMBEDDED_JSON_SHA256_RE);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function computeBufSha256(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function captureSourceSnapshot(filePath) {
+  const abs = resolve(filePath);
+  const stBefore = statSync(abs);
+  let real = abs;
+  try { real = realpathSync(abs); } catch { /* ignore */ }
+  const rawBuf = readFileSync(abs);
+  const stAfter = statSync(abs);
+  if (stBefore.ino !== stAfter.ino || stBefore.dev !== stAfter.dev || stBefore.size !== stAfter.size || stBefore.mtimeMs !== stAfter.mtimeMs) {
+    throw new JsonImportError(
+      `源 JSON 文件 ${abs} 在读取期间发生并发修改，请先停止源端写入或使用不可变封存快照后再执行导入`,
+      { code: 'ERR_SOURCE_MODIFIED_DURING_IMPORT', details: { sourcePath: abs } }
+    );
+  }
+  return {
+    abs,
+    real,
+    dev: stAfter.dev,
+    ino: stAfter.ino,
+    size: stAfter.size,
+    mtimeMs: stAfter.mtimeMs,
+    rawBuf,
+    sha256: computeBufSha256(rawBuf),
+    embeddedSha256: extractJsonSnapshotSha256(abs),
+  };
+}
+
+function fsyncPathChecked(targetPath, { isDirectory = false } = {}) {
+  let fd;
+  try {
+    const flags = !isDirectory && process.platform === 'win32' ? 'r+' : 'r';
+    fd = openSync(targetPath, flags);
+    fsyncSync(fd);
+  } catch (err) {
+    if (!isUnsupportedFsyncError(err, { isDirectory })) {
+      throw new JsonImportError(
+        `导入落盘持久化刷盘（fsync）失败（${err?.code || 'ERR'}）：${targetPath}: ${err?.message || err}`,
+        { code: 'ERR_IMPORT_DURABILITY_FAILED', details: { targetPath, fsErrorCode: err?.code || null } }
+      );
+    }
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -100,18 +162,49 @@ function tryChmod(targetPath, mode) {
 }
 
 /**
- * 只读检查目标 SQLite 数据库现状（绝不创建文件或修改原库）。
+ * 只读检查目标 SQLite 数据库现状（绝不创建文件或修改原库），
+ * 同步合并 SQLite 目录与跨目录 JSON 清单的切流状态。
  */
-export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID } = {}) {
+export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID, sourcePath = null } = {}) {
   const absPath = resolve(dbPath);
   const manifestPath = deriveStorageStatePath(absPath);
   const manifest = manifestPath ? readStorageManifest(manifestPath) : null;
   const manifestApplies = Boolean(
     manifest && (!manifest.sqlitePath || manifest.sqlitePath === absPath)
   );
-  const manifestLocked = Boolean(
-    manifestApplies && (manifest.cutoverLocked || manifest.businessWriteCount > 0)
+
+  const readLinkedJsonManifest = candidateJsonPath => {
+    if (!candidateJsonPath) return { jsonManifestPath: null, jsonManifest: null, jsonManifestApplies: false };
+    const jp = deriveStorageStatePath(candidateJsonPath);
+    if (!jp || jp === manifestPath) return { jsonManifestPath: null, jsonManifest: null, jsonManifestApplies: false };
+    const jm = readStorageManifest(jp);
+    const applies = Boolean(jm && (!jm.sqlitePath || jm.sqlitePath === absPath));
+    return {
+      jsonManifestPath: applies ? jp : null,
+      jsonManifest: applies ? jm : null,
+      jsonManifestApplies: applies,
+    };
+  };
+
+  const initialLinked = readLinkedJsonManifest(
+    (manifestApplies && manifest.jsonPath) || sourcePath || null
   );
+  const combinedManifestWrites = Math.max(
+    manifestApplies ? (manifest.businessWriteCount || 0) : 0,
+    initialLinked.jsonManifestApplies ? (initialLinked.jsonManifest.businessWriteCount || 0) : 0
+  );
+  const manifestLocked = Boolean(
+    (manifestApplies && (manifest.cutoverLocked || manifest.businessWriteCount > 0)) ||
+    (initialLinked.jsonManifestApplies && (initialLinked.jsonManifest.cutoverLocked || initialLinked.jsonManifest.businessWriteCount > 0))
+  );
+  const initialStorageId =
+    (manifestApplies ? manifest.storageId : null) ||
+    (initialLinked.jsonManifestApplies ? initialLinked.jsonManifest.storageId : null) ||
+    null;
+  const initialBoundJsonPath =
+    (manifestApplies ? manifest.jsonPath : null) ||
+    (initialLinked.jsonManifestApplies ? initialLinked.jsonManifest.jsonPath : null) ||
+    null;
 
   if (!existsSync(absPath)) {
     return {
@@ -119,12 +212,18 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID } = {}) {
       emptyFile: false,
       hasSchema: false,
       hasData: false,
-      businessWriteCount: manifestLocked ? manifest.businessWriteCount : 0,
+      businessWriteCount: manifestLocked ? combinedManifestWrites : 0,
       cutoverLocked: manifestLocked,
       seededDemoData: false,
       importedFromJson: null,
+      storageId: initialStorageId,
+      boundJsonPath: initialBoundJsonPath,
+      boundSqlitePath: manifestApplies ? manifest.sqlitePath : null,
       manifestPath: manifestApplies ? manifestPath : null,
       manifest: manifestApplies ? manifest : null,
+      jsonManifestPath: initialLinked.jsonManifestPath,
+      jsonManifest: initialLinked.jsonManifest,
+      recoveryHistory: (manifestApplies ? manifest.recoveryHistory : null) || (initialLinked.jsonManifestApplies ? initialLinked.jsonManifest.recoveryHistory : null) || [],
       counts: { orders: 0, procurement: 0, retailLedger: 0, batches: 0 },
     };
   }
@@ -136,12 +235,18 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID } = {}) {
       emptyFile: true,
       hasSchema: false,
       hasData: false,
-      businessWriteCount: manifestLocked ? manifest.businessWriteCount : 0,
+      businessWriteCount: manifestLocked ? combinedManifestWrites : 0,
       cutoverLocked: manifestLocked,
       seededDemoData: false,
       importedFromJson: null,
+      storageId: initialStorageId,
+      boundJsonPath: initialBoundJsonPath,
+      boundSqlitePath: manifestApplies ? manifest.sqlitePath : null,
       manifestPath: manifestApplies ? manifestPath : null,
       manifest: manifestApplies ? manifest : null,
+      jsonManifestPath: initialLinked.jsonManifestPath,
+      jsonManifest: initialLinked.jsonManifest,
+      recoveryHistory: (manifestApplies ? manifest.recoveryHistory : null) || (initialLinked.jsonManifestApplies ? initialLinked.jsonManifest.recoveryHistory : null) || [],
       counts: { orders: 0, procurement: 0, retailLedger: 0, batches: 0 },
     };
   }
@@ -152,18 +257,28 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID } = {}) {
       roDb.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name)
     );
     const hasSchema = tables.has('organizations') && tables.has('orders') && tables.has('purchase_orders');
+    const schemaVersion = tables.has('schema_migrations')
+      ? Number(roDb.get('SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations')?.v ?? 0)
+      : 0;
     if (!hasSchema) {
       return {
         exists: true,
         emptyFile: false,
         hasSchema: false,
         hasData: false,
-        businessWriteCount: manifestLocked ? manifest.businessWriteCount : 0,
+        schemaVersion,
+        businessWriteCount: manifestLocked ? combinedManifestWrites : 0,
         cutoverLocked: manifestLocked,
         seededDemoData: false,
         importedFromJson: null,
+        storageId: initialStorageId,
+        boundJsonPath: initialBoundJsonPath,
+        boundSqlitePath: manifestApplies ? manifest.sqlitePath : null,
         manifestPath: manifestApplies ? manifestPath : null,
         manifest: manifestApplies ? manifest : null,
+        jsonManifestPath: initialLinked.jsonManifestPath,
+        jsonManifest: initialLinked.jsonManifest,
+        recoveryHistory: (manifestApplies ? manifest.recoveryHistory : null) || (initialLinked.jsonManifestApplies ? initialLinked.jsonManifest.recoveryHistory : null) || [],
         counts: { orders: 0, procurement: 0, retailLedger: 0, batches: 0 },
       };
     }
@@ -171,9 +286,24 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID } = {}) {
     const catRepo = createCatalogRepository(roDb);
     const orgRow = roDb.get('SELECT id FROM organizations WHERE id = ?', [orgId]);
     const meta = orgRow ? catRepo.getOrganizationMetadata(orgId) : {};
+    const dbBoundJsonPath = typeof meta.boundJsonPath === 'string' && meta.boundJsonPath.trim() ? resolve(meta.boundJsonPath.trim()) : null;
+    const dbBoundSqlitePath = typeof meta.boundSqlitePath === 'string' && meta.boundSqlitePath.trim() ? resolve(meta.boundSqlitePath.trim()) : null;
+    const linked = initialLinked.jsonManifestApplies
+      ? initialLinked
+      : readLinkedJsonManifest(dbBoundJsonPath);
+
     const sqliteWrites = Number.isSafeInteger(meta.businessWriteCount) ? meta.businessWriteCount : 0;
-    const businessWriteCount = Math.max(sqliteWrites, manifestLocked ? manifest.businessWriteCount : 0);
-    const cutoverLocked = businessWriteCount > 0 || manifestLocked;
+    const sqliteCutoverLocked = Boolean(meta.cutoverLocked || sqliteWrites > 0);
+    const allManifestWrites = Math.max(
+      manifestApplies ? (manifest.businessWriteCount || 0) : 0,
+      linked.jsonManifestApplies ? (linked.jsonManifest.businessWriteCount || 0) : 0
+    );
+    const anyManifestLocked = Boolean(
+      (manifestApplies && (manifest.cutoverLocked || manifest.businessWriteCount > 0)) ||
+      (linked.jsonManifestApplies && (linked.jsonManifest.cutoverLocked || linked.jsonManifest.businessWriteCount > 0))
+    );
+    const businessWriteCount = Math.max(sqliteWrites, allManifestWrites);
+    const cutoverLocked = sqliteCutoverLocked || businessWriteCount > 0 || anyManifestLocked;
 
     const counts = {
       orders: Number(roDb.get('SELECT COUNT(*) AS c FROM orders')?.c ?? 0),
@@ -194,14 +324,38 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID } = {}) {
       emptyFile: false,
       hasSchema: true,
       hasData,
+      schemaVersion,
       businessWriteCount,
       sqliteBusinessWriteCount: sqliteWrites,
       cutoverLocked,
+      lastBusinessWriteAt: typeof meta.lastBusinessWriteAt === 'string'
+        ? meta.lastBusinessWriteAt
+        : ((manifestApplies ? manifest.lastBusinessWriteAt : null) || (linked.jsonManifestApplies ? linked.jsonManifest.lastBusinessWriteAt : null) || null),
+      lastBusinessWriteAction: typeof meta.lastBusinessWriteAction === 'string'
+        ? meta.lastBusinessWriteAction
+        : ((manifestApplies ? manifest.lastBusinessWriteAction : null) || (linked.jsonManifestApplies ? linked.jsonManifest.lastBusinessWriteAction : null) || null),
+      lastBusinessWriteId: typeof meta.lastBusinessWriteId === 'string'
+        ? meta.lastBusinessWriteId
+        : ((manifestApplies ? manifest.lastBusinessWriteId : null) || (linked.jsonManifestApplies ? linked.jsonManifest.lastBusinessWriteId : null) || null),
       seededDemoData: Boolean(meta.seededDemoData),
       importedFromJson: meta.importedFromJson || null,
-      storageId: typeof meta.storageId === 'string' ? meta.storageId : (manifestApplies ? manifest.storageId : null),
+      storageId: typeof meta.storageId === 'string' && meta.storageId.trim()
+        ? meta.storageId.trim()
+        : ((manifestApplies ? manifest.storageId : null) || (linked.jsonManifestApplies ? linked.jsonManifest.storageId : null) || null),
+      boundJsonPath: dbBoundJsonPath || initialBoundJsonPath,
+      boundSqlitePath: dbBoundSqlitePath || (manifestApplies ? manifest.sqlitePath : null),
       manifestPath: manifestApplies ? manifestPath : null,
       manifest: manifestApplies ? manifest : null,
+      jsonManifestPath: linked.jsonManifestPath,
+      jsonManifest: linked.jsonManifest,
+      recoveryHistory: [
+        ...(Array.isArray(meta.recoveryHistory) ? meta.recoveryHistory : []),
+        ...(manifestApplies && Array.isArray(manifest.recoveryHistory) ? manifest.recoveryHistory : []),
+        ...(linked.jsonManifestApplies && Array.isArray(linked.jsonManifest.recoveryHistory) ? linked.jsonManifest.recoveryHistory : []),
+      ].reduce((acc, rec) => {
+        if (rec && rec.recoveryId && !acc.some(x => x.recoveryId === rec.recoveryId)) acc.push(rec);
+        return acc;
+      }, []),
       counts,
     };
   } finally {
@@ -218,6 +372,12 @@ function executeImportInSingleTransaction(
     orgId,
     sourcePath,
     sourceSha256,
+    targetDbPath,
+    storageId = null,
+    boundJsonPath = null,
+    cutoverLocked = false,
+    recoveryRecord = null,
+    recoveryHistory = [],
     initialWalletFen = DEFAULT_INITIAL_WALLET_FEN,
     _injectFaultAfterStep = null,
   }
@@ -1054,6 +1214,8 @@ function executeImportInSingleTransaction(
       }
 
       // Inventory batches & inbound batch_movements
+      const importedPoBatchQtyByKey = new Map();
+      const importedPoMovDeltaByKey = new Map();
       for (const b of inv.batches || []) {
         const stage = b.receiptStage === 'reship' ? 'reship' : 'initial';
         let sourceType;
@@ -1061,6 +1223,12 @@ function executeImportInSingleTransaction(
         if (b.orderId) {
           sourceType = stage === 'reship' ? 'reship_receipt' : 'purchase_receipt';
           sourceId = stage === 'reship' ? reshipReceiptIdByPoId.get(b.orderId) : initialReceiptIdByPoId.get(b.orderId);
+          if (!sourceId) {
+            throw new JsonImportError(
+              `入库批次(${b.batchNo})关联采购单(${b.orderId})缺少 ${stage} 阶段签收单，拒绝导入`,
+              { code: 'ERR_IMPORT_RECEIPT_BATCH_MISMATCH' }
+            );
+          }
         } else {
           sourceType = 'initial';
           sourceId = tx.get('SELECT id FROM inventory_balances WHERE store_id = ? AND ingredient_id = ?', [store.id, b.productId])?.id;
@@ -1097,6 +1265,10 @@ function executeImportInSingleTransaction(
           ) VALUES (?, ?, ?, ?, 'inbound', ?, ?, ?, ?, ?)`,
           [randomUUID(), batchId, store.id, b.productId, initialQty, initialQty, sourceType, sourceId, receivedAt]
         );
+        if (b.orderId) {
+          const bk = `${sourceId}|${stage}|${b.productId}`;
+          importedPoBatchQtyByKey.set(bk, (importedPoBatchQtyByKey.get(bk) || 0) + initialQty);
+        }
         importedInvBatchesCount += 1;
       }
 
@@ -1141,13 +1313,37 @@ function executeImportInSingleTransaction(
           noteObj = { orderId: m.orderId, number: m.number || '' };
         } else if (m.kind === 'supply_receipt' || m.kind === 'supply_reship_receipt') {
           const isReship = m.kind === 'supply_reship_receipt';
+          const stage = isReship ? 'reship' : 'initial';
           movementType = isReship ? 'reship_receipt' : 'purchase_receipt';
           ingredientId = m.productId;
-          qtyDelta = ingredientId === 'rice-pho'
-            ? (Number.isSafeInteger(m.grams) && m.grams !== 0 ? m.grams : m.qty * caseGrams)
-            : m.qty;
           sourceType = isReship ? 'reship_receipt' : 'purchase_receipt';
           sourceId = isReship ? reshipReceiptIdByPoId.get(m.orderId) : initialReceiptIdByPoId.get(m.orderId);
+          if (!sourceId) {
+            throw new JsonImportError(
+              `采购入库流水(${m.kind})关联采购单(${m.orderId})缺少 ${stage} 阶段签收单，拒绝导入`,
+              { code: 'ERR_IMPORT_RECEIPT_BATCH_MISMATCH' }
+            );
+          }
+          if (ingredientId === 'rice-pho') {
+            const expectedGrams = Number.isSafeInteger(m.qty) ? m.qty * caseGrams : NaN;
+            if (!Number.isSafeInteger(m.qty) || m.qty <= 0 || !Number.isSafeInteger(expectedGrams) || !Number.isSafeInteger(m.grams) || m.grams !== expectedGrams) {
+              throw new JsonImportError(
+                `河粉入库流水箱数与克数换算不一致（qty=${m.qty}, grams=${m.grams}, caseGrams=${caseGrams}），拒绝导入`,
+                { code: 'ERR_IMPORT_RECEIPT_BATCH_MISMATCH' }
+              );
+            }
+            qtyDelta = m.grams;
+          } else {
+            if (!Number.isSafeInteger(m.qty) || m.qty <= 0 || (m.grams !== undefined && m.grams !== 0)) {
+              throw new JsonImportError(
+                `非河粉物料(${ingredientId})入库流水数量或克数异常（qty=${m.qty}, grams=${m.grams}），拒绝导入`,
+                { code: 'ERR_IMPORT_RECEIPT_BATCH_MISMATCH' }
+              );
+            }
+            qtyDelta = m.qty;
+          }
+          const mk = `${sourceId}|${stage}|${ingredientId}`;
+          importedPoMovDeltaByKey.set(mk, (importedPoMovDeltaByKey.get(mk) || 0) + qtyDelta);
           noteObj = { orderId: m.orderId, number: m.number || '', productId: m.productId, qty: m.qty, grams: m.grams ?? 0 };
         } else {
           continue;
@@ -1167,6 +1363,33 @@ function executeImportInSingleTransaction(
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
           [randomUUID(), orgId, store.id, ingredientId, movementType, qtyDelta, balanceAfter, sourceType, sourceId, movDate, JSON.stringify(noteObj), movAt]
         );
+      }
+
+      // Defensive cross-check inside transaction: receipt_items vs imported batches vs imported movements
+      const storeReceiptLines = tx.all(
+        `SELECT pr.id AS receipt_id, pr.stage, pi.supply_code AS product_id, ri.received_qty
+           FROM purchase_receipts pr
+           JOIN receipt_items ri ON ri.receipt_id = pr.id
+           JOIN purchase_items pi ON pi.id = ri.purchase_item_id
+          WHERE pr.store_id = ?`,
+        [store.id]
+      );
+      const expectedReceiptByKey = new Map();
+      for (const rl of storeReceiptLines) {
+        expectedReceiptByKey.set(`${rl.receipt_id}|${rl.stage}|${rl.product_id}`, Number(rl.received_qty));
+      }
+      for (const key of new Set([...expectedReceiptByKey.keys(), ...importedPoBatchQtyByKey.keys(), ...importedPoMovDeltaByKey.keys()])) {
+        const [, stage, productId] = key.split('|');
+        const expQty = expectedReceiptByKey.get(key) ?? 0;
+        const actBatchQty = importedPoBatchQtyByKey.get(key) ?? 0;
+        const actMovDelta = importedPoMovDeltaByKey.get(key) ?? 0;
+        const expMovDelta = productId === 'rice-pho' ? expQty * caseGrams : expQty;
+        if (!Number.isSafeInteger(expMovDelta) || actBatchQty !== expQty || actMovDelta !== expMovDelta) {
+          throw new JsonImportError(
+            `门店 ${store.id} ${stage} 阶段物料 ${productId} 签收数量(${expQty})与入库批次(${actBatchQty})/库存流水(${actMovDelta} vs 期望 ${expMovDelta})不一致，已回滚导入`,
+            { code: 'ERR_IMPORT_RECEIPT_BATCH_MISMATCH' }
+          );
+        }
       }
     }
 
@@ -1191,26 +1414,33 @@ function executeImportInSingleTransaction(
 
     // 9) Update organization metadata:
     //    - seededDemoData = true (prevents duplicate demo seeding on first SQLite server start)
-    //    - businessWriteCount stays 0 (preserves Batch C rollback window before cutover)
+    //    - storageId & boundSqlitePath establish authentic project storage identity
+    //    - cutoverLocked inherits prior cutover protection (NEVER resets true -> false on danger re-import)
+    //    - businessWriteCount stays 0 (preserves Batch C rollback window before cutover; after danger re-import cutoverLocked remains true)
     //    - importedFromJson records sourceSha256 for idempotent re-import detection
-    catRepo.updateOrganizationMetadata(
-      orgId,
-      {
-        seededDemoData: true,
-        businessWriteCount: 0,
-        lastBusinessWriteAt: null,
-        lastBusinessWriteAction: null,
-        lastBusinessWriteId: null,
-        importedFromJson: {
-          schema: jsonState.schema,
-          sourceSha256,
-          sourcePath,
-          importedAt: nowIsoStr,
-          counts: importedCounts,
-        },
+    const orgMetaPatch = {
+      seededDemoData: true,
+      storageId: storageId || randomUUID(),
+      boundSqlitePath: targetDbPath || null,
+      ...(boundJsonPath ? { boundJsonPath } : {}),
+      cutoverLocked: Boolean(cutoverLocked),
+      businessWriteCount: 0,
+      lastBusinessWriteAt: null,
+      lastBusinessWriteAction: null,
+      lastBusinessWriteId: null,
+      importedFromJson: {
+        schema: jsonState.schema,
+        sourceSha256,
+        sourcePath,
+        importedAt: nowIsoStr,
+        counts: importedCounts,
       },
-      clock
-    );
+      ...(recoveryRecord ? { lastRecovery: recoveryRecord } : {}),
+      ...(Array.isArray(recoveryHistory) && recoveryHistory.length > 0
+        ? { recoveryHistory: recoveryHistory.slice(-20) }
+        : {}),
+    };
+    catRepo.updateOrganizationMetadata(orgId, orgMetaPatch, clock);
 
     // 10) Record single transactional audit log entry
     auditRepo.appendAuditLog(
@@ -1226,23 +1456,51 @@ function executeImportInSingleTransaction(
           schema: jsonState.schema,
           sourceSha256,
           counts: importedCounts,
+          cutoverLocked: Boolean(cutoverLocked),
+          ...(recoveryRecord ? { recovery: recoveryRecord } : {}),
         },
       },
       clock
     );
 
-    return importedCounts;
+    if (_injectFaultAfterStep === 'reconcile_drift') {
+      tx.run(
+        `UPDATE inventory_balances
+            SET on_hand_qty = on_hand_qty + 1,
+                available_qty = available_qty + 1
+          WHERE store_id = (SELECT id FROM stores ORDER BY id ASC LIMIT 1)
+            AND ingredient_id = 'rice-pho'`
+      );
+    }
+
+    // 11) Mandatory pre-commit reconciliation inside transaction:
+    //     any mismatch rolls back ALL business rows, importedFromJson fingerprint, and success audit log!
+    const reconciliation = reconcileJsonAndSqlite(jsonState, tx, {
+      catalog,
+      now: clock,
+      orgId,
+    });
+    if (!reconciliation.ok) {
+      throw new JsonImportError(
+        `提交前强制勾稽核验未通过（差异数=${reconciliation.diffCount}），已整体回滚事务且原目标库保持未动`,
+        {
+          code: 'ERR_POST_IMPORT_RECONCILE_FAILED',
+          details: { reconciliation },
+        }
+      );
+    }
+
+    return { importedCounts, reconciliation };
   });
 }
 
 /**
  * 将 JSON 状态（schema=1）安全导入 SQLite：
- * - 导入前完整校验 schema 版本、state-validate 与五类异常（发现异常出报告并拒绝导入，绝不自动修正）；
- * - 目标库已存在业务写入（businessWriteCount > 0 或切流锁定）时默认拒绝，仅传 --force 亦拒绝，
- *   必须显式传入 force + allowOverwriteBusinessData 危险开关并先热备原库、发出大声警告；
- * - 重复导入同一源 JSON（sourceSha256 相同且无业务写入、未传 force）执行幂等跳过并复核勾稽，不重复造数据；
- * - 导入全程单事务（BEGIN IMMEDIATE），任何失败整体回滚不留半成品；
- * - 导入完成后自动执行全项勾稽核验（reconcileJsonAndSqlite）。
+ * - 正式导入强制开启全项勾稽验收，禁止关闭 verify 跳过验收；
+ * - 正式导入先获取目标库目录与源 JSON 目录（及关联清单目录）排他锁，获锁后再读取源快照与重读目标状态决定导入模式；
+ * - 导入前完整校验源快照摘要（内嵌 SHA-256 / 期望摘要）、切流状态、schema 版本、state-validate 与全类异常（含采购签收/批次/流水数量勾稽），发现异常拒绝导入绝不自动修正；
+ * - 所有写入模式（新建库、预初始化空库、非空库强制覆盖、危险覆盖）均在同目录临时库内单事务构建并完成提交前强制勾稽，校验源快照未漂移后原子替换目标库；任何失败均不残留业务数据、成功指纹或成功审计；
+ * - 目标库已切流（cutoverLocked / businessWriteCount > 0）时默认拒绝，危险重导仍保留 cutoverLocked=true（绝不自动解除切流保护或重开 JSON 写入），同步更新 JSON/SQLite 双清单并留存恢复前指纹、恢复记录与审计。
  */
 export function importJsonToSqlite({
   source,
@@ -1252,13 +1510,16 @@ export function importJsonToSqlite({
   allowOverwriteBusinessData = false,
   backupDir,
   verify = true,
+  expectedSourceSha256 = null,
   catalog,
   now = new Date(),
   orgId = DEFAULT_ORG_ID,
   busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS,
   isAlive = isProcessAlive,
+  onLockAcquired = null,
   env = process.env,
   _injectFaultAfterStep = null,
+  _beforeAtomicReplace = null,
 } = {}) {
   const clock = now instanceof Date ? now : new Date(now);
   const resolvedSourcePath = resolve(source || env.DEMO_DB_PATH || DEFAULT_JSON_SOURCE_PATH);
@@ -1267,6 +1528,12 @@ export function importJsonToSqlite({
     throw new JsonImportError('导入目标不支持 :memory:，请指定 SQLite 文件路径', {
       code: 'ERR_IMPORT_MEMORY_NOT_SUPPORTED',
     });
+  }
+  if (!dryRun && !verify) {
+    throw new JsonImportError(
+      '正式导入强制执行提交前完整勾稽验收，禁止通过 verify=false 或 --no-verify 跳过验收',
+      { code: 'ERR_IMPORT_VERIFY_MANDATORY' }
+    );
   }
   const activeCatalog = resolveCatalog(catalog, env);
 
@@ -1277,84 +1544,128 @@ export function importJsonToSqlite({
     });
   }
 
-  // 1) Read & audit source JSON (strictly read-only, zero auto-fix)
-  const rawBuf = readFileSync(resolvedSourcePath);
-  const auditReport = auditJsonSourceState(rawBuf, { catalog: activeCatalog, now: clock, env });
-  if (!auditReport.ok) {
-    throw new JsonImportError(
-      `源 JSON 存在 ${auditReport.anomalyCount} 项异常，已拒绝导入（禁止自动修正/补造数据，请人工确认后处理）`,
-      {
-        code: 'ERR_SOURCE_ANOMALIES',
-        details: {
-          sourcePath: resolvedSourcePath,
-          audit: auditReport,
-        },
+  const resolveModeAndAudit = (sourceSnap, targetInfo, warnings) => {
+    // Verify embedded SHA-256 (for sealed backup snapshots) & optional expectedSourceSha256
+    if (sourceSnap.embeddedSha256 && sourceSnap.embeddedSha256 !== sourceSnap.sha256) {
+      throw new JsonImportError(
+        `源 JSON 封存快照 SHA-256 校验失败（期望 ${sourceSnap.embeddedSha256}，实际 ${sourceSnap.sha256}），拒绝导入`,
+        { code: 'ERR_SOURCE_SHA256_MISMATCH', details: { expected: sourceSnap.embeddedSha256, actual: sourceSnap.sha256 } }
+      );
+    }
+    if (
+      expectedSourceSha256 !== null &&
+      expectedSourceSha256 !== undefined &&
+      String(expectedSourceSha256).trim().toLowerCase() !== sourceSnap.sha256
+    ) {
+      throw new JsonImportError(
+        `源 JSON SHA-256 与预期摘要不一致（期望 ${expectedSourceSha256}，实际 ${sourceSnap.sha256}），拒绝导入`,
+        { code: 'ERR_SOURCE_SHA256_MISMATCH', details: { expected: expectedSourceSha256, actual: sourceSnap.sha256 } }
+      );
+    }
+
+    // Check source directory manifest cutover status (detect importing a JSON already cutover to a DIFFERENT SQLite DB)
+    const sourceManifestPath = deriveStorageStatePath(resolvedSourcePath);
+    const sourceManifest = sourceManifestPath && existsSync(sourceManifestPath)
+      ? readStorageManifest(sourceManifestPath)
+      : null;
+    if (
+      sourceManifest &&
+      sourceManifest.jsonPath === resolvedSourcePath &&
+      sourceManifest.cutoverLocked &&
+      sourceManifest.sqlitePath &&
+      sourceManifest.sqlitePath !== resolvedDbPath &&
+      !sourceSnap.embeddedSha256 &&
+      !(force && allowOverwriteBusinessData)
+    ) {
+      throw new JsonImportError(
+        `源 JSON 文件 ${resolvedSourcePath} 所在环境已正式切流至另一 SQLite 数据库（${sourceManifest.sqlitePath}，cutoverLocked=true），禁止将已停写源 JSON 直接导入异库 ${resolvedDbPath}；请使用带 SHA-256 的封存快照或明确核对目标路径`,
+        {
+          code: 'ERR_SOURCE_CUTOVER_LOCKED',
+          details: { sourcePath: resolvedSourcePath, boundSqlitePath: sourceManifest.sqlitePath, targetDbPath: resolvedDbPath },
+        }
+      );
+    }
+
+    // Audit source JSON (strictly read-only, zero auto-fix)
+    const auditReport = auditJsonSourceState(sourceSnap.rawBuf, { catalog: activeCatalog, now: clock, env });
+    if (!auditReport.ok) {
+      throw new JsonImportError(
+        `源 JSON 存在 ${auditReport.anomalyCount} 项异常，已拒绝导入（禁止自动修正/补造数据，请人工确认后处理）`,
+        {
+          code: 'ERR_SOURCE_ANOMALIES',
+          details: {
+            sourcePath: resolvedSourcePath,
+            audit: auditReport,
+          },
+        }
+      );
+    }
+    const jsonState = auditReport.parsed;
+    const sourceSha256 = auditReport.sourceSha256;
+
+    let mode = 'fresh';
+    if (targetInfo.businessWriteCount > 0 || targetInfo.cutoverLocked) {
+      if (force && allowOverwriteBusinessData) {
+        mode = 'danger_overwrite_business';
+        warnings.push(
+          `[DANGER WARNING] 目标数据库 ${resolvedDbPath} 已存在 ${targetInfo.businessWriteCount} 次业务写入（cutoverLocked=${targetInfo.cutoverLocked}），已因显式危险开关 (--force --allow-overwrite-business-data) 强制覆盖！执行前将自动生成 pre-import 热备快照，且切流保护（cutoverLocked=true）将继续保持生效。`
+        );
+      } else {
+        throw new JsonImportError(
+          `目标数据库 ${resolvedDbPath} 已存在业务写入或已锁定切流（businessWriteCount=${targetInfo.businessWriteCount}, cutoverLocked=${targetInfo.cutoverLocked}），坚决拒绝覆盖！` +
+            ' 如确需销毁已有业务数据并强制重建，请先手动备份确认，再同时显式传入 --force --allow-overwrite-business-data。',
+          {
+            code: 'ERR_TARGET_HAS_BUSINESS_WRITES',
+            details: { dbPath: resolvedDbPath, target: targetInfo },
+          }
+        );
       }
-    );
-  }
-  const jsonState = auditReport.parsed;
-  const sourceSha256 = auditReport.sourceSha256;
-  const sourceSummary = summarizeDomainState(jsonState, { catalog: activeCatalog, now: clock });
-
-  // 2) Inspect target DB (read-only) & determine import mode
-  const targetInfo = inspectImportTarget(resolvedDbPath, { orgId });
-  const warnings = [];
-  let mode = 'fresh';
-
-  if (targetInfo.businessWriteCount > 0 || targetInfo.cutoverLocked) {
-    if (force && allowOverwriteBusinessData) {
-      mode = 'danger_overwrite_business';
-      warnings.push(
-        `[DANGER WARNING] 目标数据库 ${resolvedDbPath} 已存在 ${targetInfo.businessWriteCount} 次业务写入（cutoverLocked=${targetInfo.cutoverLocked}），已因显式危险开关 (--force --allow-overwrite-business-data) 强制覆盖！执行前将自动生成 pre-import 热备快照。`
-      );
-    } else {
-      throw new JsonImportError(
-        `目标数据库 ${resolvedDbPath} 已存在业务写入（businessWriteCount=${targetInfo.businessWriteCount}, cutoverLocked=${targetInfo.cutoverLocked}），坚决拒绝覆盖！` +
-          ' 如确需销毁已有业务数据并强制重建，请先手动备份确认，再同时显式传入 --force --allow-overwrite-business-data。',
-        {
-          code: 'ERR_TARGET_HAS_BUSINESS_WRITES',
-          details: { dbPath: resolvedDbPath, target: targetInfo },
-        }
-      );
+    } else if (targetInfo.hasData) {
+      const sameSource =
+        targetInfo.importedFromJson &&
+        targetInfo.importedFromJson.sourceSha256 === sourceSha256;
+      if (sameSource && !force) {
+        mode = 'idempotent_skip';
+      } else if (force) {
+        mode = 'force_overwrite';
+        warnings.push(
+          `[WARNING] 目标数据库 ${resolvedDbPath} 已包含非空数据（businessWriteCount=0），将因 --force 先生成 pre-import 热备快照后重建并导入。`
+        );
+      } else {
+        throw new JsonImportError(
+          `目标数据库 ${resolvedDbPath} 已包含既有数据（orders=${targetInfo.counts.orders}, procurement=${targetInfo.counts.procurement}, seededDemoData=${targetInfo.seededDemoData}），默认拒绝覆盖！` +
+            ' 请指定全新数据库路径，或在确认无业务写入后传入 --force 重建导入。',
+          {
+            code: 'ERR_TARGET_NOT_EMPTY',
+            details: { dbPath: resolvedDbPath, target: targetInfo },
+          }
+        );
+      }
     }
-  } else if (targetInfo.hasData) {
-    const sameSource =
-      targetInfo.importedFromJson &&
-      targetInfo.importedFromJson.sourceSha256 === sourceSha256;
-    if (sameSource && !force) {
-      mode = 'idempotent_skip';
-    } else if (force) {
-      mode = 'force_overwrite';
-      warnings.push(
-        `[WARNING] 目标数据库 ${resolvedDbPath} 已包含非空数据（businessWriteCount=0），将因 --force 先生成 pre-import 热备快照后重建并导入。`
-      );
-    } else {
-      throw new JsonImportError(
-        `目标数据库 ${resolvedDbPath} 已包含既有数据（orders=${targetInfo.counts.orders}, procurement=${targetInfo.counts.procurement}, seededDemoData=${targetInfo.seededDemoData}），默认拒绝覆盖！` +
-          ' 请指定全新数据库路径，或在确认无业务写入后传入 --force 重建导入。',
-        {
-          code: 'ERR_TARGET_NOT_EMPTY',
-          details: { dbPath: resolvedDbPath, target: targetInfo },
-        }
-      );
-    }
-  }
 
-  const plannedCounts = {
-    stores: (activeCatalog.stores || []).length,
-    orders: (jsonState.orders || []).length,
-    orderItems: (jsonState.orders || []).reduce((a, o) => a + (o.items?.length || 0), 0),
-    retailLedger: (jsonState.ledger || []).length,
-    settlementBatches: (jsonState.batches || []).length,
-    settlementItems: (jsonState.batches || []).reduce((a, b) => a + (b.entries?.length || 0), 0),
-    procurement: (jsonState.procurement || []).length,
-    purchaseItems: (jsonState.procurement || []).reduce((a, p) => a + (p.items?.length || 0), 0),
-    inventoryBatches: Object.values(jsonState.inventory || {}).reduce((a, inv) => a + (inv?.batches?.length || 0), 0),
-    walletEntries: Object.values(jsonState.supply?.wallets || {}).reduce((a, w) => a + (w?.entries?.length || 0), 0),
+    const plannedCounts = {
+      stores: (activeCatalog.stores || []).length,
+      orders: (jsonState.orders || []).length,
+      orderItems: (jsonState.orders || []).reduce((a, o) => a + (o.items?.length || 0), 0),
+      retailLedger: (jsonState.ledger || []).length,
+      settlementBatches: (jsonState.batches || []).length,
+      settlementItems: (jsonState.batches || []).reduce((a, b) => a + (b.entries?.length || 0), 0),
+      procurement: (jsonState.procurement || []).length,
+      purchaseItems: (jsonState.procurement || []).reduce((a, p) => a + (p.items?.length || 0), 0),
+      inventoryBatches: Object.values(jsonState.inventory || {}).reduce((a, inv) => a + (inv?.batches?.length || 0), 0),
+      walletEntries: Object.values(jsonState.supply?.wallets || {}).reduce((a, w) => a + (w?.entries?.length || 0), 0),
+    };
+
+    return { jsonState, sourceSha256, mode, plannedCounts };
   };
 
-  // 3) Dry-run returns full preview without creating or touching target SQLite
+  // Dry-run: read-only preview without acquiring locks or creating/modifying target SQLite
   if (dryRun) {
+    const warnings = [];
+    const sourceSnap = captureSourceSnapshot(resolvedSourcePath);
+    const targetInfo = inspectImportTarget(resolvedDbPath, { orgId, sourcePath: resolvedSourcePath });
+    const { jsonState, sourceSha256, mode, plannedCounts } = resolveModeAndAudit(sourceSnap, targetInfo, warnings);
+    const sourceSummary = summarizeDomainState(jsonState, { catalog: activeCatalog, now: clock });
     let existingReconciliation = null;
     if (mode === 'idempotent_skip' && verify) {
       existingReconciliation = reconcileJsonAndSqlite(jsonState, resolvedDbPath, {
@@ -1382,25 +1693,80 @@ export function importJsonToSqlite({
     };
   }
 
-  // 4) Real import: acquire exclusive server.lock on target DB directory
-  const serverLockPath = deriveServerLockPath(resolvedDbPath);
-  const lockHandle = acquireExclusiveLock(serverLockPath, {
-    owner: 'db-import-json',
-    meta: { dbPath: resolvedDbPath, sourcePath: resolvedSourcePath },
-    now: () => clock,
-    isAlive,
-    timeoutMs: 0,
-    onConflictMessage: existing =>
-      `检测到服务或其他任务正在使用目标数据库目录（锁文件 ${serverLockPath}，PID=${existing.pid}，owner=${existing.owner || 'unknown'}），请先停止服务后再执行导入！`,
-  });
+  // Formal import: acquire exclusive server.lock on target DB dir AND source JSON dir FIRST (lexicographical order)!
+  const lockHandles = new Map();
+  const acquireImportLock = (filePath, { optionalIfReadOnlySealed = false } = {}) => {
+    if (!filePath || filePath === ':memory:') return null;
+    const lp = deriveServerLockPath(filePath);
+    if (lockHandles.has(lp)) return lockHandles.get(lp);
+    try {
+      const handle = acquireExclusiveLock(lp, {
+        owner: 'db-import-json',
+        meta: { dbPath: resolvedDbPath, sourcePath: resolvedSourcePath },
+        now: () => clock,
+        isAlive,
+        timeoutMs: 0,
+        onConflictMessage: existing =>
+          `检测到服务或其他任务正在使用数据目录（锁文件 ${lp}，PID=${existing.pid}，owner=${existing.owner || 'unknown'}），请先停止服务后再执行导入！`,
+      });
+      lockHandles.set(lp, handle);
+      return handle;
+    } catch (err) {
+      if (optionalIfReadOnlySealed && ['EACCES', 'EROFS', 'EPERM'].includes(err?.code)) {
+        return null;
+      }
+      throw err;
+    }
+  };
+
+  const targetLockPath = deriveServerLockPath(resolvedDbPath);
+  const sourceLockPath = deriveServerLockPath(resolvedSourcePath);
+  const sourceIsSealed = Boolean(extractJsonSnapshotSha256(resolvedSourcePath));
+  const initialLockEntries = new Map();
+  initialLockEntries.set(targetLockPath, { path: resolvedDbPath, optionalIfReadOnlySealed: false });
+  if (!initialLockEntries.has(sourceLockPath)) {
+    initialLockEntries.set(sourceLockPath, { path: resolvedSourcePath, optionalIfReadOnlySealed: sourceIsSealed });
+  }
 
   try {
+    for (const lp of [...initialLockEntries.keys()].sort()) {
+      const entry = initialLockEntries.get(lp);
+      acquireImportLock(entry.path, { optionalIfReadOnlySealed: entry.optionalIfReadOnlySealed });
+    }
+
+    if (typeof onLockAcquired === 'function') {
+      onLockAcquired({
+        lockPaths: [...lockHandles.keys()],
+        dbPath: resolvedDbPath,
+        sourcePath: resolvedSourcePath,
+      });
+    }
+
+    // Re-read source snapshot & target DB state STRICTLY AFTER acquiring exclusive locks!
+    const warnings = [];
+    const sourceSnap = captureSourceSnapshot(resolvedSourcePath);
+    let targetInfo = inspectImportTarget(resolvedDbPath, { orgId, sourcePath: resolvedSourcePath });
+
+    // If target manifest / DB references a JSON manifest in a third directory, acquire its lock too & re-read target state!
+    const linkedJsonPath = targetInfo.boundJsonPath || targetInfo.manifest?.jsonPath || null;
+    if (linkedJsonPath) {
+      const linkedLockPath = deriveServerLockPath(linkedJsonPath);
+      if (!lockHandles.has(linkedLockPath)) {
+        acquireImportLock(linkedJsonPath);
+        targetInfo = inspectImportTarget(resolvedDbPath, { orgId, sourcePath: resolvedSourcePath });
+      }
+    }
+
+    const { jsonState, sourceSha256, mode, plannedCounts } = resolveModeAndAudit(sourceSnap, targetInfo, warnings);
+
     // 4a) Idempotent skip: verify existing DB still matches source 100%, never duplicate rows
     if (mode === 'idempotent_skip') {
-      const reconciliation = verify
-        ? reconcileJsonAndSqlite(jsonState, resolvedDbPath, { catalog: activeCatalog, now: clock, orgId })
-        : null;
-      if (reconciliation && !reconciliation.ok) {
+      const reconciliation = reconcileJsonAndSqlite(jsonState, resolvedDbPath, {
+        catalog: activeCatalog,
+        now: clock,
+        orgId,
+      });
+      if (!reconciliation.ok) {
         throw new JsonImportError(
           '目标库记录的导入指纹与当前源一致，但当前库内数据勾稽存在漂移，已拒绝静默跳过；请人工核查或指定新库路径。',
           {
@@ -1426,83 +1792,15 @@ export function importJsonToSqlite({
       };
     }
 
-    // 4b) Fresh import directly into targetDbPath (single transaction; cleans up new file on failure)
-    if (mode === 'fresh') {
-      const existedBefore = existsSync(resolvedDbPath);
-      const db = openDatabase({ path: resolvedDbPath, busyTimeoutMs, env });
-      let importedCounts;
-      let migrationResult;
-      try {
-        migrationResult = runMigrations(db, { now: () => clock });
-        importedCounts = executeImportInSingleTransaction(db, jsonState, {
-          catalog: activeCatalog,
-          now: clock,
-          orgId,
-          sourcePath: resolvedSourcePath,
-          sourceSha256,
-          _injectFaultAfterStep,
-        });
-      } catch (err) {
-        db.close();
-        if (!existedBefore) {
-          removeDbAndSidecars(resolvedDbPath);
-        }
-        throw err;
-      }
-
-      let reconciliation = null;
-      try {
-        if (verify) {
-          reconciliation = reconcileJsonAndSqlite(jsonState, db, {
-            catalog: activeCatalog,
-            now: clock,
-            orgId,
-          });
-          if (!reconciliation.ok) {
-            throw new JsonImportError(
-              `导入后勾稽核验未通过（差异数=${reconciliation.diffCount}），请人工核查`,
-              {
-                code: 'ERR_POST_IMPORT_RECONCILE_FAILED',
-                details: { reconciliation },
-              }
-            );
-          }
-        }
-      } catch (err) {
-        db.close();
-        if (!existedBefore) {
-          removeDbAndSidecars(resolvedDbPath);
-        }
-        throw err;
-      }
-
-      db.close();
-      return {
-        ok: true,
-        dryRun: false,
-        action: 'imported',
-        imported: true,
-        sourcePath: resolvedSourcePath,
-        dbPath: resolvedDbPath,
-        schema: jsonState.schema,
-        sqliteSchemaVersion: migrationResult.currentVersion,
-        sourceSha256,
-        importedCounts,
-        warnings,
-        preImportBackupPath: null,
-        reconciliation,
-        importedAt: clock.toISOString(),
-      };
-    }
-
-    // 4c) Force / danger overwrite of existing non-empty DB:
-    //     1) Take pre-import WAL hot backup
-    //     2) Build into sibling staging file in a single transaction
-    //     3) Reconcile staging DB
-    //     4) Checkpoint & atomically rename over target DB (original untouched on any error!)
-    const resolvedBackupDir = resolve(backupDir || env.BACKUP_DIR || DEFAULT_SQLITE_BACKUP_DIR);
+    // 4b) ALL real write modes (fresh / force_overwrite / danger_overwrite_business):
+    //     1) If overwriting an existing non-empty DB, take pre-import WAL hot backup first
+    //     2) Build into sibling staging file in a single transaction with MANDATORY pre-commit reconciliation
+    //     3) Checkpoint & fsync staging file
+    //     4) Verify source file identity & SHA-256 unchanged during import
+    //     5) Atomically rename staging over target DB (original DB / pre-init empty DB / non-existent path completely untouched on ANY error!)
     let preImportBackupPath = null;
-    if (existsSync(resolvedDbPath) && statSync(resolvedDbPath).size > 0) {
+    if (mode !== 'fresh' && existsSync(resolvedDbPath) && statSync(resolvedDbPath).size > 0) {
+      const resolvedBackupDir = resolve(backupDir || env.BACKUP_DIR || DEFAULT_SQLITE_BACKUP_DIR);
       const bak = runSqliteBackup({
         source: resolvedDbPath,
         backupDir: resolvedBackupDir,
@@ -1517,39 +1815,77 @@ export function importJsonToSqlite({
       preImportBackupPath = bak.backupPath;
     }
 
+    const wasCutoverLocked = Boolean(
+      mode === 'danger_overwrite_business' || targetInfo.cutoverLocked || targetInfo.businessWriteCount > 0
+    );
+    const effectiveStorageId = targetInfo.storageId || randomUUID();
+    const effectiveBoundJsonPath = targetInfo.boundJsonPath || null;
+
+    let previousFingerprint = null;
+    let recoveryRecord = null;
+    let nextRecoveryHistory = targetInfo.recoveryHistory || [];
+
+    if (wasCutoverLocked) {
+      previousFingerprint = {
+        storageId: targetInfo.storageId || null,
+        businessWriteCount: targetInfo.businessWriteCount || 0,
+        cutoverLocked: true,
+        lastBusinessWriteAt: targetInfo.lastBusinessWriteAt || null,
+        lastBusinessWriteAction: targetInfo.lastBusinessWriteAction || null,
+        lastBusinessWriteId: targetInfo.lastBusinessWriteId || null,
+        schemaVersion: targetInfo.schemaVersion || targetInfo.manifest?.schemaVersion || targetInfo.jsonManifest?.schemaVersion || null,
+        preImportBackupPath,
+      };
+      recoveryRecord = {
+        recoveryId: randomUUID(),
+        type: 'danger_import_overwrite',
+        at: clock.toISOString(),
+        sourcePath: resolvedSourcePath,
+        sourceSha256,
+        preImportBackupPath,
+        previousFingerprint,
+        restoredFingerprint: {
+          storageId: effectiveStorageId,
+          businessWriteCount: 0,
+          lastBusinessWriteAt: null,
+          lastBusinessWriteAction: null,
+          lastBusinessWriteId: null,
+          schemaVersion: null,
+        },
+        cutoverLockedAfter: true,
+      };
+      nextRecoveryHistory = [...nextRecoveryHistory, recoveryRecord].slice(-20);
+    }
+
     mkdirSync(dirname(resolvedDbPath), { recursive: true });
     const stagingPath = `${resolvedDbPath}.import.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     let importedCounts;
     let migrationResult;
-    let reconciliation = null;
+    let reconciliation;
 
     const stagingDb = openDatabase({ path: stagingPath, busyTimeoutMs, env });
     try {
       migrationResult = runMigrations(stagingDb, { now: () => clock });
-      importedCounts = executeImportInSingleTransaction(stagingDb, jsonState, {
+      if (recoveryRecord) {
+        recoveryRecord.restoredFingerprint.schemaVersion = migrationResult.currentVersion;
+      }
+      const txResult = executeImportInSingleTransaction(stagingDb, jsonState, {
         catalog: activeCatalog,
         now: clock,
         orgId,
         sourcePath: resolvedSourcePath,
         sourceSha256,
+        targetDbPath: resolvedDbPath,
+        storageId: effectiveStorageId,
+        boundJsonPath: effectiveBoundJsonPath,
+        cutoverLocked: wasCutoverLocked,
+        recoveryRecord,
+        recoveryHistory: nextRecoveryHistory,
         _injectFaultAfterStep,
       });
-      if (verify) {
-        reconciliation = reconcileJsonAndSqlite(jsonState, stagingDb, {
-          catalog: activeCatalog,
-          now: clock,
-          orgId,
-        });
-        if (!reconciliation.ok) {
-          throw new JsonImportError(
-            `重建导入后勾稽核验未通过（差异数=${reconciliation.diffCount}），原目标库保持未动`,
-            {
-              code: 'ERR_POST_IMPORT_RECONCILE_FAILED',
-              details: { reconciliation },
-            }
-          );
-        }
-      }
+      importedCounts = txResult.importedCounts;
+      reconciliation = txResult.reconciliation;
+
       stagingDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       stagingDb.close();
     } catch (err) {
@@ -1558,50 +1894,139 @@ export function importJsonToSqlite({
       throw err;
     }
 
-    removeSidecarsOnly(stagingPath);
-    removeSidecarsOnly(resolvedDbPath);
-    renameSync(stagingPath, resolvedDbPath);
-    tryChmod(resolvedDbPath, 0o600);
+    try {
+      removeSidecarsOnly(stagingPath);
+      tryChmod(stagingPath, 0o600);
+      fsyncPathChecked(stagingPath, { isDirectory: false });
 
-    // If danger-overwriting a cutover-locked DB that has a storage-state.json manifest, archive & reset manifest counters
-    if (mode === 'danger_overwrite_business' && targetInfo.manifestPath && targetInfo.manifest) {
-      const archivePath = `${targetInfo.manifestPath}.pre-import-${Date.now()}.bak`;
-      writeFileSync(archivePath, readFileSync(targetInfo.manifestPath), { mode: 0o600 });
-      writeStorageManifest(targetInfo.manifestPath, {
-        ...targetInfo.manifest,
-        cutoverLocked: false,
-        businessWriteCount: 0,
-        lastBusinessWriteAt: null,
-        lastBusinessWriteAction: null,
-        lastBusinessWriteId: null,
-        schemaVersion: migrationResult.currentVersion,
-        updatedAt: clock.toISOString(),
-      });
-      warnings.push(
-        `[DANGER WARNING] 已归档原切流状态清单至 ${archivePath}，并重置 ${targetInfo.manifestPath} 的 businessWriteCount=0 / cutoverLocked=false。`
-      );
+      if (typeof _beforeAtomicReplace === 'function') {
+        _beforeAtomicReplace({ sourcePath: resolvedSourcePath, dbPath: resolvedDbPath, stagingPath });
+      }
+
+      // Verify source file identity & SHA-256 have NOT changed during import before replacing target DB
+      const sourceAfter = captureSourceSnapshot(resolvedSourcePath);
+      if (
+        sourceAfter.dev !== sourceSnap.dev ||
+        sourceAfter.ino !== sourceSnap.ino ||
+        sourceAfter.size !== sourceSnap.size ||
+        sourceAfter.sha256 !== sourceSnap.sha256
+      ) {
+        throw new JsonImportError(
+          `源 JSON 文件 ${resolvedSourcePath} 在导入期间被修改或替换（摘要 ${sourceSnap.sha256} -> ${sourceAfter.sha256}），已中止原子替换且原目标库未动`,
+          {
+            code: 'ERR_SOURCE_MODIFIED_DURING_IMPORT',
+            details: { sourcePath: resolvedSourcePath, beforeSha256: sourceSnap.sha256, afterSha256: sourceAfter.sha256 },
+          }
+        );
+      }
+
+      removeSidecarsOnly(resolvedDbPath);
+      renameSync(stagingPath, resolvedDbPath);
+      tryChmod(resolvedDbPath, 0o600);
+      fsyncPathChecked(dirname(resolvedDbPath), { isDirectory: true });
+    } catch (err) {
+      removeDbAndSidecars(stagingPath);
+      throw err;
+    }
+
+    // If danger-overwriting a cutover-locked DB, archive & sync BOTH SQLite & JSON manifests while KEEPING cutoverLocked=true!
+    const syncedManifestPaths = [];
+    if (wasCutoverLocked) {
+      const manifestItems = [];
+      const seenManifestPaths = new Set();
+      const pushManifestItem = (mPath, mObj) => {
+        if (!mPath || seenManifestPaths.has(mPath)) return;
+        seenManifestPaths.add(mPath);
+        manifestItems.push({ path: mPath, manifest: mObj || null });
+      };
+      if (targetInfo.manifestPath && targetInfo.manifest) {
+        pushManifestItem(targetInfo.manifestPath, targetInfo.manifest);
+      }
+      if (
+        targetInfo.jsonManifestPath &&
+        targetInfo.jsonManifest &&
+        targetInfo.jsonManifestPath !== targetInfo.manifestPath
+      ) {
+        pushManifestItem(targetInfo.jsonManifestPath, targetInfo.jsonManifest);
+      }
+      if (manifestItems.length > 0) {
+        const baseManifest = manifestItems[0].manifest;
+        const derivedSqlManifestPath = deriveStorageStatePath(resolvedDbPath);
+        if (derivedSqlManifestPath && !seenManifestPaths.has(derivedSqlManifestPath) && !existsSync(derivedSqlManifestPath)) {
+          pushManifestItem(derivedSqlManifestPath, null);
+        }
+        const effectiveJsonForManifest = effectiveBoundJsonPath || baseManifest.jsonPath || null;
+        const derivedJsonManifestPath = effectiveJsonForManifest ? deriveStorageStatePath(effectiveJsonForManifest) : null;
+        if (derivedJsonManifestPath && !seenManifestPaths.has(derivedJsonManifestPath) && !existsSync(derivedJsonManifestPath)) {
+          pushManifestItem(derivedJsonManifestPath, null);
+        }
+        const archiveStamp = clock.getTime();
+        const nextManifestPayload = {
+          ...baseManifest,
+          storageId: effectiveStorageId,
+          jsonPath: effectiveJsonForManifest,
+          sqlitePath: resolvedDbPath,
+          cutoverLocked: true,
+          businessWriteCount: 0,
+          lastBusinessWriteAt: null,
+          lastBusinessWriteAction: null,
+          lastBusinessWriteId: null,
+          schemaVersion: migrationResult.currentVersion,
+          lastRecovery: recoveryRecord,
+          recoveryHistory: nextRecoveryHistory,
+          updatedAt: clock.toISOString(),
+        };
+        for (const item of manifestItems) {
+          if (existsSync(item.path)) {
+            const archivePath = `${item.path}.pre-import-${archiveStamp}.bak`;
+            writeFileSync(archivePath, readFileSync(item.path), { mode: 0o600 });
+            warnings.push(
+              `[DANGER WARNING] 已归档原切流状态清单至 ${archivePath}，并同步更新 ${item.path}（businessWriteCount=0，保持 cutoverLocked=true，JSON 写入仍禁止）。`
+            );
+          } else {
+            warnings.push(
+              `[DANGER WARNING] 已补写同步切流状态清单 ${item.path}（businessWriteCount=0，保持 cutoverLocked=true，JSON 写入仍禁止）。`
+            );
+          }
+          writeStorageManifest(item.path, nextManifestPayload);
+          syncedManifestPaths.push(item.path);
+        }
+      }
     }
 
     // Re-verify gate cleanly
     inspectRollbackGate(resolvedDbPath, { orgId });
 
+    const action =
+      mode === 'fresh'
+        ? 'imported'
+        : (mode === 'danger_overwrite_business' ? 'overwritten_business_data' : 'overwritten_force');
+
     return {
       ok: true,
       dryRun: false,
-      action: mode === 'danger_overwrite_business' ? 'overwritten_business_data' : 'overwritten_force',
+      action,
       imported: true,
       sourcePath: resolvedSourcePath,
       dbPath: resolvedDbPath,
       schema: jsonState.schema,
       sqliteSchemaVersion: migrationResult.currentVersion,
       sourceSha256,
+      storageId: effectiveStorageId,
+      cutoverLocked: wasCutoverLocked,
       importedCounts,
       warnings,
       preImportBackupPath,
+      syncedManifestPaths,
+      previousFingerprint,
+      recoveryRecord,
       reconciliation,
       importedAt: clock.toISOString(),
     };
   } finally {
-    lockHandle.release();
+    for (const handle of [...lockHandles.values()].reverse()) {
+      handle.release();
+    }
+    lockHandles.clear();
   }
 }

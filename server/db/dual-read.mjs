@@ -96,7 +96,14 @@ export function readStorageManifest(manifestPath) {
       (typeof parsed.lastBusinessWriteId === 'string' && parsed.lastBusinessWriteId.trim().length > 0)) &&
     (parsed.schemaVersion === undefined ||
       parsed.schemaVersion === null ||
-      (Number.isSafeInteger(parsed.schemaVersion) && parsed.schemaVersion >= 1));
+      (Number.isSafeInteger(parsed.schemaVersion) && parsed.schemaVersion >= 1)) &&
+    (parsed.lastRecovery === undefined ||
+      parsed.lastRecovery === null ||
+      (typeof parsed.lastRecovery === 'object' &&
+        !Array.isArray(parsed.lastRecovery) &&
+        typeof parsed.lastRecovery.recoveryId === 'string' &&
+        parsed.lastRecovery.recoveryId.trim().length > 0)) &&
+    (parsed.recoveryHistory === undefined || Array.isArray(parsed.recoveryHistory));
 
   if (!valid) {
     throw new StorageConfigError(
@@ -122,6 +129,8 @@ export function readStorageManifest(manifestPath) {
     schemaVersion: Number.isSafeInteger(parsed.schemaVersion) && parsed.schemaVersion >= 1
       ? parsed.schemaVersion
       : null,
+    lastRecovery: parsed.lastRecovery && typeof parsed.lastRecovery === 'object' ? parsed.lastRecovery : null,
+    recoveryHistory: Array.isArray(parsed.recoveryHistory) ? parsed.recoveryHistory : [],
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
     manifestPath: absPath,
   };
@@ -149,6 +158,12 @@ export function writeStorageManifest(manifestPath, manifest) {
     schemaVersion: Number.isSafeInteger(manifest.schemaVersion) && manifest.schemaVersion >= 1
       ? manifest.schemaVersion
       : null,
+    ...(manifest.lastRecovery && typeof manifest.lastRecovery === 'object'
+      ? { lastRecovery: manifest.lastRecovery }
+      : {}),
+    ...(Array.isArray(manifest.recoveryHistory) && manifest.recoveryHistory.length > 0
+      ? { recoveryHistory: manifest.recoveryHistory.slice(-20) }
+      : {}),
     updatedAt: manifest.updatedAt || new Date().toISOString(),
   };
 
@@ -217,7 +232,11 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
       sqliteLastBusinessWriteId: null,
       sqliteSchemaVersion: 0,
       reason: manifestLocked
-        ? `持久化切流状态清单已记录 ${explicitManifest.businessWriteCount} 次 SQLite 业务写入，禁止回滚至 JSON 写入路径`
+        ? (
+            explicitManifest.businessWriteCount > 0
+              ? `持久化切流状态清单已记录 ${explicitManifest.businessWriteCount} 次 SQLite 业务写入，禁止回滚至 JSON 写入路径`
+              : '持久化切流状态清单已锁定正式切流保护（即使经过历史恢复或重导亦不得自动解除），禁止回滚至 JSON 写入路径'
+          )
         : '未检测到 SQLite 数据库文件，允许使用 JSON 模式',
     };
   }
@@ -374,6 +393,10 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
     const sqliteWrites = Number.isSafeInteger(meta.businessWriteCount) && meta.businessWriteCount >= 0
       ? meta.businessWriteCount
       : 0;
+    const sqliteCutoverLocked = Boolean(meta.cutoverLocked || sqliteWrites > 0);
+    const sqliteLastRecovery = meta.lastRecovery && typeof meta.lastRecovery === 'object' && !Array.isArray(meta.lastRecovery)
+      ? meta.lastRecovery
+      : null;
     const sqliteLastBusinessWriteAt = typeof meta.lastBusinessWriteAt === 'string' && meta.lastBusinessWriteAt.trim()
       ? meta.lastBusinessWriteAt.trim()
       : null;
@@ -391,7 +414,7 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
     const businessWriteCount = manifestApplies
       ? Math.max(sqliteWrites, siblingManifest.businessWriteCount || 0)
       : sqliteWrites;
-    const locked = businessWriteCount > 0 || Boolean(manifestApplies && siblingManifest.cutoverLocked);
+    const locked = sqliteCutoverLocked || businessWriteCount > 0 || Boolean(manifestApplies && siblingManifest.cutoverLocked);
     const lastBusinessWriteAt = sqliteLastBusinessWriteAt || (manifestApplies ? siblingManifest.lastBusinessWriteAt : null) || null;
     const lastBusinessWriteAction = sqliteLastBusinessWriteAction || (manifestApplies ? siblingManifest.lastBusinessWriteAction : null) || null;
     const lastBusinessWriteId = sqliteLastBusinessWriteId || (manifestApplies ? siblingManifest.lastBusinessWriteId : null) || null;
@@ -405,6 +428,8 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
       rollbackAllowed: !locked,
       storageId: sqliteStorageId || (manifestApplies ? siblingManifest.storageId : null),
       sqliteStorageId,
+      sqliteCutoverLocked,
+      sqliteLastRecovery,
       boundJsonPath: typeof meta.boundJsonPath === 'string' && meta.boundJsonPath.trim() ? resolve(meta.boundJsonPath) : null,
       boundSqlitePath: typeof meta.boundSqlitePath === 'string' && meta.boundSqlitePath.trim() ? resolve(meta.boundSqlitePath) : null,
       businessWriteCount,
@@ -418,7 +443,11 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
       sqliteSchemaVersion,
       sqlitePath: db.path,
       reason: locked
-        ? `SQLite 数据库（${db.path}）已产生 ${businessWriteCount} 次业务写入（最近一次：${lastBusinessWriteAction || 'unknown'} @ ${lastBusinessWriteAt || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`
+        ? (
+            businessWriteCount > 0
+              ? `SQLite 数据库（${db.path}）已产生 ${businessWriteCount} 次业务写入（最近一次：${lastBusinessWriteAction || 'unknown'} @ ${lastBusinessWriteAt || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`
+              : `SQLite 环境（${db.path}）已锁定正式切流保护（即使经过历史恢复或重导亦不得自动解除），禁止回滚至 JSON 写入路径`
+          )
         : 'SQLite 尚未产生业务写入，允许安全回退至 JSON',
     };
   } catch (err) {
@@ -515,15 +544,33 @@ export function summarizeDomainState(state, { catalog = defaultCatalog, now = ne
   const storeOpsSummary = {};
   for (const s of stores) {
     const inv = inventoryView(state, s.id, now, catalog);
+    const snap = state.inventory?.[s.id]?.balanceSnapshot || null;
+    const expActive = state.inventory?.[s.id]?.expiredActiveReservations || {};
+    const resolveBalTriple = (ingId, fallbackOnHand, fallbackHeld, fallbackAvail) => {
+      if (!snap || !snap[ingId]) {
+        return { onHandQty: fallbackOnHand, heldQty: fallbackHeld, availableQty: fallbackAvail };
+      }
+      const b = snap[ingId];
+      const expired = Number(expActive[ingId] || 0);
+      return {
+        onHandQty: b.onHandQty,
+        heldQty: b.reservedQty - expired,
+        availableQty: b.availableQty + expired,
+      };
+    };
+    const riceTriple = resolveBalTriple('rice-pho', inv.riceGrams, inv.heldRiceGrams, inv.availableRiceGrams);
     inventorySummary[s.id] = {
-      riceGrams: inv.riceGrams,
-      heldRiceGrams: inv.heldRiceGrams,
-      availableRiceGrams: inv.availableRiceGrams,
+      riceGrams: riceTriple.onHandQty,
+      heldRiceGrams: riceTriple.heldQty,
+      availableRiceGrams: riceTriple.availableQty,
       ingredients: Object.fromEntries(
-        inv.ingredients.map(i => [
-          i.ingredientId,
-          { stockQty: i.stockQty, heldQty: i.heldQty, availableQty: i.availableQty },
-        ])
+        inv.ingredients.map(i => {
+          const t = resolveBalTriple(i.ingredientId, i.stockQty, i.heldQty, i.availableQty);
+          return [
+            i.ingredientId,
+            { stockQty: t.onHandQty, heldQty: t.heldQty, availableQty: t.availableQty },
+          ];
+        })
       ),
       supplies: Object.fromEntries(inv.supplies.map(x => [x.productId, x.qty])),
       totalBatchCount: inv.totalBatchCount,
@@ -765,7 +812,40 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
     ...stores.map(s => s.id),
     ...Object.keys(cloned.inventory || {}),
   ])].sort(cmpStr);
+  const inventoryHoldDetails = {};
+  const nowMs = now.getTime();
   for (const storeId of allInventoryStoreIds) {
+    const rawHolds = cloned.inventory?.[storeId]?.holds && typeof cloned.inventory[storeId].holds === 'object'
+      ? cloned.inventory[storeId].holds
+      : {};
+    const holdRows = [];
+    for (const [orderId, hold] of Object.entries(rawHolds)) {
+      if (!hold || typeof hold !== 'object' || !Number.isFinite(hold.expiresAt) || hold.expiresAt <= nowMs) {
+        continue;
+      }
+      const linkedOrder = orderById.get(orderId);
+      const orderRef = linkedOrder
+        ? (linkedOrder.storeId === storeId
+            ? `${linkedOrder.storeId}:${linkedOrder.number}`
+            : `CROSS_STORE:${linkedOrder.storeId}:${linkedOrder.number}`)
+        : `UNRESOLVED:${orderId}`;
+      if (Number.isSafeInteger(hold.grams) && hold.grams > 0) {
+        holdRows.push({ storeId, orderRef, ingredientId: 'rice-pho', qty: hold.grams });
+      }
+      if (hold.ingredients && typeof hold.ingredients === 'object') {
+        for (const [ingId, qty] of Object.entries(hold.ingredients)) {
+          if (Number.isSafeInteger(qty) && qty > 0) {
+            holdRows.push({ storeId, orderRef, ingredientId: ingId, qty });
+          }
+        }
+      }
+    }
+    inventoryHoldDetails[storeId] = holdRows.sort((a, b) => (
+      cmpStr(a.orderRef, b.orderRef) ||
+      cmpStr(a.ingredientId, b.ingredientId) ||
+      (a.qty - b.qty)
+    ));
+
     const rawBatches = Array.isArray(cloned.inventory?.[storeId]?.batches)
       ? cloned.inventory[storeId].batches
       : [];
@@ -809,6 +889,7 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
     procurement: procurementDetails,
     wallets: walletDetails,
     inventoryBatches: inventoryBatchDetails,
+    inventoryHolds: inventoryHoldDetails,
   };
 }
 

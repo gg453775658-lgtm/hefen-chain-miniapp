@@ -106,6 +106,9 @@ if (isMain) {
       console.log(`  文件大小: ${result.sizeBytes} bytes (migrations=v${result.schemaVersion}, writes=${result.businessWriteCount}, integrity=${result.integrityCheck}, fkViolations=${result.foreignKeyViolations})`);
       console.log(`  SHA-256 : ${result.sha256}`);
       console.log(`  当前保留: ${result.keptCount} 份${result.removedFiles.length ? `，已清理旧备份: ${result.removedFiles.length} 份` : ''}`);
+      for (const w of result.durabilityWarnings || []) {
+        console.warn(`  [持久化提示] ${w}`);
+      }
     }
   } catch (err) {
     console.error(`[db:backup] 失败: ${err.message}`);

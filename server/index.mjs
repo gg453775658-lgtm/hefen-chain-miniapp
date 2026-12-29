@@ -457,17 +457,40 @@ export function createDemoServer({
             'ERR_STORAGE_CONFIG_MISMATCH'
           );
         }
-        if (sqliteGate.sqliteBusinessWriteCount === 0 || sqliteGate.sqliteBusinessWriteCount < manifestBusinessWriteCount) {
-          throw new StorageConfigError(
-            `检测到已切流 SQLite 数据库业务写入计数异常回退（期望 >= ${manifestBusinessWriteCount}，数据库实际：${sqliteGate.sqliteBusinessWriteCount}，疑似空库替换或旧版本恢复），拒绝启动并保留原切流计数`,
-            {
-              sqlitePath: resolvedSqlitePath,
-              storageId: manifestStorageId,
-              expectedBusinessWriteCount: manifestBusinessWriteCount,
-              actualBusinessWriteCount: sqliteGate.sqliteBusinessWriteCount,
-            },
-            'ERR_SQLITE_STATE_REGRESSION'
+        if (manifestBusinessWriteCount > 0) {
+          if (sqliteGate.sqliteBusinessWriteCount === 0 || sqliteGate.sqliteBusinessWriteCount < manifestBusinessWriteCount) {
+            throw new StorageConfigError(
+              `检测到已切流 SQLite 数据库业务写入计数异常回退（期望 >= ${manifestBusinessWriteCount}，数据库实际：${sqliteGate.sqliteBusinessWriteCount}，疑似空库替换或旧版本恢复），拒绝启动并保留原切流计数`,
+              {
+                sqlitePath: resolvedSqlitePath,
+                storageId: manifestStorageId,
+                expectedBusinessWriteCount: manifestBusinessWriteCount,
+                actualBusinessWriteCount: sqliteGate.sqliteBusinessWriteCount,
+              },
+              'ERR_SQLITE_STATE_REGRESSION'
+            );
+          }
+        } else if (sqliteGate.sqliteBusinessWriteCount === 0) {
+          const expectedRecoveryId = authoritativeManifest?.lastRecovery?.recoveryId || null;
+          const actualRecoveryId = sqliteGate.sqliteLastRecovery?.recoveryId || null;
+          const authorizedZeroWriteRecovery = Boolean(
+            expectedRecoveryId &&
+            actualRecoveryId &&
+            expectedRecoveryId === actualRecoveryId &&
+            sqliteGate.sqliteCutoverLocked
           );
+          if (!authorizedZeroWriteRecovery) {
+            throw new StorageConfigError(
+              `检测到已切流 SQLite 数据库业务写入计数为 0 且缺少匹配的合法恢复记录（疑似空库替换或未同步恢复），拒绝启动并保留切流保护`,
+              {
+                sqlitePath: resolvedSqlitePath,
+                storageId: manifestStorageId,
+                expectedRecoveryId,
+                actualRecoveryId,
+              },
+              'ERR_SQLITE_STATE_REGRESSION'
+            );
+          }
         }
         if (sqliteGate.sqliteBusinessWriteCount === manifestBusinessWriteCount && manifestBusinessWriteCount > 0) {
           const idMismatch = Boolean(
@@ -577,6 +600,15 @@ export function createDemoServer({
       resolvedDbPath ? deriveStorageStatePath(resolvedDbPath) : null,
       resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? deriveStorageStatePath(resolvedSqlitePath) : null,
     ].filter(Boolean))];
+    const mergedLastRecovery =
+      authoritativeManifest?.lastRecovery ||
+      manifests.find(m => m.lastRecovery)?.lastRecovery ||
+      sqliteGate?.sqliteLastRecovery ||
+      null;
+    const mergedRecoveryHistory =
+      (authoritativeManifest?.recoveryHistory?.length ? authoritativeManifest.recoveryHistory : null) ||
+      manifests.find(m => m.recoveryHistory?.length)?.recoveryHistory ||
+      (mergedLastRecovery ? [mergedLastRecovery] : []);
     storageManifestState = {
       schema: 1,
       storageId,
@@ -589,6 +621,8 @@ export function createDemoServer({
       lastBusinessWriteAction: mergedLastWriteAction,
       lastBusinessWriteId: mergedLastWriteId,
       schemaVersion: mergedSchemaVersion,
+      ...(mergedLastRecovery ? { lastRecovery: mergedLastRecovery } : {}),
+      ...(mergedRecoveryHistory.length > 0 ? { recoveryHistory: mergedRecoveryHistory } : {}),
       updatedAt: now().toISOString(),
     };
 

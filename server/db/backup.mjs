@@ -14,7 +14,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -31,11 +31,21 @@ import {
   resolveDatabasePath,
 } from './connection.mjs';
 import {
+  DEFAULT_MIGRATIONS_DIR,
+  loadMigrationFiles,
+} from './migrate.mjs';
+import { withTransaction } from './transaction.mjs';
+import {
   deriveStorageStatePath,
   readStorageManifest,
   writeStorageManifest,
 } from './dual-read.mjs';
-import { DEFAULT_ORG_ID, createCatalogRepository } from './repositories/catalog.mjs';
+import {
+  DEFAULT_ORG_CODE,
+  DEFAULT_ORG_ID,
+  createCatalogRepository,
+} from './repositories/catalog.mjs';
+import { createAuditRepository } from './repositories/audit.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const DEFAULT_SQLITE_BACKUP_DIR = resolve(root, 'backups');
@@ -43,6 +53,52 @@ export const DEFAULT_SQLITE_BACKUP_KEEP = 30;
 export const DEFAULT_SQLITE_BACKUP_LOCK_TIMEOUT_MS = 5000;
 
 const EMBEDDED_SQLITE_SHA256_RE = /-sha256-([0-9a-f]{64})\.sqlite$/i;
+
+export const REQUIRED_CORE_TABLES = Object.freeze([
+  'schema_migrations',
+  'organizations',
+  'stores',
+  'users',
+  'roles',
+  'permissions',
+  'sessions',
+  'products',
+  'product_variants',
+  'store_products',
+  'ingredients',
+  'recipes',
+  'recipe_items',
+  'orders',
+  'order_items',
+  'order_events',
+  'inventory_balances',
+  'inventory_reservations',
+  'inventory_movements',
+  'inventory_batches',
+  'batch_movements',
+  'purchase_orders',
+  'purchase_items',
+  'purchase_approvals',
+  'shipments',
+  'purchase_receipts',
+  'receipt_items',
+  'purchase_discrepancies',
+  'discrepancy_events',
+  'payment_intents',
+  'payment_transactions',
+  'refunds',
+  'ledger_entries',
+  'settlement_batches',
+  'settlement_items',
+  'idempotency_keys',
+  'audit_logs',
+]);
+
+const DEFAULT_FS_OPS = Object.freeze({
+  openSync,
+  fsyncSync,
+  closeSync,
+});
 
 function computeSha256(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -104,32 +160,81 @@ function tryChmod(targetPath, mode) {
   }
 }
 
-function tryFsyncFile(filePath) {
+export function isUnsupportedFsyncError(err, { isDirectory = false, platform = process.platform } = {}) {
+  const code = err?.code;
+  if (!code || typeof code !== 'string') return false;
+  if (isDirectory) {
+    if (['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EINVAL', 'EISDIR'].includes(code)) return true;
+    if (platform === 'win32' && ['EPERM', 'EBADF'].includes(code)) return true;
+    return false;
+  }
+  if (['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(code)) return true;
+  if (platform === 'win32' && code === 'EINVAL') return true;
+  return false;
+}
+
+function createDurabilityError(label, targetPath, err) {
+  const codePart = err?.code ? ` (${err.code})` : '';
+  const wrapped = new Error(`${label}持久化刷盘（fsync）失败${codePart}: ${targetPath}: ${err?.message || err}`, {
+    cause: err,
+  });
+  wrapped.code = 'ERR_BACKUP_DURABILITY_FAILED';
+  wrapped.fsErrorCode = err?.code || null;
+  wrapped.targetPath = targetPath;
+  return wrapped;
+}
+
+function durableFsyncFile(filePath, { fsOps = DEFAULT_FS_OPS, durabilityWarnings = null, platform = process.platform } = {}) {
   let fd;
   try {
-    fd = openSync(filePath, 'r');
-    fsyncSync(fd);
-  } catch {
-    // ignore if unsupported
+    const flags = platform === 'win32' ? 'r+' : 'r';
+    fd = fsOps.openSync(filePath, flags);
+    fsOps.fsyncSync(fd);
+    return { synced: true, unsupported: false };
+  } catch (err) {
+    if (isUnsupportedFsyncError(err, { isDirectory: false, platform })) {
+      if (Array.isArray(durabilityWarnings)) {
+        durabilityWarnings.push(`当前文件系统不支持文件 fsync (${err.code}): ${filePath}`);
+      }
+      return { synced: false, unsupported: true, code: err.code };
+    }
+    throw createDurabilityError('备份文件', filePath, err);
   } finally {
     if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
+      try { fsOps.closeSync(fd); } catch { /* ignore */ }
     }
   }
 }
 
-function tryFsyncDirectory(dirPath) {
+function durableFsyncDirectory(dirPath, { fsOps = DEFAULT_FS_OPS, durabilityWarnings = null, platform = process.platform } = {}) {
   let fd;
   try {
-    fd = openSync(dirPath, 'r');
-    fsyncSync(fd);
-  } catch {
-    // ignore
+    fd = fsOps.openSync(dirPath, 'r');
+    fsOps.fsyncSync(fd);
+    return { synced: true, unsupported: false };
+  } catch (err) {
+    if (isUnsupportedFsyncError(err, { isDirectory: true, platform })) {
+      if (Array.isArray(durabilityWarnings)) {
+        durabilityWarnings.push(`当前文件系统不支持目录 fsync (${err.code}): ${dirPath}`);
+      }
+      return { synced: false, unsupported: true, code: err.code };
+    }
+    throw createDurabilityError('目录元数据', dirPath, err);
   } finally {
     if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
+      try { fsOps.closeSync(fd); } catch { /* ignore */ }
     }
   }
+}
+
+function extractCreatedTableNames(sql) {
+  const names = [];
+  const re = /\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:["'`]?([a-zA-Z_][a-zA-Z0-9_]*)["'`]?)/gi;
+  let m;
+  while ((m = re.exec(sql)) !== null) {
+    if (m[1]) names.push(m[1]);
+  }
+  return names;
 }
 
 function getFileIdentity(filePath) {
@@ -185,16 +290,73 @@ function removeSidecars(dbPath) {
   }
 }
 
+function inspectExistingTargetDbReadOnly(targetPath, { orgId = DEFAULT_ORG_ID, busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } = {}) {
+  if (!existsSync(targetPath)) return null;
+  const st = statSync(targetPath);
+  if (st.size === 0) return { exists: true, emptyFile: true };
+  let roDb = null;
+  try {
+    roDb = openReadOnlyDatabase({ path: targetPath, busyTimeoutMs });
+    const tables = new Set(
+      roDb.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name)
+    );
+    const hasMigrations = tables.has('schema_migrations');
+    const schemaVersion = hasMigrations
+      ? Number(roDb.get('SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations')?.v ?? 0)
+      : 0;
+    const hasOrgTable = tables.has('organizations');
+    const orgRow = hasOrgTable
+      ? roDb.get('SELECT id, code, metadata_json FROM organizations WHERE id = ?', [orgId])
+      : null;
+    let meta = {};
+    if (orgRow && typeof orgRow.metadata_json === 'string') {
+      try { meta = JSON.parse(orgRow.metadata_json); } catch { meta = {}; }
+    }
+    const businessWriteCount = Number.isSafeInteger(meta.businessWriteCount) && meta.businessWriteCount >= 0
+      ? meta.businessWriteCount
+      : 0;
+    return {
+      exists: true,
+      emptyFile: false,
+      hasOrgRow: Boolean(orgRow),
+      orgCode: orgRow?.code || null,
+      schemaVersion,
+      storageId: typeof meta.storageId === 'string' && meta.storageId.trim() ? meta.storageId.trim() : null,
+      boundJsonPath: typeof meta.boundJsonPath === 'string' && meta.boundJsonPath.trim() ? resolve(meta.boundJsonPath.trim()) : null,
+      boundSqlitePath: typeof meta.boundSqlitePath === 'string' && meta.boundSqlitePath.trim() ? resolve(meta.boundSqlitePath.trim()) : null,
+      cutoverLocked: Boolean(meta.cutoverLocked || businessWriteCount > 0),
+      businessWriteCount,
+      lastBusinessWriteAt: typeof meta.lastBusinessWriteAt === 'string' ? meta.lastBusinessWriteAt : null,
+      lastBusinessWriteAction: typeof meta.lastBusinessWriteAction === 'string' ? meta.lastBusinessWriteAction : null,
+      lastBusinessWriteId: typeof meta.lastBusinessWriteId === 'string' ? meta.lastBusinessWriteId : null,
+      lastRecovery: meta.lastRecovery && typeof meta.lastRecovery === 'object' ? meta.lastRecovery : null,
+      recoveryHistory: Array.isArray(meta.recoveryHistory) ? meta.recoveryHistory : [],
+    };
+  } finally {
+    if (roDb) roDb.close();
+  }
+}
+
 /**
- * 以只读方式校验 SQLite 快照文件：
- * 1) 可选核对文件名内嵌 SHA-256；
+ * 以只读方式严格校验 SQLite 快照文件：
+ * 1) 核对文件名内嵌 SHA-256 及可选期望摘要；
  * 2) 以只读连接打开，执行 PRAGMA integrity_check 与 PRAGMA foreign_key_check；
- * 3) 读取 schema_migrations 版本与 organizations 元数据。
+ * 3) 核验项目库真实性：schema_migrations 必须存在且非空，版本严格连续 1..N、无未知版本、文件名与 checksum 与磁盘迁移完全一致；
+ * 4) 核验核心业务表与已应用迁移声明表全部存在；
+ * 5) 核验组织标识（organizations 存在目标组织且标识匹配）及存储元数据。
  * 绝不修改快照文件字节或生成 -wal/-shm 文件。
  */
 export function verifySqliteBackup(
   backupPath,
-  { requireEmbeddedSha256 = true, orgId = DEFAULT_ORG_ID, busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } = {}
+  {
+    requireEmbeddedSha256 = true,
+    requireStorageId = true,
+    expectedSha256 = null,
+    orgId = DEFAULT_ORG_ID,
+    expectedOrgCode = orgId === DEFAULT_ORG_ID ? DEFAULT_ORG_CODE : null,
+    migrationsDir = DEFAULT_MIGRATIONS_DIR,
+    busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS,
+  } = {}
 ) {
   const absPath = resolve(backupPath);
   if (!existsSync(absPath)) {
@@ -219,6 +381,14 @@ export function verifySqliteBackup(
       'SQLite 备份文件缺少内嵌 SHA-256 校验值（拒绝无校验值的备份文件），请使用带 -sha256-<64位摘要>.sqlite 的规范快照'
     );
   }
+  if (expectedSha256 && expectedSha256.toLowerCase() !== actualSha256) {
+    throw new Error(
+      `SQLite 待恢复文件 SHA-256 与预检摘要不一致（可能发生并发替换或篡改）：期望 ${expectedSha256}，实际 ${actualSha256}`
+    );
+  }
+
+  const diskMigrations = loadMigrationFiles(migrationsDir);
+  const diskByVersion = new Map(diskMigrations.map(m => [m.version, m]));
 
   let roDb = null;
   try {
@@ -234,21 +404,123 @@ export function verifySqliteBackup(
       throw new Error(`SQLite 备份文件存在 ${fkViolations.length} 条外键完整性违规`);
     }
 
-    const hasMigrations = roDb.all(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
-    ).length > 0;
-    const schemaVersion = hasMigrations
-      ? Number(roDb.get('SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations')?.v ?? 0)
-      : 0;
+    const existingTables = new Set(
+      roDb.all("SELECT name FROM sqlite_master WHERE type = 'table'").map(r => r.name)
+    );
 
-    const hasOrgTable = roDb.all(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'organizations'"
-    ).length > 0;
-    let orgMeta = {};
-    if (hasOrgTable) {
-      const catRepo = createCatalogRepository(roDb);
-      orgMeta = catRepo.getOrganizationMetadata(orgId);
+    // 1) 项目迁移表与版本连续性 / 文件名 / checksum 严格核验
+    if (!existingTables.has('schema_migrations')) {
+      throw new Error('非浔味项目数据库：缺少 schema_migrations 迁移元数据表，拒绝接受该 SQLite 文件');
     }
+    const appliedRows = roDb.all(
+      'SELECT version, filename, checksum, applied_at FROM schema_migrations ORDER BY version ASC'
+    );
+    if (appliedRows.length === 0) {
+      throw new Error('非浔味项目数据库：schema_migrations 记录为空（schemaVersion=0），拒绝接受未迁移数据库');
+    }
+
+    const expectedTables = new Set(REQUIRED_CORE_TABLES);
+    for (let i = 0; i < appliedRows.length; i++) {
+      const row = appliedRows[i];
+      const expectedVersion = i + 1;
+      if (!Number.isSafeInteger(row.version) || row.version !== expectedVersion) {
+        throw new Error(
+          `SQLite 备份迁移版本不连续或非法：期望版本 ${expectedVersion}，实际发现版本 ${row.version}（${row.filename || 'unknown'}），拒绝恢复`
+        );
+      }
+      const onDisk = diskByVersion.get(row.version);
+      if (!onDisk) {
+        throw new Error(
+          `SQLite 备份包含未知迁移版本 ${row.version}（${row.filename || 'unknown'}），超出当前代码库已知迁移范围（1..${diskMigrations.length}），拒绝恢复`
+        );
+      }
+      if (row.filename !== onDisk.filename) {
+        throw new Error(
+          `SQLite 备份迁移版本 ${row.version} 文件名不匹配：期望 ${onDisk.filename}，实际 ${row.filename}，拒绝恢复`
+        );
+      }
+      if (row.checksum !== onDisk.checksum) {
+        throw new Error(
+          `SQLite 备份迁移文件 ${row.filename}（版本 ${row.version}）checksum 校验失败：期望 ${onDisk.checksum}，实际 ${row.checksum}，拒绝恢复`
+        );
+      }
+      for (const tbl of extractCreatedTableNames(onDisk.sql)) {
+        expectedTables.add(tbl);
+      }
+    }
+
+    const schemaVersion = appliedRows[appliedRows.length - 1].version;
+
+    // 1.5) 核验已应用迁移版本必须覆盖全部核心业务表的来源迁移，且不存在来自未应用高版本迁移的表结构
+    const coreTableSet = new Set(REQUIRED_CORE_TABLES);
+    let minRequiredSchemaVersion = 1;
+    const unappliedMigrationTables = new Set();
+    for (const mig of diskMigrations) {
+      const created = extractCreatedTableNames(mig.sql);
+      if (created.some(t => coreTableSet.has(t))) {
+        minRequiredSchemaVersion = Math.max(minRequiredSchemaVersion, mig.version);
+      }
+      if (mig.version > schemaVersion) {
+        for (const t of created) unappliedMigrationTables.add(t);
+      }
+    }
+    if (schemaVersion < minRequiredSchemaVersion) {
+      throw new Error(
+        `SQLite 备份迁移版本不完整（当前 schemaVersion=${schemaVersion}，核心表要求至少 v${minRequiredSchemaVersion}），拒绝恢复`
+      );
+    }
+    const unexpectedFutureTables = [...unappliedMigrationTables].filter(t => existingTables.has(t)).sort();
+    if (unexpectedFutureTables.length > 0) {
+      throw new Error(
+        `SQLite 备份包含未在 schema_migrations 中记录的高版本表结构（${unexpectedFutureTables.slice(0, 6).join(', ')}），迁移元数据与表结构不一致，拒绝恢复`
+      );
+    }
+
+    // 2) 项目核心表结构完整性核验
+    const missingTables = [...expectedTables].filter(t => !existingTables.has(t)).sort();
+    if (missingTables.length > 0) {
+      throw new Error(
+        `SQLite 备份结构不完整（缺少 ${missingTables.length} 张浔味核心表：${missingTables.slice(0, 8).join(', ')}），拒绝恢复`
+      );
+    }
+
+    // 3) 项目组织标识与元数据核验
+    const orgRow = roDb.get(
+      'SELECT id, code, name, org_type, status, metadata_json FROM organizations WHERE id = ?',
+      [orgId]
+    );
+    if (!orgRow) {
+      throw new Error(`非浔味项目数据库：organizations 表缺少目标组织标识 ${orgId}，拒绝恢复`);
+    }
+    if (expectedOrgCode && orgRow.code !== expectedOrgCode) {
+      throw new Error(
+        `非浔味项目数据库：组织代码不匹配（期望 ${expectedOrgCode}，实际 ${orgRow.code}），拒绝恢复`
+      );
+    }
+    if (orgRow.org_type !== 'headquarters') {
+      throw new Error(`非浔味项目数据库：组织类型异常（期望 headquarters，实际 ${orgRow.org_type}），拒绝恢复`);
+    }
+
+    let orgMeta;
+    try {
+      orgMeta = JSON.parse(orgRow.metadata_json || '{}');
+    } catch {
+      throw new Error('SQLite 备份 organizations.metadata_json 损坏，无法解析项目存储元数据，拒绝恢复');
+    }
+    if (!orgMeta || typeof orgMeta !== 'object' || Array.isArray(orgMeta)) {
+      throw new Error('SQLite 备份 organizations.metadata_json 结构非法，拒绝恢复');
+    }
+
+    const storageId = typeof orgMeta.storageId === 'string' && orgMeta.storageId.trim()
+      ? orgMeta.storageId.trim()
+      : null;
+    if (requireStorageId && !storageId) {
+      throw new Error('非浔味合法存储环境：organizations.metadata_json 缺少有效存储身份 storageId，拒绝恢复');
+    }
+
+    const businessWriteCount = Number.isSafeInteger(orgMeta.businessWriteCount) && orgMeta.businessWriteCount >= 0
+      ? orgMeta.businessWriteCount
+      : 0;
 
     return {
       ok: true,
@@ -259,12 +531,23 @@ export function verifySqliteBackup(
       integrityCheck: 'ok',
       foreignKeyViolations: 0,
       schemaVersion,
+      appliedMigrationCount: appliedRows.length,
+      orgId: orgRow.id,
+      orgCode: orgRow.code,
       journalMode: roDb.pragmas.journalMode,
-      storageId: typeof orgMeta.storageId === 'string' ? orgMeta.storageId : null,
-      businessWriteCount: Number.isSafeInteger(orgMeta.businessWriteCount) ? orgMeta.businessWriteCount : 0,
+      storageId,
+      boundJsonPath: typeof orgMeta.boundJsonPath === 'string' && orgMeta.boundJsonPath.trim()
+        ? resolve(orgMeta.boundJsonPath.trim())
+        : null,
+      boundSqlitePath: typeof orgMeta.boundSqlitePath === 'string' && orgMeta.boundSqlitePath.trim()
+        ? resolve(orgMeta.boundSqlitePath.trim())
+        : null,
+      cutoverLocked: Boolean(orgMeta.cutoverLocked || businessWriteCount > 0),
+      businessWriteCount,
       lastBusinessWriteAt: typeof orgMeta.lastBusinessWriteAt === 'string' ? orgMeta.lastBusinessWriteAt : null,
       lastBusinessWriteAction: typeof orgMeta.lastBusinessWriteAction === 'string' ? orgMeta.lastBusinessWriteAction : null,
       lastBusinessWriteId: typeof orgMeta.lastBusinessWriteId === 'string' ? orgMeta.lastBusinessWriteId : null,
+      lastRecovery: orgMeta.lastRecovery && typeof orgMeta.lastRecovery === 'object' ? orgMeta.lastRecovery : null,
       seededDemoData: Boolean(orgMeta.seededDemoData),
     };
   } finally {
@@ -274,7 +557,14 @@ export function verifySqliteBackup(
   }
 }
 
-function finalizeExclusiveFile(stagingPath, targetDir, prefix, stamp, sha256) {
+function finalizeExclusiveFile(
+  stagingPath,
+  targetDir,
+  prefix,
+  stamp,
+  sha256,
+  { fsOps = DEFAULT_FS_OPS, durabilityWarnings = null, platform = process.platform } = {}
+) {
   const candidates = [];
   for (let seq = 0; seq < 100; seq++) {
     candidates.push(join(targetDir, `${prefix}-${stamp}-${String(seq).padStart(2, '0')}-sha256-${sha256}.sqlite`));
@@ -284,36 +574,55 @@ function finalizeExclusiveFile(stagingPath, targetDir, prefix, stamp, sha256) {
   }
 
   for (const candidate of candidates) {
+    let linked = false;
     try {
       linkSync(stagingPath, candidate);
-      try { unlinkSync(stagingPath); } catch { /* ignore */ }
+      linked = true;
       tryChmod(candidate, 0o600);
-      tryFsyncFile(candidate);
-      tryFsyncDirectory(targetDir);
+      durableFsyncFile(candidate, { fsOps, durabilityWarnings, platform });
+      durableFsyncDirectory(targetDir, { fsOps, durabilityWarnings, platform });
+      try { unlinkSync(stagingPath); } catch { /* ignore */ }
       return candidate;
     } catch (err) {
+      if (linked) {
+        try { unlinkSync(candidate); } catch { /* ignore */ }
+        throw err;
+      }
       if (err && err.code === 'EEXIST') continue;
-      // Fallback for filesystems without hard links (EXDEV/EPERM/ENOTSUP)
+      // Fallback for filesystems without hard links (EXDEV/EPERM/ENOTSUP/ENOSYS)
       if (err && ['EXDEV', 'EPERM', 'ENOTSUP', 'ENOSYS'].includes(err.code)) {
         const buf = readFileSync(stagingPath);
         let fd;
         try {
-          fd = openSync(candidate, 'wx', 0o600);
+          fd = fsOps.openSync(candidate, 'wx', 0o600);
         } catch (openErr) {
           if (openErr && openErr.code === 'EEXIST') continue;
           throw openErr;
         }
         try {
           writeFileSync(fd, buf);
-          fsyncSync(fd);
+          try {
+            fsOps.fsyncSync(fd);
+          } catch (syncErr) {
+            if (isUnsupportedFsyncError(syncErr, { isDirectory: false, platform })) {
+              if (Array.isArray(durabilityWarnings)) {
+                durabilityWarnings.push(`当前文件系统不支持文件 fsync (${syncErr.code}): ${candidate}`);
+              }
+            } else {
+              throw createDurabilityError('备份文件', candidate, syncErr);
+            }
+          }
+          fsOps.closeSync(fd);
+          fd = undefined;
+          durableFsyncDirectory(targetDir, { fsOps, durabilityWarnings, platform });
         } catch (wErr) {
-          try { closeSync(fd); } catch { /* ignore */ }
+          if (fd !== undefined) {
+            try { fsOps.closeSync(fd); } catch { /* ignore */ }
+          }
           try { unlinkSync(candidate); } catch { /* ignore */ }
           throw wErr;
         }
-        closeSync(fd);
         try { unlinkSync(stagingPath); } catch { /* ignore */ }
-        tryFsyncDirectory(targetDir);
         return candidate;
       }
       throw err;
@@ -325,8 +634,9 @@ function finalizeExclusiveFile(stagingPath, targetDir, prefix, stamp, sha256) {
 /**
  * WAL 模式一致热备：
  * 使用 SQLite 原生 `VACUUM INTO ?` 生成独立一致快照（彻底避免仅拷贝主库文件漏掉 WAL 页），
- * 严禁直接复制主库文件；完成后只读核验 integrity_check / foreign_key_check，计算 SHA-256 并嵌入文件名，
- * 独占落盘 + 回读校验 + 受管轮转。
+ * 严禁直接复制主库文件；完成后只读核验 integrity_check / foreign_key_check / 项目库真实性，
+ * 计算 SHA-256 并嵌入文件名，独占落盘 + 持久化刷盘校验 + 回读校验 + 受管轮转。
+ * 任何持久化 I/O 故障均立即报错且不删除任何既有备份。
  */
 export function runSqliteBackup({
   source,
@@ -337,9 +647,12 @@ export function runSqliteBackup({
   lockTimeoutMs,
   busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS,
   orgId = DEFAULT_ORG_ID,
+  migrationsDir = DEFAULT_MIGRATIONS_DIR,
   isAlive = isProcessAlive,
   now = new Date(),
   env = process.env,
+  _fsOps = DEFAULT_FS_OPS,
+  _platform = process.platform,
 } = {}) {
   const sourcePath = resolveDatabasePath(source, env);
   if (sourcePath === ':memory:') {
@@ -358,6 +671,7 @@ export function runSqliteBackup({
   const timeoutMs = parseLockTimeoutMs(lockTimeoutMs ?? env.BACKUP_LOCK_TIMEOUT_MS, DEFAULT_SQLITE_BACKUP_LOCK_TIMEOUT_MS);
   const resolvedPrefix = sanitizePrefix(prefix || derivePrefixFromDbPath(sourcePath));
   const clock = now instanceof Date ? now : new Date(now);
+  const durabilityWarnings = [];
 
   mkdirSync(targetDir, { recursive: true });
   const backupLockPath = deriveBackupLockPath(targetDir);
@@ -378,6 +692,8 @@ export function runSqliteBackup({
     targetDir,
     `.tmp-vacuum-${process.pid}-${randomBytes(6).toString('hex')}.sqlite`
   );
+  let createdBackupPath = null;
+  let newBackupVerified = false;
 
   try {
     let sourceWalMode = null;
@@ -397,39 +713,48 @@ export function runSqliteBackup({
     }
 
     tryChmod(stagingPath, 0o600);
-    tryFsyncFile(stagingPath);
     // 确保快照没有附带任何 sidecar 文件
     removeSidecars(stagingPath);
+    // 严格持久化校验：区分平台不支持与真实 I/O 故障
+    durableFsyncFile(stagingPath, { fsOps: _fsOps, durabilityWarnings, platform: _platform });
 
-    // 1) 在计算 SHA-256 之前以只读方式校验快照内部完整性与外键一致性
+    // 1) 在计算 SHA-256 之前以只读方式校验快照内部完整性、外键与项目库真实性
     const preCheck = verifySqliteBackup(stagingPath, {
       requireEmbeddedSha256: false,
       orgId,
+      migrationsDir,
       busyTimeoutMs,
     });
     const sha256 = preCheck.sha256;
     const stamp = formatBeijingTimestamp(clock);
 
-    // 2) 以内嵌 SHA-256 + 北京时间时间戳独占落盘
-    const backupPath = finalizeExclusiveFile(stagingPath, targetDir, resolvedPrefix, stamp, sha256);
+    // 2) 以内嵌 SHA-256 + 北京时间时间戳独占落盘，并执行文件与目录 fsync
+    const backupPath = finalizeExclusiveFile(stagingPath, targetDir, resolvedPrefix, stamp, sha256, {
+      fsOps: _fsOps,
+      durabilityWarnings,
+      platform: _platform,
+    });
+    createdBackupPath = backupPath;
 
     // 3) 回读校验最终备份文件的 SHA-256 与完整性
     let postCheck;
     try {
       postCheck = verifySqliteBackup(backupPath, {
         requireEmbeddedSha256: true,
+        expectedSha256: sha256,
         orgId,
+        migrationsDir,
         busyTimeoutMs,
       });
-      if (postCheck.sha256 !== sha256) {
-        throw new Error(`新 SQLite 备份回读 SHA-256 不一致: 期望 ${sha256}，实际 ${postCheck.sha256}`);
-      }
+      newBackupVerified = true;
     } catch (verifyErr) {
       try { unlinkSync(backupPath); } catch { /* ignore */ }
+      createdBackupPath = null;
       throw verifyErr;
     }
 
-    // 4) 仅对常规受管前缀执行旧备份轮转；pre-restore-* / pre-import-* 与源文件、本次新备份强制保护
+    // 4) 仅在新备份完整持久化且回读核验通过后，才对常规受管前缀执行旧备份轮转；
+    //    pre-restore-* / pre-import-* 与源文件、本次新备份强制保护
     const removedFiles = [];
     const isProtectedPrefix = resolvedPrefix.startsWith('pre-restore') || resolvedPrefix.startsWith('pre-import');
     let keptCount = 1;
@@ -451,6 +776,9 @@ export function runSqliteBackup({
           unlinkSync(entry.fullPath);
           removedFiles.push(entry.fullPath);
         }
+        if (removedFiles.length > 0) {
+          durableFsyncDirectory(targetDir, { fsOps: _fsOps, durabilityWarnings, platform: _platform });
+        }
       }
       keptCount = 1 + (otherManaged.length - removedFiles.length);
     }
@@ -467,8 +795,11 @@ export function runSqliteBackup({
       schemaVersion: postCheck.schemaVersion,
       storageId: postCheck.storageId,
       businessWriteCount: postCheck.businessWriteCount,
+      cutoverLocked: postCheck.cutoverLocked,
       integrityCheck: postCheck.integrityCheck,
       foreignKeyViolations: postCheck.foreignKeyViolations,
+      durabilityVerified: durabilityWarnings.length === 0,
+      durabilityWarnings,
       keptCount,
       removedFiles,
       lockPath: backupLockPath,
@@ -479,6 +810,9 @@ export function runSqliteBackup({
       try { unlinkSync(stagingPath); } catch { /* ignore */ }
     }
     removeSidecars(stagingPath);
+    if (createdBackupPath && !newBackupVerified && err?.code === 'ERR_BACKUP_DURABILITY_FAILED' && existsSync(createdBackupPath)) {
+      try { unlinkSync(createdBackupPath); } catch { /* ignore */ }
+    }
     throw err;
   } finally {
     lockHandle.release();
@@ -486,27 +820,33 @@ export function runSqliteBackup({
 }
 
 /**
- * 从经 SHA-256 校验的 SQLite 热备快照恢复目标数据库：
+ * 从经 SHA-256 与项目库真实性校验的 SQLite 热备快照恢复目标数据库：
  * 1) 拒绝自定义锁路径；
- * 2) 校验快照 SHA-256 + integrity_check + foreign_key_check；
- * 3) 独占获取目标库同目录 server.lock（运行中服务拒绝恢复，恢复期间拒绝启动服务）；
- * 4) 若目标库已存在，先用 VACUUM INTO 留存 pre-restore-* 热备；
- * 5) 原子替换主库并清理目标库陈旧 -wal/-shm；
- * 6) 以 WAL 模式重新打开复核完整性；
- * 7) 若显式传入 syncManifest=true，则同步更新同目录 storage-state.json（默认不改写以保留批次 C 回退检测语义）。
+ * 2) 恢复前完整校验快照 SHA-256、integrity_check、foreign_key_check、迁移连续性/文件名/checksum、核心表与项目组织标识；
+ * 3) 独占获取目标库同目录（及跨目录关联 JSON 清单目录）的 server.lock；
+ * 4) 拷贝到同目录临时文件并再次在替换前核验临时文件 SHA-256、完整性、存储身份与目标环境归属；
+ * 5) 若目标库已存在，先用 VACUUM INTO 留存 pre-restore-* 热备；
+ * 6) 原子替换主库、校验已安装文件摘要一致、以 WAL 模式复核完整性并写入恢复审计与元数据；
+ * 7) 严禁自动解除已切流环境的 cutoverLocked 保护或重开 JSON 写入；
+ *    若显式传入 syncManifest=true，则同步更新 JSON/SQLite 双清单（保持 cutoverLocked 不降级，并保留恢复前指纹与恢复记录）。
  */
 export function runSqliteRestore({
   from,
   target,
+  jsonPath,
   backupDir,
   lockPath,
   syncManifest = false,
   busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS,
   orgId = DEFAULT_ORG_ID,
+  migrationsDir = DEFAULT_MIGRATIONS_DIR,
   isAlive = isProcessAlive,
   onLockAcquired,
   now = new Date(),
   env = process.env,
+  _fsOps = DEFAULT_FS_OPS,
+  _platform = process.platform,
+  _beforeStageCopy = null,
 } = {}) {
   if (lockPath !== undefined) {
     throw new Error('禁止自定义服务锁路径（lockPath），服务锁路径固定由目标数据库路径推导');
@@ -525,86 +865,334 @@ export function runSqliteRestore({
   if (targetPath === ':memory:') {
     throw new Error('目标路径不支持 :memory:');
   }
+  const explicitJsonPath = jsonPath ? resolve(String(jsonPath).trim()) : null;
   const preBackupDir = resolve(backupDir || env.BACKUP_DIR || DEFAULT_SQLITE_BACKUP_DIR);
   const resolvedLockPath = deriveServerLockPath(targetPath);
   const clock = now instanceof Date ? now : new Date(now);
+  const durabilityWarnings = [];
 
-  // 1) 先完整验证待恢复快照（SHA-256 + integrity_check + foreign_key_check），失败绝不触碰目标库
+  // 1) 预检待恢复快照（SHA-256 + integrity_check + foreign_key_check + 迁移/核心表/组织真实性）
   const verified = verifySqliteBackup(fromPath, {
     requireEmbeddedSha256: true,
     orgId,
+    migrationsDir,
     busyTimeoutMs,
   });
 
-  // 2) 独占获取与服务端同一把 server.lock
-  const lockHandle = acquireExclusiveLock(resolvedLockPath, {
-    owner: 'restore',
-    meta: { dbPath: targetPath, fromPath, kind: 'sqlite' },
-    now: () => clock,
-    isAlive,
-    timeoutMs: 0,
-    onConflictMessage: existing => (
-      existing.owner === 'restore'
-        ? `检测到另一个恢复任务正在执行（锁文件 ${resolvedLockPath}，PID=${existing.pid}），拒绝并发恢复！`
-        : `检测到服务正在运行（锁文件 ${resolvedLockPath}，PID=${existing.pid}）。在线替换 SQLite 文件会导致 WAL 损坏，必须先停止服务后再执行恢复！`
-    ),
-  });
+  // 2) 按字典序独占获取目标目录及关联 JSON 目录的 server.lock
+  const lockHandles = new Map();
+  const acquireRestoreLock = filePath => {
+    if (!filePath || filePath === ':memory:') return null;
+    const lp = deriveServerLockPath(filePath);
+    if (lockHandles.has(lp)) return lockHandles.get(lp);
+    const handle = acquireExclusiveLock(lp, {
+      owner: 'restore',
+      meta: { dbPath: targetPath, fromPath, kind: 'sqlite' },
+      now: () => clock,
+      isAlive,
+      timeoutMs: 0,
+      onConflictMessage: existing => (
+        existing.owner === 'restore'
+          ? `检测到另一个恢复任务正在执行（锁文件 ${lp}，PID=${existing.pid}），拒绝并发恢复！`
+          : `检测到服务正在运行（锁文件 ${lp}，PID=${existing.pid}）。在线替换 SQLite 文件会导致 WAL 损坏，必须先停止服务后再执行恢复！`
+      ),
+    });
+    lockHandles.set(lp, handle);
+    return handle;
+  };
+
+  const initialLockTargets = new Map();
+  initialLockTargets.set(resolvedLockPath, targetPath);
+  for (const candidateJson of [explicitJsonPath, verified.boundJsonPath]) {
+    if (candidateJson) {
+      const lp = deriveServerLockPath(candidateJson);
+      if (!initialLockTargets.has(lp)) initialLockTargets.set(lp, candidateJson);
+    }
+  }
 
   try {
+    for (const lp of [...initialLockTargets.keys()].sort()) {
+      acquireRestoreLock(initialLockTargets.get(lp));
+    }
+    const primaryLock = lockHandles.get(resolvedLockPath);
+
     if (typeof onLockAcquired === 'function') {
       onLockAcquired({
         lockPath: resolvedLockPath,
         targetPath,
-        pid: lockHandle.pid,
-        token: lockHandle.token,
+        pid: primaryLock.pid,
+        token: primaryLock.token,
       });
     }
 
     mkdirSync(dirname(targetPath), { recursive: true });
 
-    // 3) 若目标库已存在且非空，先做一份 pre-restore-* WAL 热备
-    let preRestoreBackupPath = null;
-    if (existsSync(targetPath) && statSync(targetPath).size > 0) {
-      const preRes = runSqliteBackup({
-        source: targetPath,
-        backupDir: preBackupDir,
-        prefix: `pre-restore-${derivePrefixFromDbPath(targetPath)}`,
-        rotate: false,
-        busyTimeoutMs,
-        orgId,
-        isAlive,
-        now: clock,
-        env,
-      });
-      preRestoreBackupPath = preRes.backupPath;
+    // 3) 持锁状态下读取现有目标环境信息（目标库 + SQLite 清单 + 跨目录 JSON 清单）
+    const targetDbInfo = inspectExistingTargetDbReadOnly(targetPath, { orgId, busyTimeoutMs });
+    const sqliteManifestPath = deriveStorageStatePath(targetPath);
+    const sqliteManifest = sqliteManifestPath && existsSync(sqliteManifestPath)
+      ? readStorageManifest(sqliteManifestPath)
+      : null;
+
+    const discoveredJsonPath =
+      explicitJsonPath ||
+      (sqliteManifest && (!sqliteManifest.sqlitePath || sqliteManifest.sqlitePath === targetPath) ? sqliteManifest.jsonPath : null) ||
+      targetDbInfo?.boundJsonPath ||
+      verified.boundJsonPath ||
+      null;
+
+    if (discoveredJsonPath) {
+      acquireRestoreLock(discoveredJsonPath);
     }
 
-    // 4) 原子替换：先在同目录写入临时文件并 fsync，清理旧 -wal/-shm，再 rename 替换主库
+    const jsonManifestPath = discoveredJsonPath ? deriveStorageStatePath(discoveredJsonPath) : null;
+    const jsonManifest = jsonManifestPath && jsonManifestPath !== sqliteManifestPath && existsSync(jsonManifestPath)
+      ? readStorageManifest(jsonManifestPath)
+      : null;
+
+    const sqliteManifestApplies = Boolean(
+      sqliteManifest && (!sqliteManifest.sqlitePath || sqliteManifest.sqlitePath === targetPath)
+    );
+    const jsonManifestApplies = Boolean(
+      jsonManifest && (!jsonManifest.sqlitePath || jsonManifest.sqlitePath === targetPath)
+    );
+    const applicableManifests = [
+      sqliteManifestApplies ? sqliteManifest : null,
+      jsonManifestApplies ? jsonManifest : null,
+    ].filter(Boolean);
+
+    if (sqliteManifestApplies && jsonManifestApplies && sqliteManifest.storageId !== jsonManifest.storageId) {
+      throw new Error(
+        `目标环境双目录 storage-state.json 存储身份 storageId 不一致（SQLite目录：${sqliteManifest.storageId}，JSON目录：${jsonManifest.storageId}），拒绝恢复`
+      );
+    }
+
+    // 4) 校验待恢复快照与目标环境的存储身份与归属（全部在触碰目标库之前完成！）
+    const envStorageIds = new Set(
+      [
+        targetDbInfo?.storageId,
+        ...applicableManifests.map(m => m.storageId),
+      ].filter(Boolean)
+    );
+    if (envStorageIds.size > 1) {
+      throw new Error(
+        `目标环境存储身份冲突（${[...envStorageIds].join(' vs ')}），拒绝恢复`
+      );
+    }
+    const targetEnvStorageId = envStorageIds.size === 1 ? [...envStorageIds][0] : null;
+    if (targetEnvStorageId) {
+      if (!verified.storageId || verified.storageId !== targetEnvStorageId) {
+        throw new Error(
+          `待恢复快照存储身份（storageId=${verified.storageId || '<none>'}）与目标环境（storageId=${targetEnvStorageId}）不匹配，拒绝跨环境恢复`
+        );
+      }
+    }
+
+    if (verified.boundSqlitePath && resolve(verified.boundSqlitePath) !== targetPath) {
+      throw new Error(
+        `待恢复快照绑定的目标数据库路径为 ${verified.boundSqlitePath}，与当前恢复目标 ${targetPath} 不一致，拒绝错位恢复`
+      );
+    }
+    const targetEnvJsonPath =
+      applicableManifests.find(m => m.jsonPath)?.jsonPath ||
+      targetDbInfo?.boundJsonPath ||
+      explicitJsonPath ||
+      null;
+    if (verified.boundJsonPath && targetEnvJsonPath && resolve(verified.boundJsonPath) !== resolve(targetEnvJsonPath)) {
+      throw new Error(
+        `待恢复快照绑定的 JSON 数据路径为 ${verified.boundJsonPath}，与目标环境 ${targetEnvJsonPath} 不一致，拒绝错位恢复`
+      );
+    }
+    const targetEnvSchemaVersion = Math.max(
+      targetDbInfo?.schemaVersion || 0,
+      ...applicableManifests.map(m => m.schemaVersion || 0)
+    );
+    if (targetEnvSchemaVersion > 0 && verified.schemaVersion < targetEnvSchemaVersion) {
+      throw new Error(
+        `待恢复快照迁移版本（v${verified.schemaVersion}）低于目标环境当前版本（v${targetEnvSchemaVersion}），拒绝降级恢复`
+      );
+    }
+
+    // 5) 在同目录构建临时安装文件并在替换前二次全量校验（防止源快照 TOCTOU 替换或落盘损坏）
+    if (typeof _beforeStageCopy === 'function') {
+      _beforeStageCopy({ fromPath, targetPath });
+    }
     const backupBuf = readFileSync(fromPath);
+    const copySha256 = computeSha256(backupBuf);
+    if (copySha256 !== verified.sha256) {
+      throw new Error(
+        `待恢复快照在校验与拷贝之间发生变更（预期 SHA-256=${verified.sha256}，读取=${copySha256}），已中止恢复且原库未动`
+      );
+    }
+
     const tmpPath = `${targetPath}.restore.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     let fd;
+    let stagedVerified;
     try {
-      fd = openSync(tmpPath, 'wx', 0o600);
+      fd = _fsOps.openSync(tmpPath, 'wx', 0o600);
       writeFileSync(fd, backupBuf);
-      fsyncSync(fd);
-      closeSync(fd);
+      try {
+        _fsOps.fsyncSync(fd);
+      } catch (syncErr) {
+        if (isUnsupportedFsyncError(syncErr, { isDirectory: false, platform: _platform })) {
+          durabilityWarnings.push(`当前文件系统不支持临时恢复文件 fsync (${syncErr.code}): ${tmpPath}`);
+        } else {
+          throw createDurabilityError('待安装恢复文件', tmpPath, syncErr);
+        }
+      }
+      _fsOps.closeSync(fd);
       fd = undefined;
 
-      removeSidecars(targetPath);
-      renameSync(tmpPath, targetPath);
-      tryChmod(targetPath, 0o600);
-      tryFsyncDirectory(dirname(targetPath));
+      // 替换前直接对临时安装文件做完整项目库真实性与摘要校验
+      stagedVerified = verifySqliteBackup(tmpPath, {
+        requireEmbeddedSha256: false,
+        expectedSha256: verified.sha256,
+        orgId,
+        migrationsDir,
+        busyTimeoutMs,
+      });
+      if (targetEnvStorageId && stagedVerified.storageId !== targetEnvStorageId) {
+        throw new Error(
+          `临时安装文件存储身份（${stagedVerified.storageId || '<none>'}）与目标环境（${targetEnvStorageId}）不一致，已中止恢复`
+        );
+      }
     } catch (err) {
       if (fd !== undefined) {
-        try { closeSync(fd); } catch { /* ignore */ }
+        try { _fsOps.closeSync(fd); } catch { /* ignore */ }
       }
       if (existsSync(tmpPath)) {
         try { unlinkSync(tmpPath); } catch { /* ignore */ }
       }
+      removeSidecars(tmpPath);
       throw err;
     }
 
-    // 5) 以标准 WAL + PRAGMA 打开恢复后的库，复核 integrity_check 与 foreign_key_check
+    // 6) 若目标库已存在且非空，先做一份 pre-restore-* WAL 热备（此时所有待恢复校验均已通过）
+    let preRestoreBackupPath = null;
+    try {
+      if (existsSync(targetPath) && statSync(targetPath).size > 0) {
+        const preRes = runSqliteBackup({
+          source: targetPath,
+          backupDir: preBackupDir,
+          prefix: `pre-restore-${derivePrefixFromDbPath(targetPath)}`,
+          rotate: false,
+          busyTimeoutMs,
+          orgId,
+          migrationsDir,
+          isAlive,
+          now: clock,
+          env,
+          _fsOps,
+          _platform,
+        });
+        preRestoreBackupPath = preRes.backupPath;
+      }
+
+      // 7) 原子替换主库并清理旧 -wal/-shm，校验安装后文件摘要与待恢复快照 100% 一致
+      removeSidecars(targetPath);
+      renameSync(tmpPath, targetPath);
+      tryChmod(targetPath, 0o600);
+      durableFsyncDirectory(dirname(targetPath), {
+        fsOps: _fsOps,
+        durabilityWarnings,
+        platform: _platform,
+      });
+
+      const installedSha256 = computeSha256(readFileSync(targetPath));
+      if (installedSha256 !== verified.sha256) {
+        throw new Error(
+          `最终安装文件 SHA-256 与待恢复快照不一致（期望 ${verified.sha256}，实际 ${installedSha256}）`
+        );
+      }
+    } catch (err) {
+      if (existsSync(tmpPath)) {
+        try { unlinkSync(tmpPath); } catch { /* ignore */ }
+      }
+      removeSidecars(tmpPath);
+      throw err;
+    }
+
+    // 8) 计算恢复前指纹、切流保护状态与恢复记录（恢复绝不得自动解除曾正式切流的 cutoverLocked 保护）
+    const priorWriteCount = Math.max(
+      targetDbInfo?.businessWriteCount || 0,
+      ...applicableManifests.map(m => m.businessWriteCount || 0)
+    );
+    const wasCutoverLocked = Boolean(
+      targetDbInfo?.cutoverLocked ||
+      applicableManifests.some(m => m.cutoverLocked || (m.businessWriteCount || 0) > 0) ||
+      priorWriteCount > 0
+    );
+    const finalCutoverLocked = Boolean(
+      wasCutoverLocked || stagedVerified.cutoverLocked || stagedVerified.businessWriteCount > 0
+    );
+    const effectiveStorageId = targetEnvStorageId || stagedVerified.storageId || null;
+    const effectiveJsonPath = targetEnvJsonPath || stagedVerified.boundJsonPath || null;
+
+    const authPriorManifest = [...applicableManifests]
+      .sort((a, b) => (b.businessWriteCount - a.businessWriteCount) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] || null;
+    const previousFingerprint = {
+      storageId: targetEnvStorageId || null,
+      businessWriteCount: priorWriteCount,
+      cutoverLocked: wasCutoverLocked,
+      lastBusinessWriteAt:
+        ((targetDbInfo?.businessWriteCount || 0) >= (authPriorManifest?.businessWriteCount || 0)
+          ? targetDbInfo?.lastBusinessWriteAt
+          : null) ||
+        authPriorManifest?.lastBusinessWriteAt ||
+        targetDbInfo?.lastBusinessWriteAt ||
+        null,
+      lastBusinessWriteAction:
+        ((targetDbInfo?.businessWriteCount || 0) >= (authPriorManifest?.businessWriteCount || 0)
+          ? targetDbInfo?.lastBusinessWriteAction
+          : null) ||
+        authPriorManifest?.lastBusinessWriteAction ||
+        targetDbInfo?.lastBusinessWriteAction ||
+        null,
+      lastBusinessWriteId:
+        ((targetDbInfo?.businessWriteCount || 0) >= (authPriorManifest?.businessWriteCount || 0)
+          ? targetDbInfo?.lastBusinessWriteId
+          : null) ||
+        authPriorManifest?.lastBusinessWriteId ||
+        targetDbInfo?.lastBusinessWriteId ||
+        null,
+      schemaVersion: Math.max(
+        targetDbInfo?.schemaVersion || 0,
+        ...applicableManifests.map(m => m.schemaVersion || 0)
+      ) || null,
+      preRestoreBackupPath,
+    };
+
+    const recoveryRecord = {
+      recoveryId: randomUUID(),
+      type: 'sqlite_restore',
+      at: clock.toISOString(),
+      fromBackupPath: fromPath,
+      backupSha256: stagedVerified.sha256,
+      preRestoreBackupPath,
+      syncManifest: Boolean(syncManifest),
+      previousFingerprint,
+      restoredFingerprint: {
+        storageId: effectiveStorageId,
+        businessWriteCount: stagedVerified.businessWriteCount,
+        lastBusinessWriteAt: stagedVerified.lastBusinessWriteAt,
+        lastBusinessWriteAction: stagedVerified.lastBusinessWriteAction,
+        lastBusinessWriteId: stagedVerified.lastBusinessWriteId,
+        schemaVersion: stagedVerified.schemaVersion,
+      },
+      cutoverLockedAfter: finalCutoverLocked,
+    };
+
+    const priorRecoveryHistory = [
+      ...(authPriorManifest?.recoveryHistory || []),
+      ...(targetDbInfo?.recoveryHistory || []),
+    ].reduce((acc, rec) => {
+      if (rec && rec.recoveryId && !acc.some(x => x.recoveryId === rec.recoveryId)) acc.push(rec);
+      return acc;
+    }, []);
+    const nextRecoveryHistory = [...priorRecoveryHistory, recoveryRecord].slice(-20);
+
+    // 9) 以标准 WAL + PRAGMA 打开恢复后的库，复核 integrity_check 与 foreign_key_check，
+    //    并在事务内写入恢复记录、切流锁继承状态与审计日志
     const reopened = openDatabase({ path: targetPath, busyTimeoutMs, env });
     let restoredInfo;
     try {
@@ -616,38 +1204,111 @@ export function runSqliteRestore({
       if (fk.length > 0) {
         throw new Error(`恢复后 SQLite 存在 ${fk.length} 条外键违规`);
       }
+
+      withTransaction(reopened, tx => {
+        const catRepo = createCatalogRepository(tx);
+        const auditRepo = createAuditRepository(tx);
+        const patch = {
+          cutoverLocked: finalCutoverLocked,
+          lastRecovery: recoveryRecord,
+          recoveryHistory: nextRecoveryHistory,
+        };
+        if (effectiveStorageId) patch.storageId = effectiveStorageId;
+        if (effectiveJsonPath) patch.boundJsonPath = effectiveJsonPath;
+        patch.boundSqlitePath = targetPath;
+        catRepo.updateOrganizationMetadata(orgId, patch, clock);
+
+        auditRepo.appendAuditLog(
+          {
+            organizationId: orgId,
+            storeId: null,
+            actorLabel: 'system/db-restore',
+            action: 'db.restore.sqlite',
+            targetType: 'organization',
+            targetId: orgId,
+            outcome: 'success',
+            detail: recoveryRecord,
+          },
+          clock
+        );
+      });
+
       restoredInfo = reopened.getInfo();
     } finally {
       reopened.close();
     }
 
-    // 6) 检查同目录 storage-state.json（仅在显式 syncManifest=true 时同步）
-    const manifestPath = deriveStorageStatePath(targetPath);
+    // 10) JSON/SQLite 双清单同步处理：
+    //     - 仅在显式 syncManifest=true 时更新清单；
+    //     - 严禁解除已切流环境的 cutoverLocked（cutoverLocked 只能保持 true，不可降级为 false）；
+    //     - 同目录或跨目录 JSON/SQLite 双清单保持完全一致。
+    const manifestTargets = [];
+    const seenManifestPaths = new Set();
+    const pushManifestTarget = (mPath, existing) => {
+      if (!mPath || seenManifestPaths.has(mPath)) return;
+      seenManifestPaths.add(mPath);
+      manifestTargets.push({ path: mPath, existing: existing || null });
+    };
+    if (sqliteManifestApplies && sqliteManifestPath) {
+      pushManifestTarget(sqliteManifestPath, sqliteManifest);
+    }
+    if (jsonManifestApplies && jsonManifestPath) {
+      pushManifestTarget(jsonManifestPath, jsonManifest);
+    }
+    // 灾备场景下若目标环境原本存在切流清单但双目录之一丢失（例如 SQLite 目录清空），
+    // syncManifest=true 时补齐双目录清单以保持 JSON/SQLite 双清单完全一致。
+    if (syncManifest && applicableManifests.length > 0) {
+      if (sqliteManifestPath && (!sqliteManifest || sqliteManifestApplies)) {
+        pushManifestTarget(sqliteManifestPath, sqliteManifest);
+      }
+      const derivedEffectiveJsonManifest = effectiveJsonPath ? deriveStorageStatePath(effectiveJsonPath) : null;
+      if (
+        derivedEffectiveJsonManifest &&
+        derivedEffectiveJsonManifest !== sqliteManifestPath &&
+        (!jsonManifest || jsonManifestApplies)
+      ) {
+        pushManifestTarget(derivedEffectiveJsonManifest, jsonManifest);
+      }
+    }
+
+    const syncedManifestPaths = [];
     let manifestSynced = false;
     let manifestWarning = null;
-    if (manifestPath && existsSync(manifestPath)) {
-      const existingManifest = readStorageManifest(manifestPath);
-      if (existingManifest && (!existingManifest.sqlitePath || existingManifest.sqlitePath === targetPath)) {
-        if (syncManifest) {
-          writeStorageManifest(manifestPath, {
-            ...existingManifest,
-            storageId: verified.storageId || existingManifest.storageId,
-            businessWriteCount: verified.businessWriteCount,
-            cutoverLocked: verified.businessWriteCount > 0,
-            lastBusinessWriteAt: verified.lastBusinessWriteAt,
-            lastBusinessWriteAction: verified.lastBusinessWriteAction,
-            lastBusinessWriteId: verified.lastBusinessWriteId,
-            schemaVersion: verified.schemaVersion || existingManifest.schemaVersion,
-            updatedAt: clock.toISOString(),
-          });
-          manifestSynced = true;
-        } else if (
-          existingManifest.businessWriteCount > verified.businessWriteCount ||
-          (existingManifest.lastBusinessWriteId && existingManifest.lastBusinessWriteId !== verified.lastBusinessWriteId)
-        ) {
+    if (manifestTargets.length > 0) {
+      if (syncManifest) {
+        const baseManifest = authPriorManifest || applicableManifests[0] || manifestTargets.find(x => x.existing)?.existing;
+        const nextManifestPayload = {
+          ...baseManifest,
+          storageId: effectiveStorageId || baseManifest.storageId,
+          jsonPath: effectiveJsonPath || baseManifest.jsonPath || null,
+          sqlitePath: targetPath,
+          businessWriteCount: stagedVerified.businessWriteCount,
+          cutoverLocked: finalCutoverLocked,
+          lastBusinessWriteAt: stagedVerified.lastBusinessWriteAt,
+          lastBusinessWriteAction: stagedVerified.lastBusinessWriteAction,
+          lastBusinessWriteId: stagedVerified.lastBusinessWriteId,
+          schemaVersion: stagedVerified.schemaVersion || baseManifest.schemaVersion,
+          lastRecovery: recoveryRecord,
+          recoveryHistory: nextRecoveryHistory,
+          updatedAt: clock.toISOString(),
+        };
+        for (const item of manifestTargets) {
+          writeStorageManifest(item.path, nextManifestPayload);
+          syncedManifestPaths.push(item.path);
+        }
+        manifestSynced = syncedManifestPaths.length > 0;
+      } else {
+        const ahead = manifestTargets.find(
+          item =>
+            item.existing && (
+              item.existing.businessWriteCount > stagedVerified.businessWriteCount ||
+              (item.existing.lastBusinessWriteId && item.existing.lastBusinessWriteId !== stagedVerified.lastBusinessWriteId)
+            )
+        );
+        if (ahead) {
           manifestWarning =
-            `同目录 storage-state.json 记录的 businessWriteCount=${existingManifest.businessWriteCount} 领先于已恢复快照（${verified.businessWriteCount}）；` +
-            '未传 --sync-manifest，批次 C 启动防回退闸门仍保持开启；如确认要以该历史时间点恢复对外服务，请显式传入 --sync-manifest。';
+            `持久化切流状态清单（${ahead.path}）记录的 businessWriteCount=${ahead.existing.businessWriteCount} 领先于已恢复快照（${stagedVerified.businessWriteCount}）；` +
+            '未传 --sync-manifest，批次 C 启动防回退闸门仍保持开启；如确认要以该历史时间点恢复对外服务，请显式传入 --sync-manifest（注：历史恢复仍不会解除切流保护，JSON 写入继续禁止）。';
         }
       }
     }
@@ -657,21 +1318,30 @@ export function runSqliteRestore({
       restoredFrom: fromPath,
       targetPath,
       sizeBytes: statSync(targetPath).size,
-      sha256: verified.sha256,
-      schemaVersion: verified.schemaVersion,
-      storageId: verified.storageId,
-      businessWriteCount: verified.businessWriteCount,
+      sha256: stagedVerified.sha256,
+      schemaVersion: stagedVerified.schemaVersion,
+      storageId: effectiveStorageId,
+      businessWriteCount: stagedVerified.businessWriteCount,
+      cutoverLocked: finalCutoverLocked,
       journalMode: restoredInfo.pragmas.journalMode,
       preRestoreBackupPath,
       lockPath: resolvedLockPath,
-      staleLockCleared: lockHandle.staleLockCleared,
-      staleLockPid: lockHandle.staleLockPid,
+      lockPaths: [...lockHandles.keys()],
+      staleLockCleared: primaryLock.staleLockCleared,
+      staleLockPid: primaryLock.staleLockPid,
       manifestSynced,
+      syncedManifestPaths,
       manifestWarning,
+      previousFingerprint,
+      recoveryRecord,
+      durabilityWarnings,
       restoredAt: clock.toISOString(),
     };
   } finally {
-    lockHandle.release();
+    for (const handle of [...lockHandles.values()].reverse()) {
+      handle.release();
+    }
+    lockHandles.clear();
   }
 }
 

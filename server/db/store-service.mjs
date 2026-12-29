@@ -486,7 +486,13 @@ export function exportSqliteStateProjection(
     let riceGrams = 0;
     const ingredients = {};
     const supplies = {};
+    const balanceSnapshot = {};
     for (const b of balances) {
+      balanceSnapshot[b.ingredient_id] = {
+        onHandQty: b.on_hand_qty,
+        reservedQty: b.reserved_qty,
+        availableQty: b.available_qty,
+      };
       if (b.ingredient_id === 'rice-pho') {
         riceGrams = b.on_hand_qty;
       } else if (ingIds.has(b.ingredient_id)) {
@@ -503,10 +509,22 @@ export function exportSqliteStateProjection(
         holds[r.order_id] = { grams: 0, ingredients: {}, expiresAt: Date.parse(r.expires_at) };
       }
       if (r.ingredient_id === 'rice-pho') {
-        holds[r.order_id].grams = r.qty;
-      } else if (ingIds.has(r.ingredient_id)) {
-        holds[r.order_id].ingredients[r.ingredient_id] = r.qty;
+        holds[r.order_id].grams += r.qty;
+      } else {
+        holds[r.order_id].ingredients[r.ingredient_id] = (holds[r.order_id].ingredients[r.ingredient_id] || 0) + r.qty;
       }
+    }
+
+    const expiredActiveRows = db.all(
+      `SELECT ingredient_id, COALESCE(SUM(qty), 0) AS expired_qty
+         FROM inventory_reservations
+        WHERE store_id = ? AND status = 'active' AND expires_at <= ?
+        GROUP BY ingredient_id`,
+      [store.id, clock.toISOString()]
+    );
+    const expiredActiveReservations = {};
+    for (const er of expiredActiveRows) {
+      expiredActiveReservations[er.ingredient_id] = Number(er.expired_qty || 0);
     }
 
     const storeReceipts = db.all('SELECT id, purchase_order_id, stage FROM purchase_receipts WHERE store_id = ?', [store.id]);
@@ -582,6 +600,8 @@ export function exportSqliteStateProjection(
       supplies,
       batches: batchRecords,
       movements,
+      balanceSnapshot,
+      expiredActiveReservations,
     };
   }
 
@@ -928,7 +948,7 @@ export function createSqliteStoreService({
       const catRepo = createCatalogRepository(db);
       const meta = catRepo.getOrganizationMetadata(orgId);
       const businessWriteCount = Number.isSafeInteger(meta.businessWriteCount) ? meta.businessWriteCount : 0;
-      const locked = businessWriteCount > 0;
+      const locked = Boolean(meta.cutoverLocked) || businessWriteCount > 0;
       return {
         locked,
         rollbackAllowed: !locked,
@@ -939,8 +959,13 @@ export function createSqliteStoreService({
         lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
         lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
         lastBusinessWriteId: meta.lastBusinessWriteId || null,
+        lastRecovery: meta.lastRecovery && typeof meta.lastRecovery === 'object' ? meta.lastRecovery : null,
         reason: locked
-          ? `SQLite 已产生 ${businessWriteCount} 次业务写入（最近一次：${meta.lastBusinessWriteAction || 'unknown'} @ ${meta.lastBusinessWriteAt || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`
+          ? (
+              businessWriteCount > 0
+                ? `SQLite 已产生 ${businessWriteCount} 次业务写入（最近一次：${meta.lastBusinessWriteAction || 'unknown'} @ ${meta.lastBusinessWriteAt || 'unknown'}），禁止回滚至 JSON 写入路径以防双写脑裂与丢单`
+                : 'SQLite 环境已锁定正式切流保护（历史恢复或重导不得自动解除），禁止回滚至 JSON 写入路径'
+            )
           : 'SQLite 尚未产生业务写入，允许安全回退至 JSON',
       };
     },

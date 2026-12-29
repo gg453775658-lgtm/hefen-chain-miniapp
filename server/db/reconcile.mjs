@@ -446,6 +446,9 @@ export function auditJsonSourceState(
   const seenPoNos = new Set();
   const seenPoReqKeys = new Set();
   const seenDiscIds = new Set();
+  const expectedReceiptQtyByKey = new Map(); // `${storeId}|${poId}|${stage}|${productId}` -> { storeId, poId, poNumber, stage, productId, acceptedQty }
+  const poOrderedQtyMap = new Map(); // `${poId}|${productId}` -> orderedQty
+  const caseGrams = invCfg.rice?.caseGrams ?? 10000;
 
   for (let i = 0; i < procurement.length; i++) {
     const po = procurement[i];
@@ -498,6 +501,9 @@ export function auditJsonSourceState(
             addAnomaly(ANOMALY_CATEGORIES.DUPLICATE_ID, 'DUPLICATE_PO_ITEM_PRODUCT', `${ip}.productId`, `采购单内物料重复: ${it.productId}`);
           } else if (Number.isSafeInteger(it.qty)) {
             orderedQtyByProd.set(it.productId, it.qty);
+            if (isNonEmptyStr(po.id)) {
+              poOrderedQtyMap.set(`${po.id}|${it.productId}`, it.qty);
+            }
           }
         }
         if (Number.isSafeInteger(it.unitFen) && Number.isSafeInteger(it.qty) && Number.isSafeInteger(it.totalFen)) {
@@ -525,6 +531,9 @@ export function auditJsonSourceState(
       for (let j = 0; j < po.receipt.length; j++) {
         const r = po.receipt[j];
         if (!isPlainObject(r)) continue;
+        if (!Number.isSafeInteger(r.acceptedQty) || r.acceptedQty < 0) {
+          addAnomaly(ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY, 'INVALID_RECEIPT_QTY', `${p}.receipt[${j}].acceptedQty`, `初次签收数量必须为非负整数，收到: ${JSON.stringify(r.acceptedQty)}`);
+        }
         if (initialAcceptedByProd.has(r.productId)) {
           addAnomaly(ANOMALY_CATEGORIES.DUPLICATE_ID, 'DUPLICATE_RECEIPT_PRODUCT', `${p}.receipt[${j}]`, `初次签收重复物料: ${r.productId}`);
         } else {
@@ -535,6 +544,16 @@ export function auditJsonSourceState(
           addAnomaly(ANOMALY_CATEGORIES.ORPHAN_REFERENCE, 'ORPHAN_RECEIPT_PRODUCT', `${p}.receipt[${j}]`, `初次签收物料(${r.productId})不在原采购单中`);
         } else if (Number.isSafeInteger(r.acceptedQty) && r.acceptedQty > ordered) {
           addAnomaly(ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY, 'RECEIPT_EXCEEDS_ORDERED', `${p}.receipt[${j}]`, `初次签收数量(${r.acceptedQty})超过采购数量(${ordered})`);
+        }
+        if (isNonEmptyStr(po.storeId) && isNonEmptyStr(po.id) && isNonEmptyStr(r.productId) && Number.isSafeInteger(r.acceptedQty) && r.acceptedQty >= 0) {
+          expectedReceiptQtyByKey.set(`${po.storeId}|${po.id}|initial|${r.productId}`, {
+            storeId: po.storeId,
+            poId: po.id,
+            poNumber: po.number || po.id,
+            stage: 'initial',
+            productId: r.productId,
+            acceptedQty: r.acceptedQty,
+          });
         }
       }
     }
@@ -547,6 +566,9 @@ export function auditJsonSourceState(
       for (let j = 0; j < po.reshipReceipt.length; j++) {
         const r = po.reshipReceipt[j];
         if (!isPlainObject(r)) continue;
+        if (!Number.isSafeInteger(r.acceptedQty) || r.acceptedQty < 0) {
+          addAnomaly(ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY, 'INVALID_RESHIP_RECEIPT_QTY', `${p}.reshipReceipt[${j}].acceptedQty`, `补发签收数量必须为非负整数，收到: ${JSON.stringify(r.acceptedQty)}`);
+        }
         if (seenReshipProd.has(r.productId)) {
           addAnomaly(ANOMALY_CATEGORIES.DUPLICATE_ID, 'DUPLICATE_RESHIP_RECEIPT_PRODUCT', `${p}.reshipReceipt[${j}]`, `补发签收重复物料: ${r.productId}`);
         }
@@ -559,6 +581,16 @@ export function auditJsonSourceState(
           if (initialAcc + r.acceptedQty > ordered) {
             addAnomaly(ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY, 'CUMULATIVE_RECEIPT_EXCEEDS_ORDERED', `${p}.reshipReceipt[${j}]`, `初次(${initialAcc})+补发(${r.acceptedQty})超过采购数量(${ordered})`);
           }
+        }
+        if (isNonEmptyStr(po.storeId) && isNonEmptyStr(po.id) && isNonEmptyStr(r.productId) && Number.isSafeInteger(r.acceptedQty) && r.acceptedQty >= 0) {
+          expectedReceiptQtyByKey.set(`${po.storeId}|${po.id}|reship|${r.productId}`, {
+            storeId: po.storeId,
+            poId: po.id,
+            poNumber: po.number || po.id,
+            stage: 'reship',
+            productId: r.productId,
+            acceptedQty: r.acceptedQty,
+          });
         }
       }
     }
@@ -702,6 +734,8 @@ export function auditJsonSourceState(
   }
 
   // 6) Inventory: negative stock, holds exceeding on-hand (negative available), orphan refs, duplicate batchNo
+  const batchAggByKey = new Map();
+  const movementAggByKey = new Map();
   if (isPlainObject(parsed.inventory)) {
     for (const [storeId, inv] of Object.entries(parsed.inventory)) {
       const ip = `inventory.${storeId}`;
@@ -798,15 +832,26 @@ export function auditJsonSourceState(
       }
       if (isPlainObject(inv.receipts)) {
         for (const receiptKey of Object.keys(inv.receipts)) {
-          const poId = receiptKey.endsWith(':reship') ? receiptKey.slice(0, -':reship'.length) : receiptKey;
+          const isReshipKey = receiptKey.endsWith(':reship');
+          const poId = isReshipKey ? receiptKey.slice(0, -':reship'.length) : receiptKey;
           const po = procurementById.get(poId);
           if (!po || po.storeId !== storeId) {
             addAnomaly(ANOMALY_CATEGORIES.ORPHAN_REFERENCE, 'ORPHAN_INVENTORY_RECEIPT', `${ip}.receipts.${receiptKey}`, `库存签收标记关联采购单不存在或跨店: ${receiptKey}`);
+          } else {
+            const hasStageReceipt = isReshipKey ? Array.isArray(po.reshipReceipt) : Array.isArray(po.receipt);
+            if (!hasStageReceipt) {
+              addAnomaly(
+                ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY,
+                'INVENTORY_RECEIPT_FLAG_WITHOUT_PO_RECEIPT',
+                `${ip}.receipts.${receiptKey}`,
+                `库存签收标记(${receiptKey})存在但采购单缺少对应 ${isReshipKey ? 'reship' : 'initial'} 阶段签收记录`
+              );
+            }
           }
         }
       }
 
-      // Check batches: negative qty, duplicate batchNo, orphan PO/product/stage receipt
+      // Check batches: negative qty, duplicate batchNo, orphan PO/product/stage receipt & cross-check receipt quantities
       if (Array.isArray(inv.batches)) {
         const seenBatchNos = new Set();
         for (let i = 0; i < inv.batches.length; i++) {
@@ -828,19 +873,152 @@ export function auditJsonSourceState(
           if (b.receivedQty !== undefined && (!Number.isSafeInteger(b.receivedQty) || b.receivedQty < b.qty)) {
             addAnomaly(ANOMALY_CATEGORIES.NEGATIVE_INVENTORY, 'INVALID_BATCH_RECEIVED_QTY', `${bp}.receivedQty`, `库存批次初始量(${b.receivedQty})小于剩余量(${b.qty})或无效`);
           }
+          if (
+            (b.recordType === undefined || b.recordType === 'inbound_batch_history') &&
+            Number.isSafeInteger(b.receivedQty) &&
+            Number.isSafeInteger(b.qty) &&
+            b.receivedQty !== b.qty
+          ) {
+            addAnomaly(
+              ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY,
+              'BATCH_QTY_INTERNAL_MISMATCH',
+              bp,
+              `入库批次(${b.batchNo || i}) qty(${b.qty}) 与 receivedQty(${b.receivedQty}) 不一致`
+            );
+          }
           if (isNonEmptyStr(b.orderId)) {
             const po = procurementById.get(b.orderId);
             if (!po || po.storeId !== storeId) {
               addAnomaly(ANOMALY_CATEGORIES.ORPHAN_REFERENCE, 'ORPHAN_BATCH_PO', `${bp}.orderId`, `库存批次关联采购单不存在或跨店: ${b.orderId}`);
             } else {
+              if (b.receiptStage !== undefined && b.receiptStage !== 'initial' && b.receiptStage !== 'reship') {
+                addAnomaly(
+                  ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY,
+                  'INVALID_BATCH_RECEIPT_STAGE',
+                  `${bp}.receiptStage`,
+                  `库存批次(${b.batchNo || i})签收阶段非法：${JSON.stringify(b.receiptStage)}`
+                );
+              }
               const stage = b.receiptStage === 'reship' ? 'reship' : 'initial';
               const hasReceipt = stage === 'reship' ? Array.isArray(po.reshipReceipt) : Array.isArray(po.receipt);
               if (!hasReceipt) {
                 addAnomaly(ANOMALY_CATEGORIES.ORPHAN_REFERENCE, 'BATCH_MISSING_STAGE_RECEIPT', `${bp}.orderId`, `库存批次(${b.batchNo})关联采购单(${po.id})但缺少 ${stage} 阶段签收记录`);
+              } else if (isNonEmptyStr(b.productId)) {
+                const key = `${storeId}|${po.id}|${stage}|${b.productId}`;
+                const agg = batchAggByKey.get(key) || { receivedQty: 0, qty: 0, count: 0 };
+                agg.receivedQty += Number.isSafeInteger(b.receivedQty) ? b.receivedQty : (Number.isSafeInteger(b.qty) ? b.qty : 0);
+                agg.qty += Number.isSafeInteger(b.qty) ? b.qty : 0;
+                agg.count += 1;
+                batchAggByKey.set(key, agg);
               }
             }
           }
         }
+      }
+
+      // Check supply receipt inventory movements: unit conversion (cases <-> grams) & quantity alignment with receipts
+      if (Array.isArray(inv.movements)) {
+        for (let i = 0; i < inv.movements.length; i++) {
+          const m = inv.movements[i];
+          const mp = `${ip}.movements[${i}]`;
+          if (!isPlainObject(m)) continue;
+          if (m.kind !== 'supply_receipt' && m.kind !== 'supply_reship_receipt') continue;
+          const stage = m.kind === 'supply_reship_receipt' ? 'reship' : 'initial';
+          const po = isNonEmptyStr(m.orderId) ? procurementById.get(m.orderId) : null;
+          if (!po || po.storeId !== storeId) {
+            addAnomaly(ANOMALY_CATEGORIES.ORPHAN_REFERENCE, 'ORPHAN_MOVEMENT_PO', `${mp}.orderId`, `采购入库流水关联采购单不存在或跨店: ${JSON.stringify(m.orderId)}`);
+            continue;
+          }
+          const hasReceipt = stage === 'reship' ? Array.isArray(po.reshipReceipt) : Array.isArray(po.receipt);
+          if (!hasReceipt) {
+            addAnomaly(ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY, 'MOVEMENT_MISSING_STAGE_RECEIPT', mp, `采购入库流水(${m.kind})关联采购单(${po.id})但缺少 ${stage} 阶段签收记录`);
+            continue;
+          }
+          if (!isNonEmptyStr(m.productId) || !validSupplyIds.has(m.productId)) {
+            addAnomaly(ANOMALY_CATEGORIES.ORPHAN_REFERENCE, 'UNKNOWN_MOVEMENT_PRODUCT', `${mp}.productId`, `采购入库流水引用未知物料: ${JSON.stringify(m.productId)}`);
+            continue;
+          }
+          if (!Number.isSafeInteger(m.qty) || m.qty <= 0 || m.qty > MAX_STOCK_QTY) {
+            addAnomaly(ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY, 'INVALID_MOVEMENT_QTY', `${mp}.qty`, `采购入库流水数量必须为正整数，收到: ${JSON.stringify(m.qty)}`);
+            continue;
+          }
+          const isRice = m.productId === 'rice-pho';
+          if (isRice) {
+            const expectedGrams = m.qty * caseGrams;
+            if (!Number.isSafeInteger(expectedGrams) || !Number.isSafeInteger(m.grams) || m.grams !== expectedGrams) {
+              addAnomaly(
+                ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY,
+                'MOVEMENT_UNIT_CONVERSION_MISMATCH',
+                `${mp}.grams`,
+                `河粉采购入库流水箱数与克数换算不符：qty=${m.qty} 箱 * ${caseGrams}g/箱 = ${expectedGrams}g !== grams(${JSON.stringify(m.grams)})`,
+                { storeId, poId: po.id, stage, productId: m.productId, qty: m.qty, expectedGrams, actualGrams: m.grams }
+              );
+            }
+          } else if (m.grams !== undefined && m.grams !== 0) {
+            addAnomaly(
+              ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY,
+              'MOVEMENT_UNIT_CONVERSION_MISMATCH',
+              `${mp}.grams`,
+              `非河粉物料(${m.productId})入库流水 grams 应为 0，收到: ${JSON.stringify(m.grams)}`,
+              { storeId, poId: po.id, stage, productId: m.productId, actualGrams: m.grams }
+            );
+          }
+
+          const key = `${storeId}|${po.id}|${stage}|${m.productId}`;
+          const agg = movementAggByKey.get(key) || { qty: 0, grams: 0, count: 0 };
+          agg.qty += m.qty;
+          agg.grams += Number.isSafeInteger(m.grams) ? m.grams : 0;
+          agg.count += 1;
+          movementAggByKey.set(key, agg);
+        }
+      }
+    }
+  }
+
+  // 6b) Cross-validate procurement receipts vs inventory batches vs inventory movements across all (store, po, stage, product)
+  const allReceiptCrossKeys = new Set([
+    ...expectedReceiptQtyByKey.keys(),
+    ...batchAggByKey.keys(),
+    ...movementAggByKey.keys(),
+  ]);
+  for (const key of allReceiptCrossKeys) {
+    const [storeId, poId, stage, productId] = key.split('|');
+    const exp = expectedReceiptQtyByKey.get(key);
+    const expectedQty = exp ? exp.acceptedQty : 0;
+    const batchAgg = batchAggByKey.get(key) || { receivedQty: 0, qty: 0, count: 0 };
+    const movAgg = movementAggByKey.get(key) || { qty: 0, grams: 0, count: 0 };
+    const isRice = productId === 'rice-pho';
+
+    if (batchAgg.receivedQty !== expectedQty || batchAgg.qty !== expectedQty) {
+      addAnomaly(
+        ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY,
+        'BATCH_RECEIPT_QTY_MISMATCH',
+        `procurement[id=${poId}].${stage === 'reship' ? 'reshipReceipt' : 'receipt'}.${productId}`,
+        `采购单(${exp?.poNumber || poId}) ${stage} 阶段物料(${productId})签收数量(${expectedQty})与入库批次合计(receivedQty=${batchAgg.receivedQty}, qty=${batchAgg.qty})不一致`,
+        { storeId, poId, stage, productId, expectedQty, batchReceivedQty: batchAgg.receivedQty, batchQty: batchAgg.qty }
+      );
+    }
+
+    if (movAgg.qty !== expectedQty) {
+      addAnomaly(
+        ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY,
+        'MOVEMENT_RECEIPT_QTY_MISMATCH',
+        `procurement[id=${poId}].${stage === 'reship' ? 'reshipReceipt' : 'receipt'}.${productId}`,
+        `采购单(${exp?.poNumber || poId}) ${stage} 阶段物料(${productId})签收数量(${expectedQty})与入库库存流水合计(${movAgg.qty})不一致`,
+        { storeId, poId, stage, productId, expectedQty, movementQty: movAgg.qty }
+      );
+    }
+
+    if (isRice) {
+      const expectedGrams = expectedQty * caseGrams;
+      if (!Number.isSafeInteger(expectedGrams) || movAgg.grams !== expectedGrams) {
+        addAnomaly(
+          ANOMALY_CATEGORIES.RECEIPT_INCONSISTENCY,
+          'MOVEMENT_RICE_GRAMS_MISMATCH',
+          `procurement[id=${poId}].${stage === 'reship' ? 'reshipReceipt' : 'receipt'}.${productId}`,
+          `采购单(${exp?.poNumber || poId}) ${stage} 阶段河粉签收换算克数(${expectedGrams}g)与入库库存流水克数合计(${movAgg.grams}g)不一致`,
+          { storeId, poId, stage, productId, expectedQty, expectedGrams, movementGrams: movAgg.grams }
+        );
       }
     }
   }
@@ -977,6 +1155,26 @@ function checkPolymorphicIntegrity(db) {
       WHERE im.source_type = 'refund'
         AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.id = im.source_id AND r.store_id = im.store_id AND r.organization_id = im.organization_id)`
   );
+  checkQuery(
+    'inventory_movements.purchase_receipt',
+    `SELECT im.id FROM inventory_movements im
+      WHERE im.source_type = 'purchase_receipt'
+        AND NOT EXISTS (
+          SELECT 1 FROM purchase_receipts pr
+          JOIN purchase_orders po ON po.id = pr.purchase_order_id
+          WHERE pr.id = im.source_id AND pr.store_id = im.store_id AND po.organization_id = im.organization_id AND pr.stage = 'initial'
+        )`
+  );
+  checkQuery(
+    'inventory_movements.reship_receipt',
+    `SELECT im.id FROM inventory_movements im
+      WHERE im.source_type = 'reship_receipt'
+        AND NOT EXISTS (
+          SELECT 1 FROM purchase_receipts pr
+          JOIN purchase_orders po ON po.id = pr.purchase_order_id
+          WHERE pr.id = im.source_id AND pr.store_id = im.store_id AND po.organization_id = im.organization_id AND pr.stage = 'reship'
+        )`
+  );
   return violations;
 }
 
@@ -1098,16 +1296,212 @@ export function reconcileJsonAndSqlite(
       }
     }
 
-    // 3) Inventory three-way (库存三量：可用 / 预占 / 批次)
-    const invViolations = db.all(
-      `SELECT store_id, ingredient_id, on_hand_qty, reserved_qty, available_qty
-         FROM inventory_balances
-        WHERE on_hand_qty < 0 OR reserved_qty < 0 OR available_qty < 0 OR available_qty != (on_hand_qty - reserved_qty)`
+    // 3) Inventory three-way (库存三量：在库 / 预占 / 有效预占明细合计 / 可用 / 单据级预占归属与数量 / 批次)
+    const invCfg = catalog.inventory ?? BUILTIN_CATALOG.inventory;
+    const caseGrams = invCfg.rice?.caseGrams ?? 10000;
+    const clockIso = clock.toISOString();
+    const clockMs = clock.getTime();
+    const invViolations = [];
+    const reservationViolations = [];
+
+    const allSqlBalances = db.all(
+      'SELECT store_id, ingredient_id, on_hand_qty, reserved_qty, available_qty FROM inventory_balances'
     );
-    const invDiffs = baseCompare.diffs.filter(d => d.path.startsWith('inventory.') || d.path.startsWith('details.inventoryBatches.'));
-    for (const v of invViolations) {
-      pushCheckDiff('inventoryThreeWay', `inventory_balances.${v.store_id}.${v.ingredient_id}`, 'valid', v, '库存余额三量公式不平或出现负值');
+    const sqlBalByKey = new Map();
+    for (const row of allSqlBalances) {
+      sqlBalByKey.set(`${row.store_id}|${row.ingredient_id}`, row);
     }
+
+    const allSqlActiveResvs = db.all(
+      `SELECT ir.id, ir.store_id, ir.order_id, ir.ingredient_id, ir.qty, ir.status, ir.expires_at,
+              o.store_id AS order_store_id, o.order_no AS order_no
+         FROM inventory_reservations ir
+         LEFT JOIN orders o ON o.id = ir.order_id
+        WHERE ir.status = 'active'`
+    );
+    const sqlAllActiveSumByKey = new Map();
+    const sqlEffectiveActiveSumByKey = new Map();
+    const sqlDocResvByKey = new Map();
+
+    for (const r of allSqlActiveResvs) {
+      const balKey = `${r.store_id}|${r.ingredient_id}`;
+      sqlAllActiveSumByKey.set(balKey, (sqlAllActiveSumByKey.get(balKey) || 0) + Number(r.qty));
+      const expMs = typeof r.expires_at === 'string' ? Date.parse(r.expires_at) : NaN;
+      const isEffective = Number.isFinite(expMs) && expMs > clockMs;
+      if (!Number.isSafeInteger(r.qty) || r.qty <= 0) {
+        reservationViolations.push({ kind: 'invalid_reservation_qty', ...r });
+        pushCheckDiff('inventoryThreeWay', `inventory_reservations.${r.id}`, '>0', r.qty, `SQLite 预占记录数量非法: ${r.qty}`);
+      }
+      if (!r.order_store_id || r.order_store_id !== r.store_id) {
+        reservationViolations.push({ kind: 'reservation_order_store_mismatch', ...r });
+        pushCheckDiff(
+          'inventoryThreeWay',
+          `inventory_reservations.${r.id}.order_id`,
+          r.store_id,
+          r.order_store_id ?? null,
+          `SQLite 预占记录(${r.id})单据归属异常：预占门店=${r.store_id}，订单门店=${r.order_store_id ?? 'MISSING'}`
+        );
+      }
+      if (!isEffective) {
+        reservationViolations.push({ kind: 'stale_active_reservation', ...r });
+        pushCheckDiff(
+          'inventoryThreeWay',
+          `inventory_reservations.${r.id}.expires_at`,
+          `>${clockIso}`,
+          r.expires_at,
+          `SQLite 存在已超时但仍为 active 的预占记录(${r.store_id}/${r.order_id}/${r.ingredient_id}, qty=${r.qty})`
+        );
+      } else {
+        sqlEffectiveActiveSumByKey.set(balKey, (sqlEffectiveActiveSumByKey.get(balKey) || 0) + Number(r.qty));
+        const docKey = `${r.store_id}|${r.order_id}|${r.ingredient_id}`;
+        if (sqlDocResvByKey.has(docKey)) {
+          reservationViolations.push({ kind: 'duplicate_active_reservation', ...r });
+          pushCheckDiff('inventoryThreeWay', `inventory_reservations.${docKey}`, 1, 'duplicate', `SQLite 同单据同原料存在重复有效预占: ${docKey}`);
+        }
+        sqlDocResvByKey.set(docKey, (sqlDocResvByKey.get(docKey) || 0) + Number(r.qty));
+      }
+    }
+
+    // Build JSON per-store per-ingredient on-hand / held / available and per-order active hold map
+    const jsonOrdersById = new Map((jsonState.orders || []).map(o => [o.id, o]));
+    const jsonOnHandByKey = new Map();
+    const jsonHeldByKey = new Map();
+    const jsonDocHoldByKey = new Map();
+
+    const allStoreIds = new Set([
+      ...(catalog.stores || []).map(s => s.id),
+      ...Object.keys(jsonState.inventory || {}),
+      ...allSqlBalances.map(b => b.store_id),
+      ...allSqlActiveResvs.map(r => r.store_id),
+    ]);
+    const catalogIngIds = [
+      'rice-pho',
+      ...(invCfg.ingredients || []).map(i => i.id),
+      ...(catalog.supplies || []).filter(s => s.id !== 'rice-pho').map(s => s.id),
+    ];
+
+    for (const storeId of allStoreIds) {
+      const inv = jsonState.inventory?.[storeId];
+      if (!inv) continue;
+      if (Number.isSafeInteger(inv.riceGrams)) {
+        jsonOnHandByKey.set(`${storeId}|rice-pho`, inv.riceGrams);
+      }
+      for (const [ingId, qty] of Object.entries(inv.ingredients || {})) {
+        if (Number.isSafeInteger(qty)) jsonOnHandByKey.set(`${storeId}|${ingId}`, qty);
+      }
+      for (const [supId, qty] of Object.entries(inv.supplies || {})) {
+        if (Number.isSafeInteger(qty)) jsonOnHandByKey.set(`${storeId}|${supId}`, qty);
+      }
+      for (const [orderId, hold] of Object.entries(inv.holds || {})) {
+        if (!hold || !Number.isFinite(hold.expiresAt) || hold.expiresAt <= clockMs) continue;
+        const linkedOrder = jsonOrdersById.get(orderId);
+        if (!linkedOrder || linkedOrder.storeId !== storeId) {
+          reservationViolations.push({ kind: 'json_hold_order_mismatch', storeId, orderId, orderStoreId: linkedOrder?.storeId ?? null });
+          pushCheckDiff(
+            'inventoryThreeWay',
+            `json.inventory.${storeId}.holds.${orderId}`,
+            storeId,
+            linkedOrder?.storeId ?? null,
+            `JSON 有效预占单据归属异常：store=${storeId}, orderId=${orderId}`
+          );
+        }
+        if (Number.isSafeInteger(hold.grams) && hold.grams > 0) {
+          const bk = `${storeId}|rice-pho`;
+          jsonHeldByKey.set(bk, (jsonHeldByKey.get(bk) || 0) + hold.grams);
+          jsonDocHoldByKey.set(`${storeId}|${orderId}|rice-pho`, hold.grams);
+        }
+        for (const [ingId, qty] of Object.entries(hold.ingredients || {})) {
+          if (Number.isSafeInteger(qty) && qty > 0) {
+            const bk = `${storeId}|${ingId}`;
+            jsonHeldByKey.set(bk, (jsonHeldByKey.get(bk) || 0) + qty);
+            jsonDocHoldByKey.set(`${storeId}|${orderId}|${ingId}`, qty);
+          }
+        }
+      }
+    }
+
+    const allBalanceKeys = new Set([
+      ...sqlBalByKey.keys(),
+      ...sqlAllActiveSumByKey.keys(),
+      ...jsonOnHandByKey.keys(),
+      ...jsonHeldByKey.keys(),
+    ]);
+    for (const storeId of catalog.stores.map(s => s.id)) {
+      for (const ingId of catalogIngIds) {
+        allBalanceKeys.add(`${storeId}|${ingId}`);
+      }
+    }
+
+    for (const key of [...allBalanceKeys].sort()) {
+      const [storeId, ingredientId] = key.split('|');
+      const sqlBal = sqlBalByKey.get(key) || null;
+      const sqlAllActive = sqlAllActiveSumByKey.get(key) || 0;
+      const sqlEffectiveActive = sqlEffectiveActiveSumByKey.get(key) || 0;
+      const jsonOnHand = jsonOnHandByKey.get(key) ?? 0;
+      const jsonHeld = jsonHeldByKey.get(key) ?? 0;
+      const jsonAvail = jsonOnHand - jsonHeld;
+
+      if (!sqlBal) {
+        if (jsonOnHand !== 0 || jsonHeld !== 0 || sqlAllActive !== 0) {
+          const v = { store_id: storeId, ingredient_id: ingredientId, reason: 'missing_balance_row', jsonOnHand, jsonHeld, sqlAllActive };
+          invViolations.push(v);
+          pushCheckDiff('inventoryThreeWay', `inventory_balances.${storeId}.${ingredientId}`, { onHand: jsonOnHand, reserved: jsonHeld, available: jsonAvail }, null, `门店 ${storeId} 原料 ${ingredientId} 缺少 inventory_balances 记录`);
+        }
+        continue;
+      }
+
+      const { on_hand_qty: onHand, reserved_qty: reserved, available_qty: avail } = sqlBal;
+      const reasons = [];
+      if (onHand < 0 || reserved < 0 || avail < 0) reasons.push('negative_balance');
+      if (avail !== onHand - reserved) reasons.push('available_formula_mismatch');
+      if (reserved !== sqlAllActive) reasons.push('reserved_vs_all_active_reservations_mismatch');
+      if (reserved !== sqlEffectiveActive) reasons.push('reserved_vs_effective_reservations_mismatch');
+      if (avail !== onHand - sqlEffectiveActive) reasons.push('available_vs_effective_reservations_mismatch');
+      if (onHand !== jsonOnHand) reasons.push('on_hand_vs_json_mismatch');
+      if (reserved !== jsonHeld) reasons.push('reserved_vs_json_mismatch');
+      if (avail !== jsonAvail) reasons.push('available_vs_json_mismatch');
+
+      if (reasons.length > 0) {
+        const detail = {
+          store_id: storeId,
+          ingredient_id: ingredientId,
+          reasons,
+          sqlite: { on_hand_qty: onHand, reserved_qty: reserved, available_qty: avail, all_active_reservations: sqlAllActive, effective_active_reservations: sqlEffectiveActive },
+          json: { on_hand_qty: jsonOnHand, reserved_qty: jsonHeld, available_qty: jsonAvail },
+        };
+        invViolations.push(detail);
+        pushCheckDiff(
+          'inventoryThreeWay',
+          `inventory_balances.${storeId}.${ingredientId}`,
+          detail.json,
+          detail.sqlite,
+          `门店 ${storeId} 原料 ${ingredientId} 库存三量/预占明细漂移（${reasons.join(', ')}）`
+        );
+      }
+    }
+
+    // Compare document-level (storeId, orderId, ingredientId) active reservations 1-to-1
+    const allDocHoldKeys = new Set([...jsonDocHoldByKey.keys(), ...sqlDocResvByKey.keys()]);
+    for (const docKey of [...allDocHoldKeys].sort()) {
+      const jsonQty = jsonDocHoldByKey.get(docKey) ?? 0;
+      const sqlQty = sqlDocResvByKey.get(docKey) ?? 0;
+      if (jsonQty !== sqlQty) {
+        const [storeId, orderId, ingredientId] = docKey.split('|');
+        const detail = { kind: 'order_reservation_qty_mismatch', storeId, orderId, ingredientId, jsonQty, sqlQty };
+        reservationViolations.push(detail);
+        pushCheckDiff(
+          'inventoryThreeWay',
+          `inventory_reservations.${storeId}.${orderId}.${ingredientId}`,
+          jsonQty,
+          sqlQty,
+          `单据级库存预占不一致（门店=${storeId}, 订单=${orderId}, 原料=${ingredientId}）：JSON=${jsonQty}，SQLite=${sqlQty}`
+        );
+      }
+    }
+
+    const invDiffs = baseCompare.diffs.filter(
+      d => d.path.startsWith('inventory.') || d.path.startsWith('details.inventoryBatches.') || d.path.startsWith('details.inventoryHolds.')
+    );
 
     // 4) Procurement wallets (采购余额与流水)
     const walletDiffs = baseCompare.diffs.filter(d => d.path.startsWith('wallets.') || d.path.startsWith('details.wallets.'));
@@ -1128,7 +1522,7 @@ export function reconcileJsonAndSqlite(
       }
     }
 
-    // 6) Receipt uniqueness (签收不重复)
+    // 6) Receipt uniqueness & procurement receipt / batch / movement cross-verification (签收不重复及入库批次/流水交叉勾稽)
     const dupStageReceipts = db.all(
       `SELECT purchase_order_id, stage, COUNT(*) AS cnt
          FROM purchase_receipts
@@ -1155,14 +1549,163 @@ export function reconcileJsonAndSqlite(
         GROUP BY pi.id
         HAVING pi.received_qty != COALESCE(SUM(ri.received_qty), 0) OR pi.received_qty > pi.ordered_qty`
     );
+
+    // Cross-verify receipt_items vs inventory_batches vs batch_movements vs inventory_movements (with rice-pho caseGrams unit conversion)
+    const sqlReceiptLines = db.all(
+      `SELECT pr.id AS receipt_id, pr.purchase_order_id, pr.store_id, pr.stage,
+              po.po_no, pi.supply_code AS product_id, ri.received_qty
+         FROM purchase_receipts pr
+         JOIN purchase_orders po ON po.id = pr.purchase_order_id
+         JOIN receipt_items ri ON ri.receipt_id = pr.id
+         JOIN purchase_items pi ON pi.id = ri.purchase_item_id`
+    );
+    const sqlReceiptQtyByKey = new Map();
+    const receiptMetaByKey = new Map();
+    for (const rl of sqlReceiptLines) {
+      const k = `${rl.store_id}|${rl.receipt_id}|${rl.stage}|${rl.product_id}`;
+      sqlReceiptQtyByKey.set(k, (sqlReceiptQtyByKey.get(k) || 0) + Number(rl.received_qty));
+      receiptMetaByKey.set(k, rl);
+    }
+
+    const sqlPoBatches = db.all(
+      `SELECT ib.id, ib.store_id, ib.ingredient_id AS product_id, ib.source_type, ib.source_id AS receipt_id,
+              ib.initial_qty, ib.remaining_qty,
+              COALESCE((SELECT SUM(bm.qty_delta) FROM batch_movements bm WHERE bm.batch_id = ib.id AND bm.movement_type = 'inbound'), 0) AS inbound_bm_qty
+         FROM inventory_batches ib
+        WHERE ib.source_type IN ('purchase_receipt', 'reship_receipt')`
+    );
+    const sqlBatchQtyByKey = new Map();
+    const receiptCrossIssues = [];
+    for (const sb of sqlPoBatches) {
+      const stage = sb.source_type === 'reship_receipt' ? 'reship' : 'initial';
+      const k = `${sb.store_id}|${sb.receipt_id}|${stage}|${sb.product_id}`;
+      sqlBatchQtyByKey.set(k, (sqlBatchQtyByKey.get(k) || 0) + Number(sb.initial_qty));
+      if (Number(sb.inbound_bm_qty) !== Number(sb.initial_qty)) {
+        receiptCrossIssues.push({
+          kind: 'batch_inbound_movement_mismatch',
+          batchId: sb.id,
+          storeId: sb.store_id,
+          productId: sb.product_id,
+          initialQty: sb.initial_qty,
+          inboundMovementQty: sb.inbound_bm_qty,
+        });
+      }
+      if (Number(sb.remaining_qty) > Number(sb.initial_qty) || Number(sb.remaining_qty) < 0) {
+        receiptCrossIssues.push({
+          kind: 'batch_remaining_exceeds_initial',
+          batchId: sb.id,
+          storeId: sb.store_id,
+          productId: sb.product_id,
+          initialQty: sb.initial_qty,
+          remainingQty: sb.remaining_qty,
+        });
+      }
+    }
+
+    const sqlPoMovements = db.all(
+      `SELECT im.id, im.store_id, im.ingredient_id AS product_id, im.movement_type, im.source_type, im.source_id AS receipt_id, im.qty_delta
+         FROM inventory_movements im
+        WHERE im.movement_type IN ('purchase_receipt', 'reship_receipt')
+           OR im.source_type IN ('purchase_receipt', 'reship_receipt')`
+    );
+    const sqlMovDeltaByKey = new Map();
+    for (const sm of sqlPoMovements) {
+      const stage = (sm.movement_type === 'reship_receipt' || sm.source_type === 'reship_receipt') ? 'reship' : 'initial';
+      const k = `${sm.store_id}|${sm.receipt_id}|${stage}|${sm.product_id}`;
+      sqlMovDeltaByKey.set(k, (sqlMovDeltaByKey.get(k) || 0) + Number(sm.qty_delta));
+    }
+
+    const allSqlCrossKeys = new Set([
+      ...sqlReceiptQtyByKey.keys(),
+      ...sqlBatchQtyByKey.keys(),
+      ...sqlMovDeltaByKey.keys(),
+    ]);
+    for (const k of [...allSqlCrossKeys].sort()) {
+      const [storeId, receiptId, stage, productId] = k.split('|');
+      const expectedReceiptQty = sqlReceiptQtyByKey.get(k) ?? 0;
+      const actualBatchQty = sqlBatchQtyByKey.get(k) ?? 0;
+      const actualMovDelta = sqlMovDeltaByKey.get(k) ?? 0;
+      const expectedMovDelta = productId === 'rice-pho' ? expectedReceiptQty * caseGrams : expectedReceiptQty;
+      const meta = receiptMetaByKey.get(k);
+
+      if (actualBatchQty !== expectedReceiptQty) {
+        receiptCrossIssues.push({
+          kind: 'receipt_vs_batch_qty_mismatch',
+          storeId,
+          purchaseOrderId: meta?.purchase_order_id ?? null,
+          poNo: meta?.po_no ?? null,
+          receiptId,
+          stage,
+          productId,
+          receiptQty: expectedReceiptQty,
+          batchQty: actualBatchQty,
+        });
+      }
+      if (actualMovDelta !== expectedMovDelta) {
+        receiptCrossIssues.push({
+          kind: 'receipt_vs_movement_qty_mismatch',
+          storeId,
+          purchaseOrderId: meta?.purchase_order_id ?? null,
+          poNo: meta?.po_no ?? null,
+          receiptId,
+          stage,
+          productId,
+          receiptQty: expectedReceiptQty,
+          expectedMovementDelta: expectedMovDelta,
+          actualMovementDelta: actualMovDelta,
+        });
+      }
+    }
+
+    // Also verify JSON supply receipt movements match SQLite supply receipt movements
+    const jsonSupplyMovByKey = new Map();
+    for (const [storeId, inv] of Object.entries(jsonState.inventory || {})) {
+      if (!Array.isArray(inv?.movements)) continue;
+      for (const m of inv.movements) {
+        if (m?.kind !== 'supply_receipt' && m?.kind !== 'supply_reship_receipt') continue;
+        const stage = m.kind === 'supply_reship_receipt' ? 'reship' : 'initial';
+        const k = `${storeId}|${m.orderId}|${stage}|${m.productId}`;
+        const delta = m.productId === 'rice-pho' ? Number(m.grams ?? 0) : Number(m.qty ?? 0);
+        jsonSupplyMovByKey.set(k, (jsonSupplyMovByKey.get(k) || 0) + delta);
+      }
+    }
+    const sqlSupplyMovByPoKey = new Map();
+    const receiptToPoMap = new Map(
+      db.all('SELECT id, purchase_order_id, store_id, stage FROM purchase_receipts').map(r => [r.id, r])
+    );
+    for (const sm of sqlPoMovements) {
+      const pr = receiptToPoMap.get(sm.receipt_id);
+      const poId = pr ? pr.purchase_order_id : sm.receipt_id;
+      const stage = pr ? pr.stage : (sm.movement_type === 'reship_receipt' ? 'reship' : 'initial');
+      const k = `${sm.store_id}|${poId}|${stage}|${sm.product_id}`;
+      sqlSupplyMovByPoKey.set(k, (sqlSupplyMovByPoKey.get(k) || 0) + Number(sm.qty_delta));
+    }
+    for (const k of new Set([...jsonSupplyMovByKey.keys(), ...sqlSupplyMovByPoKey.keys()])) {
+      const jv = jsonSupplyMovByKey.get(k) ?? 0;
+      const sv = sqlSupplyMovByPoKey.get(k) ?? 0;
+      if (jv !== sv) {
+        const [storeId, poId, stage, productId] = k.split('|');
+        receiptCrossIssues.push({
+          kind: 'json_vs_sqlite_supply_movement_mismatch',
+          storeId,
+          purchaseOrderId: poId,
+          stage,
+          productId,
+          jsonMovementDelta: jv,
+          sqliteMovementDelta: sv,
+        });
+      }
+    }
+
     const receiptIssues = [
       ...dupStageReceipts.map(r => ({ kind: 'duplicate_stage_receipt', ...r })),
       ...dupReceiptItems.map(r => ({ kind: 'duplicate_receipt_item', ...r })),
       ...dupInvBatches.map(r => ({ kind: 'duplicate_batch_no', ...r })),
       ...receivedQtyMismatches.map(r => ({ kind: 'received_qty_mismatch', ...r })),
+      ...receiptCrossIssues,
     ];
     for (const issue of receiptIssues) {
-      pushCheckDiff('receiptUniqueness', `receiptUniqueness.${issue.kind}`, 0, issue, `签收不重复核验异常: ${issue.kind}`);
+      pushCheckDiff('receiptUniqueness', `receiptUniqueness.${issue.kind}`, 0, issue, `签收与入库批次/流水勾稽异常: ${issue.kind}`);
     }
 
     // 7) Settlement batches & items (结算批次与明细)
@@ -1269,8 +1812,9 @@ export function reconcileJsonAndSqlite(
         mismatches: amountMismatches,
       },
       inventoryThreeWay: {
-        ok: invViolations.length === 0 && invDiffs.length === 0,
+        ok: invViolations.length === 0 && reservationViolations.length === 0 && invDiffs.length === 0,
         balanceViolations: invViolations,
+        reservationViolations,
         diffCount: invDiffs.length,
         byStore: { json: jsonSummary.inventory, sqlite: sqliteSummary.inventory },
       },
