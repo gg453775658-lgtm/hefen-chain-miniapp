@@ -4,6 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -49,8 +50,10 @@ import {
 import { createDemoServer } from '../server/index.mjs';
 import {
   ANOMALY_CATEGORIES,
+  DEFAULT_MIGRATIONS_DIR,
   JsonImportError,
   RollbackGateError,
+  StorageConfigError,
   auditJsonSourceState,
   compareJsonAndSqlite,
   deriveStorageStatePath,
@@ -65,6 +68,7 @@ import {
   runSqliteBackup,
   runSqliteRestore,
   verifySqliteBackup,
+  writeStorageManifest,
 } from '../server/db/index.mjs';
 import { initDatabase } from '../scripts/db-init.mjs';
 import { parseDbImportArgs } from '../scripts/db-import-json.mjs';
@@ -1498,5 +1502,695 @@ test('PR18 深度边界加固回归：P1-01/02/03/04/05/06 绕过路径封堵与
     t.after(() => new Promise(r => { if (srvAfterDr.listening) srvAfterDr.close(() => r()); else r(); }));
     await new Promise(resolveListen => srvAfterDr.listen(0, '127.0.0.1', resolveListen));
     await new Promise(r => srvAfterDr.close(r));
+  }
+});
+
+// ============================================================================
+// PR18 R2 二审定点修复回归测试（P1-02-R2 / P1-04-R2 / P1-06-R2）
+// ============================================================================
+
+test('PR18 P1-02-R2 预占到期时间逐笔规范化勾稽与双读校验：实际到期时间不同失败、不同格式同一时刻不误报、正式导入差异不替换原库', t => {
+  const dir = makeTempDir('xunwei-p102-r2-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const { state, clock, o3, o4, o5 } = buildRichStateWithHoldsAndReceipts();
+  const jsonPath = join(dir, 'source.json');
+  writeFileSync(jsonPath, JSON.stringify(state, null, 2));
+
+  const setupFreshDb = name => {
+    const p = join(dir, `${name}.sqlite`);
+    const res = importJsonToSqlite({ source: jsonPath, dbPath: p, now: clock });
+    assert.equal(res.ok, true);
+    assert.equal(res.reconciliation.ok, true);
+    return p;
+  };
+
+  // 1) 数量相同、双方均仍有效、主料(rice-pho)实际到期时间不同（+60秒） -> 勾稽 FAIL + dual-read matched=false
+  {
+    const dbPath = setupFreshDb('expiry-diff-rice');
+    const db = openDatabase({ path: dbPath });
+    try {
+      const origExpMs = state.inventory.longxu.holds[o3.id].expiresAt;
+      const shiftedIso = new Date(origExpMs + 60_000).toISOString();
+      db.run(
+        `UPDATE inventory_reservations
+            SET expires_at = ?
+          WHERE order_id = ? AND ingredient_id = 'rice-pho'`,
+        [shiftedIso, o3.id]
+      );
+    } finally {
+      db.close();
+    }
+    const rec = reconcileJsonAndSqlite(state, dbPath, { now: clock });
+    assert.equal(rec.ok, false, '主料预占到期时间不同（双方仍有效且数量相同）必须勾稽 FAIL');
+    assert.equal(rec.checks.inventoryThreeWay.ok, false);
+    assert.ok(
+      rec.checks.inventoryThreeWay.reservationViolations.some(
+        v => v.kind === 'order_reservation_expires_at_mismatch' && v.orderId === o3.id && v.ingredientId === 'rice-pho'
+      ),
+      '应明确记录单据级预占到期时间差异'
+    );
+    const roDb = openReadOnlyDatabase({ path: dbPath });
+    try {
+      const cmp = compareJsonAndSqlite(state, roDb, { now: clock });
+      assert.equal(cmp.matched, false, 'dual-read 必须返回 matched=false');
+      assert.ok(
+        cmp.diffs.some(d => d.path.startsWith('details.inventoryHolds.longxu')),
+        'dual-read 差异应落在 details.inventoryHolds.longxu'
+      );
+    } finally {
+      roDb.close();
+    }
+  }
+
+  // 2) 同订单仅配菜(egg)预占到期时间漂移（+1秒，rice-pho 不变且均有效） -> 逐笔勾稽 FAIL + dual-read matched=false
+  {
+    const dbPath = setupFreshDb('expiry-diff-egg');
+    const db = openDatabase({ path: dbPath });
+    try {
+      const origExpMs = state.inventory.longxu.holds[o3.id].expiresAt;
+      const shiftedIso = new Date(origExpMs + 1000).toISOString();
+      db.run(
+        `UPDATE inventory_reservations
+            SET expires_at = ?
+          WHERE order_id = ? AND ingredient_id = 'egg'`,
+        [shiftedIso, o3.id]
+      );
+    } finally {
+      db.close();
+    }
+    const rec = reconcileJsonAndSqlite(state, dbPath, { now: clock });
+    assert.equal(rec.ok, false, '同订单单条配菜预占到期时间漂移必须勾稽 FAIL');
+    assert.equal(rec.checks.inventoryThreeWay.ok, false);
+    assert.ok(
+      rec.checks.inventoryThreeWay.reservationViolations.some(
+        v => v.kind === 'order_reservation_expires_at_mismatch' && v.orderId === o3.id && v.ingredientId === 'egg'
+      )
+    );
+    const roDb = openReadOnlyDatabase({ path: dbPath });
+    try {
+      const cmp = compareJsonAndSqlite(state, roDb, { now: clock });
+      assert.equal(cmp.matched, false, '同订单单条配菜预占到期时间漂移时 dual-read 必须 matched=false');
+    } finally {
+      roDb.close();
+    }
+  }
+
+  // 3) 不同时间格式表示完全同一时刻（无毫秒 Z / +08:00 / 带毫秒 +08:00 / 负偏移 -08:00） -> 规范化后不误报
+  {
+    const dbPath = setupFreshDb('expiry-same-instant-formats');
+    const db = openDatabase({ path: dbPath });
+    try {
+      // o3/o4/o5 创建于 2026-12-28T03:00:00Z，15 分钟后到期为 2026-12-28T03:15:00.000Z
+      const expIsoUtc = new Date(state.inventory.longxu.holds[o3.id].expiresAt).toISOString();
+      assert.equal(expIsoUtc, '2026-12-28T03:15:00.000Z');
+      db.run(
+        `UPDATE inventory_reservations SET expires_at = ? WHERE order_id = ? AND ingredient_id = 'rice-pho'`,
+        ['2026-12-28T03:15:00Z', o3.id]
+      );
+      db.run(
+        `UPDATE inventory_reservations SET expires_at = ? WHERE order_id = ? AND ingredient_id = 'egg'`,
+        ['2026-12-28T11:15:00+08:00', o3.id]
+      );
+      db.run(
+        `UPDATE inventory_reservations SET expires_at = ? WHERE order_id = ? AND ingredient_id = 'rice-pho'`,
+        ['2026-12-28T11:15:00.000+08:00', o4.id]
+      );
+      db.run(
+        `UPDATE inventory_reservations SET expires_at = ? WHERE order_id = ? AND ingredient_id = 'rice-pho'`,
+        ['2026-12-27T19:15:00-08:00', o5.id]
+      );
+    } finally {
+      db.close();
+    }
+    const rec = reconcileJsonAndSqlite(state, dbPath, { now: clock });
+    assert.equal(rec.ok, true, `不同格式同一时刻不得误报勾稽失败: ${rec.humanSummary}`);
+    assert.equal(rec.diffCount, 0);
+    const roDb = openReadOnlyDatabase({ path: dbPath });
+    try {
+      const cmp = compareJsonAndSqlite(state, roDb, { now: clock });
+      assert.equal(cmp.matched, true, `不同格式同一时刻不得误报 dual-read 差异: ${JSON.stringify(cmp.diffs)}`);
+      assert.equal(cmp.diffCount, 0);
+    } finally {
+      roDb.close();
+    }
+  }
+
+  // 4) 正式导入提交前发现预占到期时间差异 -> 拒绝导入并回滚，原目标库字节与内容完全不变
+  {
+    const existingDbPath = join(dir, 'existing-target.sqlite');
+    const origState = seedState(clock, catalog);
+    const origJsonPath = join(dir, 'orig.json');
+    writeFileSync(origJsonPath, JSON.stringify(origState, null, 2));
+    assert.equal(importJsonToSqlite({ source: origJsonPath, dbPath: existingDbPath, now: clock }).ok, true);
+    const origHashBefore = sha256File(existingDbPath);
+
+    assert.throws(
+      () => importJsonToSqlite({
+        source: jsonPath,
+        dbPath: existingDbPath,
+        force: true,
+        backupDir: join(dir, 'backups'),
+        now: clock,
+        _injectFaultAfterStep: 'reconcile_reservation_expiry_drift',
+      }),
+      err => err instanceof JsonImportError && err.code === 'ERR_POST_IMPORT_RECONCILE_FAILED',
+      '正式导入提交前发现预占到期时间差异必须拒绝替换'
+    );
+    assert.equal(sha256File(existingDbPath), origHashBefore, '预占到期时间勾稽失败后原目标库字节必须完全未动');
+    assert.equal(reconcileJsonAndSqlite(origState, existingDbPath, { now: clock }).ok, true);
+  }
+});
+
+test('PR18 P1-04-R2 恢复完整实际 Schema Fingerprint 校验：缺/改触发器、缺约束/外键/唯一与业务索引、迁移与Schema不一致均拒绝且原库不变，合法历史版本备份按兼容策略可恢复', t => {
+  const dir = makeTempDir('xunwei-p104-r2-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const { state, clock } = buildRichStateWithHoldsAndReceipts();
+  const jsonPath = join(dir, 'demo.json');
+  const targetDbPath = join(dir, 'pilot.sqlite');
+  const backupDir = join(dir, 'backups');
+  mkdirSync(backupDir, { recursive: true });
+  writeFileSync(jsonPath, JSON.stringify(state, null, 2));
+
+  assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: targetDbPath, now: clock }).ok, true);
+  const validBackup = runSqliteBackup({ source: targetDbPath, backupDir, now: clock });
+  const targetHashBefore = sha256File(targetDbPath);
+
+  const cloneMutateAndSign = (name, mutator, baseBackupPath = validBackup.backupPath) => {
+    const tmp = join(dir, `${name}.sqlite`);
+    writeFileSync(tmp, readFileSync(baseBackupPath));
+    const db = new DatabaseSync(tmp);
+    try {
+      db.exec('PRAGMA foreign_keys = OFF;');
+      mutator(db);
+    } finally {
+      db.close();
+    }
+    return makeSignedSqliteCopy(tmp, backupDir, name);
+  };
+
+  const assertSchemaRejectedUntouched = (candidatePath, expectedMsgRe, label, extraOpts = {}) => {
+    assert.throws(
+      () => verifySqliteBackup(candidatePath, extraOpts),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' && expectedMsgRe.test(err.message),
+      `verifySqliteBackup 场景「${label}」应拒绝`
+    );
+    assert.throws(
+      () => runSqliteRestore({ from: candidatePath, target: targetDbPath, backupDir, now: clock, ...extraOpts }),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' && expectedMsgRe.test(err.message),
+      `runSqliteRestore 场景「${label}」应拒绝`
+    );
+    assert.equal(sha256File(targetDbPath), targetHashBefore, `场景「${label}」失败后原目标库字节必须完全未动`);
+  };
+
+  // 1) 缺少必要触发器（DROP TRIGGER trg_ledger_entries_no_update）
+  {
+    const signed = cloneMutateAndSign('missing-trigger', db => {
+      db.exec('DROP TRIGGER trg_ledger_entries_no_update;');
+    });
+    assertSchemaRejectedUntouched(signed, /缺少必要触发器/, '缺少账本防篡改触发器');
+  }
+
+  // 2) 必要触发器被篡改为空壳（同名但逻辑被绕过）
+  {
+    const signed = cloneMutateAndSign('tampered-trigger', db => {
+      db.exec('DROP TRIGGER trg_ledger_entries_no_update;');
+      db.exec('CREATE TRIGGER trg_ledger_entries_no_update BEFORE UPDATE ON ledger_entries BEGIN SELECT 1; END;');
+    });
+    assertSchemaRejectedUntouched(signed, /必要触发器.*不一致/, '触发器定义被篡改');
+  }
+
+  // 3) 缺少唯一索引（DROP INDEX idx_settlement_batches_store_date_formal）
+  {
+    const signed = cloneMutateAndSign('missing-unique-index', db => {
+      db.exec('DROP INDEX idx_settlement_batches_store_date_formal;');
+    });
+    assertSchemaRejectedUntouched(signed, /唯一索引/, '缺少结算批次唯一索引');
+  }
+
+  // 4) 缺少业务索引（DROP INDEX idx_orders_store_date_status）
+  {
+    const signed = cloneMutateAndSign('missing-biz-index', db => {
+      db.exec('DROP INDEX idx_orders_store_date_status;');
+    });
+    assertSchemaRejectedUntouched(signed, /业务索引/, '缺少订单业务索引');
+  }
+
+  // 5) 缺少业务 CHECK 约束、UNIQUE 约束与组合外键（重建 inventory_reservations 去掉 CHECK/UNIQUE 与组合 FOREIGN KEY，表名/字段/索引/全部触发器均保持完好）
+  {
+    const signed = cloneMutateAndSign('missing-fk-and-check', db => {
+      db.exec('PRAGMA legacy_alter_table = ON;');
+      db.exec(`
+        CREATE TABLE inventory_reservations_weak (
+          id TEXT PRIMARY KEY,
+          organization_id TEXT NOT NULL,
+          store_id TEXT NOT NULL,
+          order_id TEXT NOT NULL,
+          ingredient_id TEXT NOT NULL,
+          qty INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          consumed_at TEXT,
+          released_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO inventory_reservations_weak SELECT * FROM inventory_reservations;
+        DROP TABLE inventory_reservations;
+        ALTER TABLE inventory_reservations_weak RENAME TO inventory_reservations;
+        CREATE INDEX idx_inventory_reservations_store_status ON inventory_reservations (store_id, status, expires_at);
+      `);
+    });
+    assertSchemaRejectedUntouched(signed, /外键|约束/, '缺组合外键与CHECK/UNIQUE约束');
+  }
+
+  // 6) 合法历史版本备份（v8）在演进到 v9 迁移目录时的版本兼容策略，以及迁移记录与实际 Schema 不一致拒绝
+  {
+    const migDirV9 = join(dir, 'migrations-v9');
+    mkdirSync(migDirV9, { recursive: true });
+    for (const f of readdirSync(DEFAULT_MIGRATIONS_DIR).filter(x => x.endsWith('.sql')).sort()) {
+      copyFileSync(join(DEFAULT_MIGRATIONS_DIR, f), join(migDirV9, f));
+    }
+    writeFileSync(
+      join(migDirV9, '009_ext_audit_notes.sql'),
+      `CREATE TABLE ext_audit_notes (
+        id TEXT PRIMARY KEY CHECK (length(id) >= 1),
+        store_id TEXT NOT NULL REFERENCES stores(id) ON DELETE RESTRICT,
+        note TEXT NOT NULL CHECK (length(note) >= 1),
+        created_at TEXT NOT NULL CHECK (length(created_at) >= 20)
+      ) STRICT;
+      CREATE INDEX idx_ext_audit_notes_store ON ext_audit_notes (store_id);
+      CREATE TRIGGER trg_ext_audit_notes_no_delete
+      BEFORE DELETE ON ext_audit_notes
+      BEGIN
+        SELECT RAISE(ABORT, 'ERR_EXT_AUDIT_NOTE_IMMUTABLE');
+      END;
+      `
+    );
+
+    // 6a) 合法历史版本 v8 备份在 v9 迁移目录下必须通过验证（按 v8 标准 Schema Fingerprint 核对）
+    const verifiedV8 = verifySqliteBackup(validBackup.backupPath, { migrationsDir: migDirV9 });
+    assert.equal(verifiedV8.ok, true);
+    assert.equal(verifiedV8.schemaVersion, 8);
+    assert.equal(verifiedV8.latestSchemaVersion, 9);
+    assert.equal(verifiedV8.isHistoricalSchemaVersion, true);
+    assert.equal(typeof verifiedV8.schemaFingerprint, 'string');
+    assert.equal(verifiedV8.schemaFingerprint.length, 64);
+
+    // 6b) 合法历史版本 v8 备份在同目标路径清空重建（灾备）下恢复 -> 成功，随后可顺畅前向迁移至 v9
+    const histTarget = join(dir, 'hist-v8-env.sqlite');
+    assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: histTarget, now: clock }).ok, true);
+    const histV8Bak = runSqliteBackup({ source: histTarget, backupDir, now: clock });
+    rmSync(histTarget, { force: true });
+    rmSync(`${histTarget}-wal`, { force: true });
+    rmSync(`${histTarget}-shm`, { force: true });
+
+    const restFreshV8 = runSqliteRestore({
+      from: histV8Bak.backupPath,
+      target: histTarget,
+      backupDir,
+      migrationsDir: migDirV9,
+      now: clock,
+    });
+    assert.equal(restFreshV8.ok, true);
+    assert.equal(restFreshV8.schemaVersion, 8);
+    assert.equal(restFreshV8.schemaCompatibility.isHistoricalSchemaVersion, true);
+
+    const upgradedDb = openDatabase({ path: histTarget });
+    try {
+      const migRes = runMigrations(upgradedDb, { migrationsDir: migDirV9, now: () => clock });
+      assert.equal(migRes.currentVersion, 9, '恢复历史 v8 备份后应可无缝前向迁移至 v9');
+    } finally {
+      upgradedDb.close();
+    }
+
+    // 6c) 目标环境已升级至 v9：不传 syncManifest 默认拒绝静默降级且原库不变；显式 syncManifest=true 按历史版本兼容策略允许恢复
+    const v9Bak = runSqliteBackup({ source: histTarget, backupDir, migrationsDir: migDirV9, now: new Date(clock.getTime() + 1000) });
+    assert.equal(v9Bak.schemaVersion, 9);
+    const v9TargetHashBefore = sha256File(histTarget);
+
+    assert.throws(
+      () => runSqliteRestore({
+        from: histV8Bak.backupPath,
+        target: histTarget,
+        backupDir,
+        migrationsDir: migDirV9,
+        syncManifest: false,
+        now: new Date(clock.getTime() + 2000),
+      }),
+      /默认拒绝降级恢复/,
+      '未显式授权时不得将 v9 环境静默降级为 v8'
+    );
+    assert.equal(sha256File(histTarget), v9TargetHashBefore, '静默降级被拒后原 v9 库字节必须未动');
+
+    const restAuthorizedV8 = runSqliteRestore({
+      from: histV8Bak.backupPath,
+      target: histTarget,
+      backupDir,
+      migrationsDir: migDirV9,
+      syncManifest: true,
+      now: new Date(clock.getTime() + 3000),
+    });
+    assert.equal(restAuthorizedV8.ok, true);
+    assert.equal(restAuthorizedV8.schemaVersion, 8);
+    assert.equal(restAuthorizedV8.schemaCompatibility.historicalSchemaDowngradeAuthorized, true);
+
+    // 6d) 迁移记录与实际 Schema 不一致：v9 库删掉 schema_migrations 的 v9 记录但保留 v9 表/触发器 -> 拒绝
+    const mismatchDown = cloneMutateAndSign('v9-claim-v8', db => {
+      db.exec('DELETE FROM schema_migrations WHERE version = 9;');
+    }, v9Bak.backupPath);
+    assert.throws(
+      () => verifySqliteBackup(mismatchDown, { migrationsDir: migDirV9 }),
+      /高版本表结构|不一致/
+    );
+
+    // 6e) 迁移记录声称 v9，但缺失 v9 触发器 -> 拒绝
+    const mismatchDropV9Trg = cloneMutateAndSign('v9-missing-trigger', db => {
+      db.exec('DROP TRIGGER trg_ext_audit_notes_no_delete;');
+    }, v9Bak.backupPath);
+    assert.throws(
+      () => verifySqliteBackup(mismatchDropV9Trg, { migrationsDir: migDirV9 }),
+      err => err.code === 'ERR_SQLITE_SCHEMA_MISMATCH' && /缺少必要触发器/.test(err.message)
+    );
+  }
+});
+
+test('PR18 P1-06-R2 持久化恢复世代（recoveryEpoch）持续校验：跨写入计数拦截旧世代副本、合法恢复与同世代崩溃恢复正常、JSON 写入始终禁止、恢复中途失败可识别且可恢复', async t => {
+  const dir = makeTempDir('xunwei-p106-r2-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const { state, clock } = buildRichStateWithHoldsAndReceipts();
+  const jsonDir = join(dir, 'json-dir');
+  const sqlDir = join(dir, 'sql-dir');
+  const backupDir = join(dir, 'backups');
+  mkdirSync(jsonDir, { recursive: true });
+  mkdirSync(sqlDir, { recursive: true });
+  mkdirSync(backupDir, { recursive: true });
+
+  const jsonPath = join(jsonDir, 'demo.json');
+  const sqlitePath = join(sqlDir, 'pilot.sqlite');
+  const jsonManifestPath = deriveStorageStatePath(jsonPath);
+  const sqlManifestPath = deriveStorageStatePath(sqlitePath);
+  writeFileSync(jsonPath, JSON.stringify(state, null, 2));
+
+  const postOrder = async (srv, reqId) => {
+    const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/orders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        storeId: 'longxu',
+        clientId: 'epoch-cli',
+        requestId: reqId,
+        items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+      }),
+    });
+    assert.equal(res.status, 200);
+  };
+
+  // 1) 导入基线（初始世代 E0）并取 count=0 历史快照 bakAt0
+  const imp = importJsonToSqlite({ source: jsonPath, dbPath: sqlitePath, now: clock });
+  assert.equal(imp.ok, true);
+  assert.ok(imp.recoveryEpoch && imp.recoveryEpoch.startsWith('epoch-0-'), '首次导入应生成初始世代 epoch-0-*');
+  const epoch0 = imp.recoveryEpoch;
+
+  const bakAt0 = runSqliteBackup({ source: sqlitePath, backupDir, now: clock });
+  assert.equal(bakAt0.businessWriteCount, 0);
+
+  // 2) 启动 SQLite 服务并连续写入 3 笔订单（businessWriteCount=3，同属 E0）
+  {
+    const srv = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock });
+    t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    await postOrder(srv, 'epoch-e0-req-1');
+    await postOrder(srv, 'epoch-e0-req-2');
+    await postOrder(srv, 'epoch-e0-req-3');
+    await new Promise(r => srv.close(r));
+  }
+
+  const mJsonE0 = readStorageManifest(jsonManifestPath);
+  const mSqlE0 = readStorageManifest(sqlManifestPath);
+  assert.equal(mJsonE0.recoveryEpoch, epoch0);
+  assert.equal(mSqlE0.recoveryEpoch, epoch0);
+  assert.equal(mSqlE0.businessWriteCount, 3);
+  assert.equal(mSqlE0.cutoverLocked, true);
+
+  // 留存旧世代（E0, businessWriteCount=3）的完整库副本用于后续跨世代替换攻击演练
+  const oldEpochDbAt3 = join(dir, 'old-epoch0-writes3.sqlite');
+  {
+    const db = openDatabase({ path: sqlitePath });
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } finally { db.close(); }
+  }
+  copyFileSync(sqlitePath, oldEpochDbAt3);
+
+  // 3) 同一世代（E0）正常崩溃恢复（清单滞后停留在 count=1，库已提交 count=3）不受影响且自动追平清单
+  writeStorageManifest(jsonManifestPath, { ...mJsonE0, businessWriteCount: 1 });
+  writeStorageManifest(sqlManifestPath, { ...mSqlE0, businessWriteCount: 1 });
+  {
+    const srvCrash = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock });
+    t.after(() => new Promise(r => { if (srvCrash.listening) srvCrash.close(() => r()); else r(); }));
+    await new Promise(r => srvCrash.listen(0, '127.0.0.1', r));
+    await new Promise(r => srvCrash.close(r));
+  }
+  assert.equal(readStorageManifest(jsonManifestPath).businessWriteCount, 3);
+  assert.equal(readStorageManifest(sqlManifestPath).businessWriteCount, 3);
+  assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, epoch0);
+
+  // 4) 正式授权历史恢复至 bakAt0（syncManifest=true） -> 生成全新世代 E1，双清单同步 E1，cutoverLocked 保持 true
+  const rest1 = runSqliteRestore({
+    from: bakAt0.backupPath,
+    target: sqlitePath,
+    jsonPath,
+    backupDir,
+    syncManifest: true,
+    now: new Date(clock.getTime() + 5000),
+  });
+  assert.equal(rest1.ok, true);
+  assert.equal(rest1.cutoverLocked, true);
+  assert.equal(rest1.businessWriteCount, 0);
+  assert.ok(rest1.recoveryEpoch && rest1.recoveryEpoch !== epoch0, '正式历史恢复必须生成全新 recoveryEpoch');
+  assert.equal(rest1.recoveryEpochSeq, 1);
+  const epoch1 = rest1.recoveryEpoch;
+
+  assert.equal(readStorageManifest(jsonManifestPath).recoveryEpoch, epoch1);
+  assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, epoch1);
+  assert.equal(readStorageManifest(jsonManifestPath).cutoverLocked, true);
+  assert.equal(readStorageManifest(sqlManifestPath).cutoverLocked, true);
+
+  // 历史恢复后 JSON 写入始终禁止
+  assert.throws(
+    () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'json', now: () => clock }),
+    err => err instanceof RollbackGateError && err.code === 'ERR_JSON_ROLLBACK_FORBIDDEN'
+  );
+
+  // 5) 关键验收 A：在 E1（count=0）状态下直接把旧世代高计数库（E0, count=3）拷回 -> 即使写入计数更高也必须被世代校验拒绝！
+  const legitEpoch1At0 = join(dir, 'legit-epoch1-writes0.sqlite');
+  {
+    const db = openDatabase({ path: sqlitePath });
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } finally { db.close(); }
+  }
+  copyFileSync(sqlitePath, legitEpoch1At0);
+
+  rmSync(`${sqlitePath}-wal`, { force: true });
+  rmSync(`${sqlitePath}-shm`, { force: true });
+  copyFileSync(oldEpochDbAt3, sqlitePath);
+  assert.throws(
+    () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock }),
+    err => err instanceof StorageConfigError &&
+      err.code === 'ERR_SQLITE_STATE_REGRESSION' &&
+      err.details?.reason === 'recovery_epoch_mismatch',
+    '历史恢复后（count=0），旧世代高写入计数库（E0, count=3）不得直接通过启动校验'
+  );
+  // 切回合法 E1 库并正常启动继续写入 1 笔新订单（进入 E1, count=1）
+  rmSync(`${sqlitePath}-wal`, { force: true });
+  rmSync(`${sqlitePath}-shm`, { force: true });
+  copyFileSync(legitEpoch1At0, sqlitePath);
+  {
+    const srvE1 = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => new Date(clock.getTime() + 6000) });
+    t.after(() => new Promise(r => { if (srvE1.listening) srvE1.close(() => r()); else r(); }));
+    await new Promise(r => srvE1.listen(0, '127.0.0.1', r));
+    await postOrder(srvE1, 'epoch-e1-req-1');
+    await new Promise(r => srvE1.close(r));
+  }
+  assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, epoch1);
+  assert.equal(readStorageManifest(sqlManifestPath).businessWriteCount, 1);
+
+  // 留存 E1 (count=1) 副本
+  const legitEpoch1At1 = join(dir, 'legit-epoch1-writes1.sqlite');
+  {
+    const db = openDatabase({ path: sqlitePath });
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } finally { db.close(); }
+  }
+  copyFileSync(sqlitePath, legitEpoch1At1);
+
+  // 6) 关键验收 B：在 E1 继续写入后（count=1），把旧世代高计数库（E0, count=3 > 1）拷回 -> 依然被持续世代校验拦截！
+  rmSync(`${sqlitePath}-wal`, { force: true });
+  rmSync(`${sqlitePath}-shm`, { force: true });
+  copyFileSync(oldEpochDbAt3, sqlitePath);
+  assert.throws(
+    () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock }),
+    err => err instanceof StorageConfigError &&
+      err.code === 'ERR_SQLITE_STATE_REGRESSION' &&
+      err.details?.reason === 'recovery_epoch_mismatch',
+    '合法恢复继续写入后（E1, count=1），旧世代高计数副本（E0, count=3）依然必须被世代校验拒绝'
+  );
+  // 还原合法 E1 (count=1) 副本 -> 重启正常
+  rmSync(`${sqlitePath}-wal`, { force: true });
+  rmSync(`${sqlitePath}-shm`, { force: true });
+  copyFileSync(legitEpoch1At1, sqlitePath);
+  {
+    const srvE1Restart = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock });
+    t.after(() => new Promise(r => { if (srvE1Restart.listening) srvE1Restart.close(() => r()); else r(); }));
+    await new Promise(r => srvE1Restart.listen(0, '127.0.0.1', r));
+    await new Promise(r => srvE1Restart.close(r));
+  }
+
+  // 7) 危险重导（--force --allow-overwrite-business-data） -> 生成全新世代 E2，双清单同步，JSON 写入禁止，E1 与 E0 旧副本均被拒绝
+  const dangerRes = importJsonToSqlite({
+    source: jsonPath,
+    dbPath: sqlitePath,
+    force: true,
+    allowOverwriteBusinessData: true,
+    backupDir,
+    now: new Date(clock.getTime() + 10000),
+  });
+  assert.equal(dangerRes.ok, true);
+  assert.equal(dangerRes.cutoverLocked, true);
+  assert.ok(dangerRes.recoveryEpoch && dangerRes.recoveryEpoch !== epoch1 && dangerRes.recoveryEpoch !== epoch0);
+  assert.equal(dangerRes.recoveryEpochSeq, 2);
+  const epoch2 = dangerRes.recoveryEpoch;
+  assert.equal(readStorageManifest(jsonManifestPath).recoveryEpoch, epoch2);
+  assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, epoch2);
+
+  assert.throws(
+    () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'json', now: () => clock }),
+    err => err instanceof RollbackGateError && err.code === 'ERR_JSON_ROLLBACK_FORBIDDEN'
+  );
+
+  // 保存合法 E2 库副本，验证 E1(count=1) 与 E0(count=3) 均不得在 E2 下启动
+  const legitEpoch2At0 = join(dir, 'legit-epoch2-writes0.sqlite');
+  copyFileSync(sqlitePath, legitEpoch2At0);
+  for (const [label, oldCopy] of [['E1(count=1)', legitEpoch1At1], ['E0(count=3)', oldEpochDbAt3]]) {
+    rmSync(`${sqlitePath}-wal`, { force: true });
+    rmSync(`${sqlitePath}-shm`, { force: true });
+    copyFileSync(oldCopy, sqlitePath);
+    assert.throws(
+      () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock }),
+      err => err instanceof StorageConfigError &&
+        err.code === 'ERR_SQLITE_STATE_REGRESSION' &&
+        err.details?.reason === 'recovery_epoch_mismatch',
+      `危险重导至 E2 后，旧世代副本 ${label} 不得直接接受`
+    );
+  }
+  copyFileSync(legitEpoch2At0, sqlitePath);
+
+  // 8) 恢复中途失败安全态（双清单写入第 2 份时故障） -> 可识别（双清单世代分叉拒启、JSON 仍禁止）且可经重新授权恢复收口
+  let capturedFailErr = null;
+  try {
+    runSqliteRestore({
+      from: bakAt0.backupPath,
+      target: sqlitePath,
+      jsonPath,
+      backupDir,
+      syncManifest: true,
+      now: new Date(clock.getTime() + 15000),
+      _beforeManifestWrite: ({ index }) => {
+        if (index === 1) {
+          throw new Error('SIMULATED_SECOND_MANIFEST_EIO');
+        }
+      },
+    });
+  } catch (err) {
+    capturedFailErr = err;
+  }
+  assert.ok(capturedFailErr, '恢复中途第 2 份清单写入失败必须抛错');
+  assert.equal(capturedFailErr.code, 'ERR_RECOVERY_MANIFEST_SYNC_FAILED');
+  assert.equal(capturedFailErr.details.cutoverLocked, true);
+  assert.equal(capturedFailErr.details.syncedManifestPaths.length, 1);
+  assert.equal(capturedFailErr.details.remainingManifestPaths.length, 1);
+  assert.ok(capturedFailErr.details.preRestoreBackupPath && existsSync(capturedFailErr.details.preRestoreBackupPath));
+
+  // 中途失败状态可识别：SQLite 启动因双清单世代分叉拒绝；JSON 写入依然被禁止！
+  assert.throws(
+    () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock }),
+    err => err instanceof StorageConfigError &&
+      err.code === 'ERR_SQLITE_STATE_REGRESSION' &&
+      err.details?.reason === 'manifest_recovery_epoch_diverged',
+    '恢复中途双清单世代分叉必须被启动阶段明确识别并拒绝'
+  );
+  assert.throws(
+    () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'json', now: () => clock }),
+    err => err instanceof RollbackGateError && err.code === 'ERR_JSON_ROLLBACK_FORBIDDEN',
+    '恢复中途失败安全态下 JSON 写入必须始终禁止'
+  );
+
+  // 中途失败状态可恢复：重新执行带 --sync-manifest 的授权恢复 -> 生成一致的新世代 E4，SQLite 正常启动写入
+  const recoveredRes = runSqliteRestore({
+    from: bakAt0.backupPath,
+    target: sqlitePath,
+    jsonPath,
+    backupDir,
+    syncManifest: true,
+    now: new Date(clock.getTime() + 20000),
+  });
+  assert.equal(recoveredRes.ok, true);
+  assert.equal(recoveredRes.cutoverLocked, true);
+  assert.equal(recoveredRes.syncedManifestPaths.length, 2);
+  assert.ok(recoveredRes.recoveryEpochSeq > capturedFailErr.details.recoveryEpochSeq);
+  assert.equal(readStorageManifest(jsonManifestPath).recoveryEpoch, recoveredRes.recoveryEpoch);
+  assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, recoveredRes.recoveryEpoch);
+
+  {
+    const srvFinal = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => new Date(clock.getTime() + 21000) });
+    t.after(() => new Promise(r => { if (srvFinal.listening) srvFinal.close(() => r()); else r(); }));
+    await new Promise(r => srvFinal.listen(0, '127.0.0.1', r));
+    await postOrder(srvFinal, 'epoch-e4-req-1');
+    await new Promise(r => srvFinal.close(r));
+  }
+  assert.equal(readStorageManifest(sqlManifestPath).businessWriteCount, 1);
+  assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, recoveredRes.recoveryEpoch);
+
+  // 危险重导中途清单同步失败同样保持可识别、安全且可恢复
+  let dangerFailErr = null;
+  try {
+    importJsonToSqlite({
+      source: jsonPath,
+      dbPath: sqlitePath,
+      force: true,
+      allowOverwriteBusinessData: true,
+      backupDir,
+      now: new Date(clock.getTime() + 25000),
+      _beforeManifestWrite: ({ index }) => {
+        if (index === 1) throw new Error('SIMULATED_DANGER_IMPORT_MANIFEST_EIO');
+      },
+    });
+  } catch (err) {
+    dangerFailErr = err;
+  }
+  assert.ok(dangerFailErr instanceof JsonImportError && dangerFailErr.code === 'ERR_RECOVERY_MANIFEST_SYNC_FAILED');
+  assert.throws(
+    () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock }),
+    err => err instanceof StorageConfigError && err.details?.reason === 'manifest_recovery_epoch_diverged'
+  );
+  assert.throws(
+    () => createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'json', now: () => clock }),
+    err => err instanceof RollbackGateError && err.code === 'ERR_JSON_ROLLBACK_FORBIDDEN'
+  );
+  const dangerRecovered = importJsonToSqlite({
+    source: jsonPath,
+    dbPath: sqlitePath,
+    force: true,
+    allowOverwriteBusinessData: true,
+    backupDir,
+    now: new Date(clock.getTime() + 30000),
+  });
+  assert.equal(dangerRecovered.ok, true);
+  assert.equal(readStorageManifest(jsonManifestPath).recoveryEpoch, dangerRecovered.recoveryEpoch);
+  assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, dangerRecovered.recoveryEpoch);
+  {
+    const srvAfterDangerRec = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock });
+    t.after(() => new Promise(r => { if (srvAfterDangerRec.listening) srvAfterDangerRec.close(() => r()); else r(); }));
+    await new Promise(r => srvAfterDangerRec.listen(0, '127.0.0.1', r));
+    await new Promise(r => srvAfterDangerRec.close(r));
   }
 });

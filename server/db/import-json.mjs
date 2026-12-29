@@ -28,8 +28,12 @@ import {
 import { runMigrations } from './migrate.mjs';
 import { withTransaction } from './transaction.mjs';
 import {
+  createInitialRecoveryEpoch,
+  createNextRecoveryEpoch,
   deriveStorageStatePath,
   inspectRollbackGate,
+  normalizeRecoveryEpoch,
+  parseRecoveryEpochSeq,
   readStorageManifest,
   writeStorageManifest,
 } from './dual-read.mjs';
@@ -205,6 +209,15 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID, sourcePath
     (manifestApplies ? manifest.jsonPath : null) ||
     (initialLinked.jsonManifestApplies ? initialLinked.jsonManifest.jsonPath : null) ||
     null;
+  const initialRecoveryEpoch =
+    (manifestApplies ? manifest.recoveryEpoch : null) ||
+    (initialLinked.jsonManifestApplies ? initialLinked.jsonManifest.recoveryEpoch : null) ||
+    null;
+  const initialRecoveryEpochSeq = Math.max(
+    manifestApplies ? (manifest.recoveryEpochSeq || 0) : 0,
+    initialLinked.jsonManifestApplies ? (initialLinked.jsonManifest.recoveryEpochSeq || 0) : 0,
+    parseRecoveryEpochSeq(initialRecoveryEpoch)
+  );
 
   if (!existsSync(absPath)) {
     return {
@@ -217,6 +230,8 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID, sourcePath
       seededDemoData: false,
       importedFromJson: null,
       storageId: initialStorageId,
+      recoveryEpoch: initialRecoveryEpoch,
+      recoveryEpochSeq: initialRecoveryEpochSeq,
       boundJsonPath: initialBoundJsonPath,
       boundSqlitePath: manifestApplies ? manifest.sqlitePath : null,
       manifestPath: manifestApplies ? manifestPath : null,
@@ -240,6 +255,8 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID, sourcePath
       seededDemoData: false,
       importedFromJson: null,
       storageId: initialStorageId,
+      recoveryEpoch: initialRecoveryEpoch,
+      recoveryEpochSeq: initialRecoveryEpochSeq,
       boundJsonPath: initialBoundJsonPath,
       boundSqlitePath: manifestApplies ? manifest.sqlitePath : null,
       manifestPath: manifestApplies ? manifestPath : null,
@@ -272,6 +289,8 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID, sourcePath
         seededDemoData: false,
         importedFromJson: null,
         storageId: initialStorageId,
+        recoveryEpoch: initialRecoveryEpoch,
+        recoveryEpochSeq: initialRecoveryEpochSeq,
         boundJsonPath: initialBoundJsonPath,
         boundSqlitePath: manifestApplies ? manifest.sqlitePath : null,
         manifestPath: manifestApplies ? manifestPath : null,
@@ -342,6 +361,16 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID, sourcePath
       storageId: typeof meta.storageId === 'string' && meta.storageId.trim()
         ? meta.storageId.trim()
         : ((manifestApplies ? manifest.storageId : null) || (linked.jsonManifestApplies ? linked.jsonManifest.storageId : null) || null),
+      recoveryEpoch: normalizeRecoveryEpoch(meta.recoveryEpoch) ||
+        (manifestApplies ? manifest.recoveryEpoch : null) ||
+        (linked.jsonManifestApplies ? linked.jsonManifest.recoveryEpoch : null) ||
+        null,
+      recoveryEpochSeq: Math.max(
+        Number.isSafeInteger(meta.recoveryEpochSeq) && meta.recoveryEpochSeq >= 0 ? meta.recoveryEpochSeq : 0,
+        parseRecoveryEpochSeq(meta.recoveryEpoch),
+        manifestApplies ? (manifest.recoveryEpochSeq || 0) : 0,
+        linked.jsonManifestApplies ? (linked.jsonManifest.recoveryEpochSeq || 0) : 0
+      ),
       boundJsonPath: dbBoundJsonPath || initialBoundJsonPath,
       boundSqlitePath: dbBoundSqlitePath || (manifestApplies ? manifest.sqlitePath : null),
       manifestPath: manifestApplies ? manifestPath : null,
@@ -376,6 +405,8 @@ function executeImportInSingleTransaction(
     storageId = null,
     boundJsonPath = null,
     cutoverLocked = false,
+    recoveryEpoch = null,
+    recoveryEpochSeq = 0,
     recoveryRecord = null,
     recoveryHistory = [],
     initialWalletFen = DEFAULT_INITIAL_WALLET_FEN,
@@ -1424,6 +1455,14 @@ function executeImportInSingleTransaction(
       boundSqlitePath: targetDbPath || null,
       ...(boundJsonPath ? { boundJsonPath } : {}),
       cutoverLocked: Boolean(cutoverLocked),
+      ...(normalizeRecoveryEpoch(recoveryEpoch)
+        ? {
+            recoveryEpoch: normalizeRecoveryEpoch(recoveryEpoch),
+            recoveryEpochSeq: Number.isSafeInteger(recoveryEpochSeq) && recoveryEpochSeq >= 0
+              ? recoveryEpochSeq
+              : parseRecoveryEpochSeq(recoveryEpoch),
+          }
+        : {}),
       businessWriteCount: 0,
       lastBusinessWriteAt: null,
       lastBusinessWriteAction: null,
@@ -1457,6 +1496,9 @@ function executeImportInSingleTransaction(
           sourceSha256,
           counts: importedCounts,
           cutoverLocked: Boolean(cutoverLocked),
+          ...(normalizeRecoveryEpoch(recoveryEpoch)
+            ? { recoveryEpoch: normalizeRecoveryEpoch(recoveryEpoch), recoveryEpochSeq }
+            : {}),
           ...(recoveryRecord ? { recovery: recoveryRecord } : {}),
         },
       },
@@ -1471,6 +1513,15 @@ function executeImportInSingleTransaction(
           WHERE store_id = (SELECT id FROM stores ORDER BY id ASC LIMIT 1)
             AND ingredient_id = 'rice-pho'`
       );
+    }
+    if (_injectFaultAfterStep === 'reconcile_reservation_expiry_drift') {
+      const activeRow = tx.get(
+        "SELECT id, expires_at FROM inventory_reservations WHERE status = 'active' ORDER BY order_id ASC, ingredient_id ASC LIMIT 1"
+      );
+      if (activeRow) {
+        const shiftedIso = new Date(Date.parse(activeRow.expires_at) + 60_000).toISOString();
+        tx.run('UPDATE inventory_reservations SET expires_at = ? WHERE id = ?', [shiftedIso, activeRow.id]);
+      }
     }
 
     // 11) Mandatory pre-commit reconciliation inside transaction:
@@ -1520,6 +1571,7 @@ export function importJsonToSqlite({
   env = process.env,
   _injectFaultAfterStep = null,
   _beforeAtomicReplace = null,
+  _beforeManifestWrite = null,
 } = {}) {
   const clock = now instanceof Date ? now : new Date(now);
   const resolvedSourcePath = resolve(source || env.DEMO_DB_PATH || DEFAULT_JSON_SOURCE_PATH);
@@ -1824,10 +1876,26 @@ export function importJsonToSqlite({
     let previousFingerprint = null;
     let recoveryRecord = null;
     let nextRecoveryHistory = targetInfo.recoveryHistory || [];
+    let effectiveRecoveryEpoch;
+    let effectiveRecoveryEpochSeq;
 
     if (wasCutoverLocked) {
+      const nextEpoch = createNextRecoveryEpoch([
+        targetInfo.recoveryEpochSeq || 0,
+        targetInfo.recoveryEpoch || null,
+        targetInfo.manifest?.recoveryEpochSeq || 0,
+        targetInfo.manifest?.recoveryEpoch || null,
+        targetInfo.jsonManifest?.recoveryEpochSeq || 0,
+        targetInfo.jsonManifest?.recoveryEpoch || null,
+        ...nextRecoveryHistory.flatMap(r => [r?.recoveryEpochSeq || 0, r?.recoveryEpoch || null]),
+      ]);
+      effectiveRecoveryEpoch = nextEpoch.recoveryEpoch;
+      effectiveRecoveryEpochSeq = nextEpoch.recoveryEpochSeq;
+
       previousFingerprint = {
         storageId: targetInfo.storageId || null,
+        recoveryEpoch: targetInfo.recoveryEpoch || targetInfo.manifest?.recoveryEpoch || targetInfo.jsonManifest?.recoveryEpoch || null,
+        recoveryEpochSeq: targetInfo.recoveryEpochSeq || 0,
         businessWriteCount: targetInfo.businessWriteCount || 0,
         cutoverLocked: true,
         lastBusinessWriteAt: targetInfo.lastBusinessWriteAt || null,
@@ -1843,9 +1911,13 @@ export function importJsonToSqlite({
         sourcePath: resolvedSourcePath,
         sourceSha256,
         preImportBackupPath,
+        recoveryEpoch: effectiveRecoveryEpoch,
+        recoveryEpochSeq: effectiveRecoveryEpochSeq,
         previousFingerprint,
         restoredFingerprint: {
           storageId: effectiveStorageId,
+          recoveryEpoch: effectiveRecoveryEpoch,
+          recoveryEpochSeq: effectiveRecoveryEpochSeq,
           businessWriteCount: 0,
           lastBusinessWriteAt: null,
           lastBusinessWriteAction: null,
@@ -1855,6 +1927,9 @@ export function importJsonToSqlite({
         cutoverLockedAfter: true,
       };
       nextRecoveryHistory = [...nextRecoveryHistory, recoveryRecord].slice(-20);
+    } else {
+      effectiveRecoveryEpoch = targetInfo.recoveryEpoch || createInitialRecoveryEpoch();
+      effectiveRecoveryEpochSeq = targetInfo.recoveryEpoch ? (targetInfo.recoveryEpochSeq || 0) : 0;
     }
 
     mkdirSync(dirname(resolvedDbPath), { recursive: true });
@@ -1879,6 +1954,8 @@ export function importJsonToSqlite({
         storageId: effectiveStorageId,
         boundJsonPath: effectiveBoundJsonPath,
         cutoverLocked: wasCutoverLocked,
+        recoveryEpoch: effectiveRecoveryEpoch,
+        recoveryEpochSeq: effectiveRecoveryEpochSeq,
         recoveryRecord,
         recoveryHistory: nextRecoveryHistory,
         _injectFaultAfterStep,
@@ -1972,24 +2049,57 @@ export function importJsonToSqlite({
           lastBusinessWriteAction: null,
           lastBusinessWriteId: null,
           schemaVersion: migrationResult.currentVersion,
+          recoveryEpoch: effectiveRecoveryEpoch,
+          recoveryEpochSeq: effectiveRecoveryEpochSeq,
           lastRecovery: recoveryRecord,
           recoveryHistory: nextRecoveryHistory,
           updatedAt: clock.toISOString(),
         };
-        for (const item of manifestItems) {
-          if (existsSync(item.path)) {
-            const archivePath = `${item.path}.pre-import-${archiveStamp}.bak`;
-            writeFileSync(archivePath, readFileSync(item.path), { mode: 0o600 });
-            warnings.push(
-              `[DANGER WARNING] 已归档原切流状态清单至 ${archivePath}，并同步更新 ${item.path}（businessWriteCount=0，保持 cutoverLocked=true，JSON 写入仍禁止）。`
-            );
-          } else {
-            warnings.push(
-              `[DANGER WARNING] 已补写同步切流状态清单 ${item.path}（businessWriteCount=0，保持 cutoverLocked=true，JSON 写入仍禁止）。`
+        for (let idx = 0; idx < manifestItems.length; idx++) {
+          const item = manifestItems[idx];
+          try {
+            if (typeof _beforeManifestWrite === 'function') {
+              _beforeManifestWrite({
+                index: idx,
+                total: manifestItems.length,
+                manifestPath: item.path,
+                syncedManifestPaths: [...syncedManifestPaths],
+                recoveryEpoch: effectiveRecoveryEpoch,
+              });
+            }
+            if (existsSync(item.path)) {
+              const archivePath = `${item.path}.pre-import-${archiveStamp}.bak`;
+              writeFileSync(archivePath, readFileSync(item.path), { mode: 0o600 });
+              warnings.push(
+                `[DANGER WARNING] 已归档原切流状态清单至 ${archivePath}，并同步更新 ${item.path}（recoveryEpoch=${effectiveRecoveryEpoch}，businessWriteCount=0，保持 cutoverLocked=true，JSON 写入仍禁止）。`
+              );
+            } else {
+              warnings.push(
+                `[DANGER WARNING] 已补写同步切流状态清单 ${item.path}（recoveryEpoch=${effectiveRecoveryEpoch}，businessWriteCount=0，保持 cutoverLocked=true，JSON 写入仍禁止）。`
+              );
+            }
+            writeStorageManifest(item.path, nextManifestPayload);
+            syncedManifestPaths.push(item.path);
+          } catch (manifestErr) {
+            const remainingManifestPaths = manifestItems.slice(idx).map(x => x.path);
+            throw new JsonImportError(
+              `危险重导已将 SQLite 替换为新世代（recoveryEpoch=${effectiveRecoveryEpoch}），但同步切流状态清单 ${item.path} 失败：${manifestErr?.message || manifestErr}。` +
+                '当前处于可识别的安全阻塞态（服务将因世代分叉拒绝启动，JSON 写入仍禁止）；请排查原因后重新执行危险重导或从 preImportBackupPath 执行带 --sync-manifest 的恢复。',
+              {
+                code: 'ERR_RECOVERY_MANIFEST_SYNC_FAILED',
+                details: {
+                  dbPath: resolvedDbPath,
+                  preImportBackupPath,
+                  recoveryEpoch: effectiveRecoveryEpoch,
+                  recoveryEpochSeq: effectiveRecoveryEpochSeq,
+                  cutoverLocked: true,
+                  syncedManifestPaths: [...syncedManifestPaths],
+                  failedManifestPath: item.path,
+                  remainingManifestPaths,
+                },
+              }
             );
           }
-          writeStorageManifest(item.path, nextManifestPayload);
-          syncedManifestPaths.push(item.path);
         }
       }
     }
@@ -2013,6 +2123,8 @@ export function importJsonToSqlite({
       sqliteSchemaVersion: migrationResult.currentVersion,
       sourceSha256,
       storageId: effectiveStorageId,
+      recoveryEpoch: effectiveRecoveryEpoch,
+      recoveryEpochSeq: effectiveRecoveryEpochSeq,
       cutoverLocked: wasCutoverLocked,
       importedCounts,
       warnings,

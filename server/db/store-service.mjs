@@ -503,28 +503,36 @@ export function exportSqliteStateProjection(
     }
 
     const holds = {};
-    const activeResvs = invRepo.listActiveReservationsByStore(store.id, clock);
-    for (const r of activeResvs) {
+    const expiredActiveReservations = {};
+    const clockMs = clock.getTime();
+    const allStoreActiveResvs = db.all(
+      `SELECT * FROM inventory_reservations
+        WHERE store_id = ? AND status = 'active'
+        ORDER BY order_id ASC, ingredient_id ASC`,
+      [store.id]
+    );
+    for (const r of allStoreActiveResvs) {
+      const rawExp = typeof r.expires_at === 'string' ? r.expires_at.trim() : '';
+      const hasExplicitTz = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})$/i.test(rawExp);
+      const expMs = hasExplicitTz ? Date.parse(rawExp) : NaN;
+      if (!Number.isFinite(expMs) || expMs <= clockMs) {
+        expiredActiveReservations[r.ingredient_id] =
+          (expiredActiveReservations[r.ingredient_id] || 0) + Number(r.qty || 0);
+        continue;
+      }
+      const expIso = new Date(expMs).toISOString();
       if (!holds[r.order_id]) {
-        holds[r.order_id] = { grams: 0, ingredients: {}, expiresAt: Date.parse(r.expires_at) };
+        holds[r.order_id] = { grams: 0, ingredients: {}, expiresAt: expMs, itemExpiresAt: {} };
+      }
+      holds[r.order_id].itemExpiresAt[r.ingredient_id] = expIso;
+      if (expMs < holds[r.order_id].expiresAt) {
+        holds[r.order_id].expiresAt = expMs;
       }
       if (r.ingredient_id === 'rice-pho') {
         holds[r.order_id].grams += r.qty;
       } else {
         holds[r.order_id].ingredients[r.ingredient_id] = (holds[r.order_id].ingredients[r.ingredient_id] || 0) + r.qty;
       }
-    }
-
-    const expiredActiveRows = db.all(
-      `SELECT ingredient_id, COALESCE(SUM(qty), 0) AS expired_qty
-         FROM inventory_reservations
-        WHERE store_id = ? AND status = 'active' AND expires_at <= ?
-        GROUP BY ingredient_id`,
-      [store.id, clock.toISOString()]
-    );
-    const expiredActiveReservations = {};
-    for (const er of expiredActiveRows) {
-      expiredActiveReservations[er.ingredient_id] = Number(er.expired_qty || 0);
     }
 
     const storeReceipts = db.all('SELECT id, purchase_order_id, stage FROM purchase_receipts WHERE store_id = ?', [store.id]);
@@ -676,6 +684,16 @@ export function createSqliteStoreService({
         ) {
           patch.boundSqlitePath = storageBinding.sqlitePath;
         }
+        if (
+          typeof storageBinding.recoveryEpoch === 'string' &&
+          storageBinding.recoveryEpoch.trim() &&
+          !meta.recoveryEpoch
+        ) {
+          patch.recoveryEpoch = storageBinding.recoveryEpoch.trim();
+          patch.recoveryEpochSeq = Number.isSafeInteger(storageBinding.recoveryEpochSeq) && storageBinding.recoveryEpochSeq >= 0
+            ? storageBinding.recoveryEpochSeq
+            : 0;
+        }
         if (Object.keys(patch).length > 0) {
           catRepo.updateOrganizationMetadata(orgId, patch, now());
         }
@@ -718,6 +736,8 @@ export function createSqliteStoreService({
         lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
         lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
         lastBusinessWriteId: meta.lastBusinessWriteId || null,
+        recoveryEpoch: typeof meta.recoveryEpoch === 'string' && meta.recoveryEpoch.trim() ? meta.recoveryEpoch.trim() : null,
+        recoveryEpochSeq: Number.isSafeInteger(meta.recoveryEpochSeq) && meta.recoveryEpochSeq >= 0 ? meta.recoveryEpochSeq : 0,
         schemaVersion: migrationResult.currentVersion,
       });
       lastNotifiedWriteCount = count;
@@ -959,6 +979,8 @@ export function createSqliteStoreService({
         lastBusinessWriteAt: meta.lastBusinessWriteAt || null,
         lastBusinessWriteAction: meta.lastBusinessWriteAction || null,
         lastBusinessWriteId: meta.lastBusinessWriteId || null,
+        recoveryEpoch: typeof meta.recoveryEpoch === 'string' && meta.recoveryEpoch.trim() ? meta.recoveryEpoch.trim() : null,
+        recoveryEpochSeq: Number.isSafeInteger(meta.recoveryEpochSeq) && meta.recoveryEpochSeq >= 0 ? meta.recoveryEpochSeq : 0,
         lastRecovery: meta.lastRecovery && typeof meta.lastRecovery === 'object' ? meta.lastRecovery : null,
         reason: locked
           ? (

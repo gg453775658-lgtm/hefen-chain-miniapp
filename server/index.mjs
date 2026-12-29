@@ -31,6 +31,8 @@ import {
   createSqliteStoreService,
   STORAGE_BACKENDS,
   StorageConfigError,
+  createInitialRecoveryEpoch,
+  parseRecoveryEpochSeq,
   deriveStorageStatePath,
   readStorageManifest,
   writeStorageManifest,
@@ -398,11 +400,65 @@ export function createDemoServer({
     const manifestBusinessWriteCount = manifests.reduce((max, m) => Math.max(max, m.businessWriteCount || 0), 0);
     const manifestCutoverLocked = manifests.some(m => m.cutoverLocked) || manifestBusinessWriteCount > 0;
     const manifestSchemaVersion = manifests.reduce((max, m) => Math.max(max, m.schemaVersion || 0), 0);
+    const nonNullManifestEpochs = [...new Set(manifests.map(m => m.recoveryEpoch).filter(Boolean))];
+    if (resolvedBackend === STORAGE_BACKENDS.JSON && (manifestCutoverLocked || sqliteGate?.locked)) {
+      assertJsonRollbackAllowed(resolvedSqlitePath, env, {
+        precomputedGate: {
+          exists: Boolean(sqliteGate?.exists),
+          locked: true,
+          rollbackAllowed: false,
+          storageId: manifestStorageId || sqliteGate?.sqliteStorageId || sqliteGate?.storageId || null,
+          boundJsonPath: resolvedDbPath,
+          boundSqlitePath: resolvedSqlitePath,
+          businessWriteCount: Math.max(manifestBusinessWriteCount, sqliteGate?.businessWriteCount || 0),
+          lastBusinessWriteAt: manifests.find(m => m.lastBusinessWriteAt)?.lastBusinessWriteAt || sqliteGate?.lastBusinessWriteAt || null,
+          lastBusinessWriteAction: manifests.find(m => m.lastBusinessWriteAction)?.lastBusinessWriteAction || sqliteGate?.lastBusinessWriteAction || null,
+          sqlitePath: resolvedSqlitePath,
+          reason: sqliteGate?.locked
+            ? sqliteGate.reason
+            : `持久化存储状态（storageId=${manifestStorageId || 'unknown'}）已锁定正式切流保护，禁止回滚至 JSON 写入路径以防双写脑裂与丢单`,
+        },
+      });
+    }
+    if (nonNullManifestEpochs.length > 1) {
+      throw new StorageConfigError(
+        `检测到双目录持久化切流清单恢复世代（recoveryEpoch）发生分叉（${nonNullManifestEpochs.join(' !== ')}），疑似历史恢复或危险重导中途失败；拒绝启动，请重新执行带 --sync-manifest 的授权恢复以收口一致`,
+        {
+          reason: 'manifest_recovery_epoch_diverged',
+          sqlitePath: resolvedSqlitePath,
+          storageId: manifestStorageId,
+          manifestRecoveryEpochs: manifests.map(m => ({ path: m.manifestPath, recoveryEpoch: m.recoveryEpoch })),
+        },
+        'ERR_SQLITE_STATE_REGRESSION'
+      );
+    }
+    if (
+      manifestCutoverLocked &&
+      manifests.length > 1 &&
+      nonNullManifestEpochs.length === 1 &&
+      manifests.some(m => !m.recoveryEpoch)
+    ) {
+      throw new StorageConfigError(
+        `检测到双目录持久化切流清单恢复世代（recoveryEpoch）部分缺失/滞后（部分清单为 ${nonNullManifestEpochs[0]}，另一目录清单未记录世代），疑似历史恢复或危险重导中途失败；拒绝启动，请重新执行带 --sync-manifest 的授权恢复`,
+        {
+          reason: 'manifest_recovery_epoch_diverged',
+          sqlitePath: resolvedSqlitePath,
+          storageId: manifestStorageId,
+          manifestRecoveryEpochs: manifests.map(m => ({ path: m.manifestPath, recoveryEpoch: m.recoveryEpoch })),
+        },
+        'ERR_SQLITE_STATE_REGRESSION'
+      );
+    }
+    const manifestRecoveryEpoch = nonNullManifestEpochs[0] || null;
+    const manifestRecoveryEpochSeq = manifests.reduce(
+      (max, m) => Math.max(max, m.recoveryEpochSeq || 0, parseRecoveryEpochSeq(m.recoveryEpoch)),
+      0
+    );
     const authoritativeManifest = [...manifests]
       .filter(m => (m.businessWriteCount || 0) > 0 || m.cutoverLocked)
       .sort((a, b) => (b.businessWriteCount - a.businessWriteCount) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] || null;
 
-    // 3.5) 已切流 SQLite 数据库完整性防护：文件缺失、空库替换或旧版本恢复一律拒绝正常启动，严禁自动初始化空库或清零业务写入计数
+    // 3.5) 已切流 SQLite 数据库完整性防护：文件缺失、空库替换、恢复世代不一致或旧版本恢复一律拒绝正常启动，严禁自动初始化空库或清零业务写入计数
     if (resolvedBackend === STORAGE_BACKENDS.SQLITE && resolvedSqlitePath && resolvedSqlitePath !== ':memory:') {
       if (manifestCutoverLocked) {
         if (!sqliteGate || !sqliteGate.exists) {
@@ -455,6 +511,37 @@ export function createDemoServer({
               actualSqlitePath: sqliteGate.boundSqlitePath,
             },
             'ERR_STORAGE_CONFIG_MISMATCH'
+          );
+        }
+        // 持续数据世代（recoveryEpoch）校验：独立于 businessWriteCount，
+        // 旧世代副本无论写入计数高于、等于还是低于当前清单，均不得直接接受！
+        const actualRecoveryEpoch = sqliteGate.sqliteRecoveryEpoch || null;
+        if (manifestRecoveryEpoch !== null && actualRecoveryEpoch !== manifestRecoveryEpoch) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库恢复世代（recoveryEpoch）与持久化切流清单不一致（期望：${manifestRecoveryEpoch}，数据库实际：${actualRecoveryEpoch || '<none>'}），疑似替换了旧数据历史副本或未完成授权恢复同步；拒绝启动`,
+            {
+              reason: 'recovery_epoch_mismatch',
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedRecoveryEpoch: manifestRecoveryEpoch,
+              actualRecoveryEpoch,
+              expectedBusinessWriteCount: manifestBusinessWriteCount,
+              actualBusinessWriteCount: sqliteGate.sqliteBusinessWriteCount,
+            },
+            'ERR_SQLITE_STATE_REGRESSION'
+          );
+        }
+        if (manifestRecoveryEpoch === null && actualRecoveryEpoch !== null) {
+          throw new StorageConfigError(
+            `检测到已切流 SQLite 数据库已进入新恢复世代（${actualRecoveryEpoch}），但持久化切流清单尚未同步该世代（缺少 --sync-manifest 授权同步），拒绝启动`,
+            {
+              reason: 'recovery_epoch_mismatch',
+              sqlitePath: resolvedSqlitePath,
+              storageId: manifestStorageId,
+              expectedRecoveryEpoch: null,
+              actualRecoveryEpoch,
+            },
+            'ERR_SQLITE_STATE_REGRESSION'
           );
         }
         if (manifestBusinessWriteCount > 0) {
@@ -539,6 +626,25 @@ export function createDemoServer({
           { sqlitePath: resolvedSqlitePath, storageId: manifestStorageId },
           'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
         );
+      } else if (
+        manifestRecoveryEpoch !== null &&
+        sqliteGate?.exists &&
+        !sqliteGate.emptyFile &&
+        sqliteGate.hasOrgTable &&
+        sqliteGate.hasOrgRow &&
+        (sqliteGate.sqliteRecoveryEpoch || null) !== manifestRecoveryEpoch
+      ) {
+        throw new StorageConfigError(
+          `检测到 SQLite 数据库恢复世代（recoveryEpoch）与持久化清单不一致（期望：${manifestRecoveryEpoch}，数据库实际：${sqliteGate.sqliteRecoveryEpoch || '<none>'}），疑似替换为旧世代或未同步恢复副本，拒绝启动`,
+          {
+            reason: 'recovery_epoch_mismatch',
+            sqlitePath: resolvedSqlitePath,
+            storageId: manifestStorageId,
+            expectedRecoveryEpoch: manifestRecoveryEpoch,
+            actualRecoveryEpoch: sqliteGate.sqliteRecoveryEpoch || null,
+          },
+          'ERR_SQLITE_STATE_REGRESSION'
+        );
       }
     }
 
@@ -574,6 +680,19 @@ export function createDemoServer({
       sqliteGate?.sqliteSchemaVersion || 0,
       manifestSchemaVersion
     ) || null;
+    const mergedRecoveryEpoch =
+      manifestRecoveryEpoch ||
+      sqliteGate?.sqliteRecoveryEpoch ||
+      (resolvedBackend === STORAGE_BACKENDS.SQLITE && (!sqliteGate || !sqliteGate.exists || !sqliteGate.hasOrgRow)
+        ? createInitialRecoveryEpoch()
+        : null);
+    const mergedRecoveryEpochSeq = mergedRecoveryEpoch
+      ? Math.max(
+          manifestRecoveryEpochSeq,
+          sqliteGate?.sqliteRecoveryEpochSeq || 0,
+          parseRecoveryEpochSeq(mergedRecoveryEpoch)
+        )
+      : 0;
 
     // 4) 持锁状态下执行 JSON 回滚闸门判定：SQLite 已产生业务写入后，无论同路径还是异路径，默认拒绝回退至 JSON
     if (resolvedBackend === STORAGE_BACKENDS.JSON && mergedCutoverLocked) {
@@ -621,6 +740,9 @@ export function createDemoServer({
       lastBusinessWriteAction: mergedLastWriteAction,
       lastBusinessWriteId: mergedLastWriteId,
       schemaVersion: mergedSchemaVersion,
+      ...(mergedRecoveryEpoch
+        ? { recoveryEpoch: mergedRecoveryEpoch, recoveryEpochSeq: mergedRecoveryEpochSeq }
+        : {}),
       ...(mergedLastRecovery ? { lastRecovery: mergedLastRecovery } : {}),
       ...(mergedRecoveryHistory.length > 0 ? { recoveryHistory: mergedRecoveryHistory } : {}),
       updatedAt: now().toISOString(),
@@ -640,6 +762,8 @@ export function createDemoServer({
           storageId,
           jsonPath: resolvedDbPath,
           sqlitePath: resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null,
+          recoveryEpoch: mergedRecoveryEpoch,
+          recoveryEpochSeq: mergedRecoveryEpochSeq,
         },
         onBusinessWrite: meta => {
           persistStorageManifest({
@@ -649,6 +773,9 @@ export function createDemoServer({
             lastBusinessWriteAt: meta.lastBusinessWriteAt,
             lastBusinessWriteAction: meta.lastBusinessWriteAction,
             lastBusinessWriteId: meta.lastBusinessWriteId,
+            ...(meta.recoveryEpoch
+              ? { recoveryEpoch: meta.recoveryEpoch, recoveryEpochSeq: meta.recoveryEpochSeq }
+              : {}),
             schemaVersion: meta.schemaVersion,
           });
         },

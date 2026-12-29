@@ -28,6 +28,69 @@ export const STORAGE_BACKENDS = Object.freeze({
 export const STORAGE_STATE_FILENAME = 'storage-state.json';
 export const STORAGE_STATE_SCHEMA_VERSION = 1;
 
+const RECOVERY_EPOCH_SEQ_RE = /^epoch-(\d+)-/i;
+
+export function normalizeRecoveryEpoch(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function parseRecoveryEpochSeq(epoch) {
+  const norm = normalizeRecoveryEpoch(epoch);
+  if (!norm) return 0;
+  const m = norm.match(RECOVERY_EPOCH_SEQ_RE);
+  if (!m) return 0;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+}
+
+export function createInitialRecoveryEpoch() {
+  return `epoch-0-${randomUUID()}`;
+}
+
+export function createNextRecoveryEpoch(priorSeqsOrEpochs = []) {
+  let maxSeq = 0;
+  for (const item of priorSeqsOrEpochs) {
+    if (typeof item === 'number' && Number.isSafeInteger(item) && item >= 0) {
+      maxSeq = Math.max(maxSeq, item);
+    } else if (typeof item === 'string') {
+      maxSeq = Math.max(maxSeq, parseRecoveryEpochSeq(item));
+    }
+  }
+  const nextSeq = maxSeq + 1;
+  return {
+    recoveryEpoch: `epoch-${nextSeq}-${randomUUID()}`,
+    recoveryEpochSeq: nextSeq,
+  };
+}
+
+const ISO_TIMESTAMP_WITH_TZ_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+/**
+ * 规范化预占到期时间为统一毫秒时间戳与 UTC ISO-8601（YYYY-MM-DDTHH:mm:ss.sssZ）。
+ * 同一实际时刻的不同合法格式（如毫秒时间戳、无毫秒 Z、带毫秒 Z、±HH:MM 偏移）归一为相同口径，
+ * 任何实际时刻差异（哪怕 1 毫秒）均被精确区分；非法或缺失时区的时间戳返回 null。
+ */
+export function normalizeReservationExpiresAt(value) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null;
+    const ms = Math.trunc(value);
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return null;
+    return { ms, iso: d.toISOString() };
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!ISO_TIMESTAMP_WITH_TZ_RE.test(trimmed)) return null;
+    const ms = Date.parse(trimmed);
+    if (!Number.isFinite(ms)) return null;
+    return { ms, iso: new Date(ms).toISOString() };
+  }
+  return null;
+}
+
 export class RollbackGateError extends Error {
   constructor(message, details = {}, code = 'ERR_JSON_ROLLBACK_FORBIDDEN') {
     super(message);
@@ -97,6 +160,12 @@ export function readStorageManifest(manifestPath) {
     (parsed.schemaVersion === undefined ||
       parsed.schemaVersion === null ||
       (Number.isSafeInteger(parsed.schemaVersion) && parsed.schemaVersion >= 1)) &&
+    (parsed.recoveryEpoch === undefined ||
+      parsed.recoveryEpoch === null ||
+      (typeof parsed.recoveryEpoch === 'string' && parsed.recoveryEpoch.trim().length > 0)) &&
+    (parsed.recoveryEpochSeq === undefined ||
+      parsed.recoveryEpochSeq === null ||
+      (Number.isSafeInteger(parsed.recoveryEpochSeq) && parsed.recoveryEpochSeq >= 0)) &&
     (parsed.lastRecovery === undefined ||
       parsed.lastRecovery === null ||
       (typeof parsed.lastRecovery === 'object' &&
@@ -129,6 +198,10 @@ export function readStorageManifest(manifestPath) {
     schemaVersion: Number.isSafeInteger(parsed.schemaVersion) && parsed.schemaVersion >= 1
       ? parsed.schemaVersion
       : null,
+    recoveryEpoch: normalizeRecoveryEpoch(parsed.recoveryEpoch),
+    recoveryEpochSeq: Number.isSafeInteger(parsed.recoveryEpochSeq) && parsed.recoveryEpochSeq >= 0
+      ? parsed.recoveryEpochSeq
+      : parseRecoveryEpochSeq(parsed.recoveryEpoch),
     lastRecovery: parsed.lastRecovery && typeof parsed.lastRecovery === 'object' ? parsed.lastRecovery : null,
     recoveryHistory: Array.isArray(parsed.recoveryHistory) ? parsed.recoveryHistory : [],
     updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
@@ -158,6 +231,14 @@ export function writeStorageManifest(manifestPath, manifest) {
     schemaVersion: Number.isSafeInteger(manifest.schemaVersion) && manifest.schemaVersion >= 1
       ? manifest.schemaVersion
       : null,
+    ...(normalizeRecoveryEpoch(manifest.recoveryEpoch)
+      ? {
+          recoveryEpoch: normalizeRecoveryEpoch(manifest.recoveryEpoch),
+          recoveryEpochSeq: Number.isSafeInteger(manifest.recoveryEpochSeq) && manifest.recoveryEpochSeq >= 0
+            ? manifest.recoveryEpochSeq
+            : parseRecoveryEpochSeq(manifest.recoveryEpoch),
+        }
+      : {}),
     ...(manifest.lastRecovery && typeof manifest.lastRecovery === 'object'
       ? { lastRecovery: manifest.lastRecovery }
       : {}),
@@ -230,6 +311,9 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
       sqliteLastBusinessWriteAt: null,
       sqliteLastBusinessWriteAction: null,
       sqliteLastBusinessWriteId: null,
+      recoveryEpoch: explicitManifest?.recoveryEpoch || null,
+      sqliteRecoveryEpoch: null,
+      sqliteRecoveryEpochSeq: 0,
       sqliteSchemaVersion: 0,
       reason: manifestLocked
         ? (
@@ -273,6 +357,9 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
         sqliteLastBusinessWriteAt: null,
         sqliteLastBusinessWriteAction: null,
         sqliteLastBusinessWriteId: null,
+        recoveryEpoch: manifestMatchesTarget ? siblingManifest.recoveryEpoch : null,
+        sqliteRecoveryEpoch: null,
+        sqliteRecoveryEpochSeq: 0,
         sqliteSchemaVersion: 0,
         sqlitePath: absPath,
         reason: manifestLocked
@@ -315,6 +402,9 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
           sqliteLastBusinessWriteAt: null,
           sqliteLastBusinessWriteAction: null,
           sqliteLastBusinessWriteId: null,
+          recoveryEpoch: manifestMatchesTarget ? siblingManifest.recoveryEpoch : null,
+          sqliteRecoveryEpoch: null,
+          sqliteRecoveryEpochSeq: 0,
           sqliteSchemaVersion: 0,
           sqlitePath: absPath,
           reason: manifestLocked
@@ -377,6 +467,9 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
         sqliteLastBusinessWriteAt: null,
         sqliteLastBusinessWriteAction: null,
         sqliteLastBusinessWriteId: null,
+        recoveryEpoch: manifestMatchesTarget ? siblingManifest.recoveryEpoch : null,
+        sqliteRecoveryEpoch: null,
+        sqliteRecoveryEpochSeq: 0,
         sqliteSchemaVersion,
         sqlitePath: db.path,
         reason: manifestLocked
@@ -394,6 +487,10 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
       ? meta.businessWriteCount
       : 0;
     const sqliteCutoverLocked = Boolean(meta.cutoverLocked || sqliteWrites > 0);
+    const sqliteRecoveryEpoch = normalizeRecoveryEpoch(meta.recoveryEpoch);
+    const sqliteRecoveryEpochSeq = Number.isSafeInteger(meta.recoveryEpochSeq) && meta.recoveryEpochSeq >= 0
+      ? meta.recoveryEpochSeq
+      : parseRecoveryEpochSeq(sqliteRecoveryEpoch);
     const sqliteLastRecovery = meta.lastRecovery && typeof meta.lastRecovery === 'object' && !Array.isArray(meta.lastRecovery)
       ? meta.lastRecovery
       : null;
@@ -429,6 +526,9 @@ export function inspectRollbackGate(dbOrPath, { orgId = DEFAULT_ORG_ID, manifest
       storageId: sqliteStorageId || (manifestApplies ? siblingManifest.storageId : null),
       sqliteStorageId,
       sqliteCutoverLocked,
+      recoveryEpoch: sqliteRecoveryEpoch || (manifestApplies ? siblingManifest.recoveryEpoch : null),
+      sqliteRecoveryEpoch,
+      sqliteRecoveryEpochSeq,
       sqliteLastRecovery,
       boundJsonPath: typeof meta.boundJsonPath === 'string' && meta.boundJsonPath.trim() ? resolve(meta.boundJsonPath) : null,
       boundSqlitePath: typeof meta.boundSqlitePath === 'string' && meta.boundSqlitePath.trim() ? resolve(meta.boundSqlitePath) : null,
@@ -820,7 +920,9 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
       : {};
     const holdRows = [];
     for (const [orderId, hold] of Object.entries(rawHolds)) {
-      if (!hold || typeof hold !== 'object' || !Number.isFinite(hold.expiresAt) || hold.expiresAt <= nowMs) {
+      if (!hold || typeof hold !== 'object') continue;
+      const baseExp = normalizeReservationExpiresAt(hold.expiresAt);
+      if (!baseExp || baseExp.ms <= nowMs) {
         continue;
       }
       const linkedOrder = orderById.get(orderId);
@@ -829,13 +931,33 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
             ? `${linkedOrder.storeId}:${linkedOrder.number}`
             : `CROSS_STORE:${linkedOrder.storeId}:${linkedOrder.number}`)
         : `UNRESOLVED:${orderId}`;
+      const itemExpMap = hold.itemExpiresAt && typeof hold.itemExpiresAt === 'object' ? hold.itemExpiresAt : null;
+      const resolveItemExpIso = ingId => {
+        const raw = itemExpMap && Object.prototype.hasOwnProperty.call(itemExpMap, ingId)
+          ? itemExpMap[ingId]
+          : hold.expiresAt;
+        const norm = normalizeReservationExpiresAt(raw);
+        return norm ? norm.iso : null;
+      };
       if (Number.isSafeInteger(hold.grams) && hold.grams > 0) {
-        holdRows.push({ storeId, orderRef, ingredientId: 'rice-pho', qty: hold.grams });
+        holdRows.push({
+          storeId,
+          orderRef,
+          ingredientId: 'rice-pho',
+          qty: hold.grams,
+          expiresAt: resolveItemExpIso('rice-pho'),
+        });
       }
       if (hold.ingredients && typeof hold.ingredients === 'object') {
         for (const [ingId, qty] of Object.entries(hold.ingredients)) {
           if (Number.isSafeInteger(qty) && qty > 0) {
-            holdRows.push({ storeId, orderRef, ingredientId: ingId, qty });
+            holdRows.push({
+              storeId,
+              orderRef,
+              ingredientId: ingId,
+              qty,
+              expiresAt: resolveItemExpIso(ingId),
+            });
           }
         }
       }
@@ -843,7 +965,8 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
     inventoryHoldDetails[storeId] = holdRows.sort((a, b) => (
       cmpStr(a.orderRef, b.orderRef) ||
       cmpStr(a.ingredientId, b.ingredientId) ||
-      (a.qty - b.qty)
+      (a.qty - b.qty) ||
+      cmpStr(a.expiresAt, b.expiresAt)
     ));
 
     const rawBatches = Array.isArray(cloned.inventory?.[storeId]?.batches)

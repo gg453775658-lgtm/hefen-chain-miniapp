@@ -463,12 +463,16 @@ export function createInventoryRepository(db) {
     },
 
     listActiveReservationsByStore(storeId, now = new Date()) {
-      const ts = nowIso(now);
+      const clockMs = (now instanceof Date ? now : new Date(now)).getTime();
       return db.all(
         `SELECT * FROM inventory_reservations
-          WHERE store_id = ? AND status = 'active' AND expires_at > ?`,
-        [storeId, ts]
-      );
+          WHERE store_id = ? AND status = 'active'
+          ORDER BY order_id ASC, ingredient_id ASC`,
+        [storeId]
+      ).filter(r => {
+        const expMs = typeof r.expires_at === 'string' ? Date.parse(r.expires_at) : NaN;
+        return Number.isFinite(expMs) && expMs > clockMs;
+      });
     },
 
     listBatchesByStore(storeId) {

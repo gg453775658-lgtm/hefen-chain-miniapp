@@ -32,11 +32,15 @@ import {
 } from './connection.mjs';
 import {
   DEFAULT_MIGRATIONS_DIR,
+  ensureSchemaMigrationsTable,
   loadMigrationFiles,
 } from './migrate.mjs';
 import { withTransaction } from './transaction.mjs';
 import {
+  createNextRecoveryEpoch,
   deriveStorageStatePath,
+  normalizeRecoveryEpoch,
+  parseRecoveryEpochSeq,
   readStorageManifest,
   writeStorageManifest,
 } from './dual-read.mjs';
@@ -237,6 +241,373 @@ function extractCreatedTableNames(sql) {
   return names;
 }
 
+function quoteSqliteIdent(name) {
+  return `"${String(name).replaceAll('"', '""')}"`;
+}
+
+/**
+ * 规范化 SQLite DDL（CREATE TABLE / INDEX / TRIGGER / VIEW）：
+ * - 剥离注释（-- 与 /* ... *\/），完整保留单引号字面量与带引号标识符；
+ * - 折叠空白、统一未加引号 SQL 关键字/标识符大小写与括号/逗号间距；
+ * 用于生成跨空白格式差异稳定的规范化 Schema Fingerprint，同时精确捕获任何约束/外键/检查/索引/触发器变动。
+ */
+export function normalizeSqliteDdl(sql) {
+  if (typeof sql !== 'string' || !sql.trim()) return '';
+  let out = '';
+  let i = 0;
+  const len = sql.length;
+  let pendingSpace = false;
+
+  const flushSpace = () => {
+    if (pendingSpace && out.length > 0 && !out.endsWith('(')) {
+      out += ' ';
+    }
+    pendingSpace = false;
+  };
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : '';
+
+    // Line comment --
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < len && sql[i] !== '\n') i += 1;
+      pendingSpace = true;
+      continue;
+    }
+    // Block comment /* ... */
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i + 1 < len && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1;
+      i = i + 1 < len ? i + 2 : len;
+      pendingSpace = true;
+      continue;
+    }
+    // Single-quoted string literal (preserve exact content & case)
+    if (ch === "'") {
+      flushSpace();
+      let lit = "'";
+      i += 1;
+      while (i < len) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          lit += "''";
+          i += 2;
+          continue;
+        }
+        lit += sql[i];
+        if (sql[i] === "'") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += lit;
+      continue;
+    }
+    // Quoted identifier: "...", `...`, [...]
+    if (ch === '"' || ch === '`' || ch === '[') {
+      flushSpace();
+      const closeCh = ch === '[' ? ']' : ch;
+      let ident = ch;
+      i += 1;
+      while (i < len) {
+        if (closeCh !== ']' && sql[i] === closeCh && sql[i + 1] === closeCh) {
+          ident += closeCh + closeCh;
+          i += 2;
+          continue;
+        }
+        ident += sql[i];
+        if (sql[i] === closeCh) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += ident;
+      continue;
+    }
+    // Whitespace
+    if (/\s/.test(ch)) {
+      pendingSpace = true;
+      i += 1;
+      continue;
+    }
+    // Punctuation spacing normalization
+    if (ch === '(') {
+      flushSpace();
+      out += '(';
+      pendingSpace = false;
+      i += 1;
+      continue;
+    }
+    if (ch === ')' || ch === ';') {
+      pendingSpace = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ',') {
+      pendingSpace = false;
+      out += ',';
+      pendingSpace = true;
+      i += 1;
+      continue;
+    }
+
+    flushSpace();
+    out += ch.toUpperCase();
+    i += 1;
+  }
+
+  return out.replace(/;+$/g, '').trim();
+}
+
+/**
+ * 提取 SQLite 数据库的规范化实际 Schema 结构（表与字段、主键/唯一/检查约束、外键与组合外键、业务索引、必要触发器与视图）
+ * 并计算 SHA-256 Schema Fingerprint。
+ */
+export function extractCanonicalDatabaseSchema(db) {
+  const masterRows = db.all(
+    `SELECT type, name, tbl_name, sql
+       FROM sqlite_master
+      WHERE name NOT LIKE 'sqlite_%'
+        AND type IN ('table', 'index', 'trigger', 'view')
+      ORDER BY type ASC, name ASC`
+  );
+
+  const tables = {};
+  const indexes = {};
+  const triggers = {};
+  const views = {};
+
+  for (const row of masterRows) {
+    const normalizedSql = normalizeSqliteDdl(row.sql || '');
+    if (row.type === 'table') {
+      const quotedTbl = quoteSqliteIdent(row.name);
+      const columns = db.all(`PRAGMA table_xinfo(${quotedTbl})`).map(c => ({
+        name: String(c.name),
+        type: String(c.type || '').toUpperCase(),
+        notnull: Number(c.notnull) === 1,
+        dfltValue: c.dflt_value === null || c.dflt_value === undefined ? null : String(c.dflt_value),
+        pk: Number(c.pk || 0),
+        hidden: Number(c.hidden || 0),
+      }));
+
+      const rawFks = db.all(`PRAGMA foreign_key_list(${quotedTbl})`);
+      const fkGroups = new Map();
+      for (const fk of rawFks) {
+        const list = fkGroups.get(fk.id) || [];
+        list.push(fk);
+        fkGroups.set(fk.id, list);
+      }
+      const foreignKeys = [...fkGroups.values()]
+        .map(group => {
+          group.sort((a, b) => Number(a.seq) - Number(b.seq));
+          return {
+            table: String(group[0].table),
+            from: group.map(g => String(g.from)),
+            to: group.map(g => (g.to === null || g.to === undefined ? null : String(g.to))),
+            onUpdate: String(group[0].on_update || '').toUpperCase(),
+            onDelete: String(group[0].on_delete || '').toUpperCase(),
+            match: String(group[0].match || '').toUpperCase(),
+          };
+        })
+        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+
+      const rawIdxList = db.all(`PRAGMA index_list(${quotedTbl})`);
+      const uniqueConstraints = rawIdxList
+        .filter(idx => Number(idx.unique) === 1 && (idx.origin === 'u' || idx.origin === 'pk'))
+        .map(idx => {
+          const cols = db.all(`PRAGMA index_xinfo(${quoteSqliteIdent(idx.name)})`)
+            .filter(ic => Number(ic.key) === 1)
+            .sort((a, b) => Number(a.seqno) - Number(b.seqno))
+            .map(ic => ({
+              name: ic.name === null || ic.name === undefined ? null : String(ic.name),
+              desc: Number(ic.desc) === 1,
+              coll: String(ic.coll || 'BINARY').toUpperCase(),
+            }));
+          return {
+            origin: String(idx.origin),
+            partial: Number(idx.partial) === 1,
+            columns: cols,
+          };
+        })
+        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+
+      tables[row.name] = {
+        columns,
+        foreignKeys,
+        uniqueConstraints,
+        sql: normalizedSql,
+      };
+    } else if (row.type === 'index') {
+      const idxList = db.all(`PRAGMA index_list(${quoteSqliteIdent(row.tbl_name)})`);
+      const meta = idxList.find(i => i.name === row.name);
+      const cols = db.all(`PRAGMA index_xinfo(${quoteSqliteIdent(row.name)})`)
+        .filter(ic => Number(ic.key) === 1)
+        .sort((a, b) => Number(a.seqno) - Number(b.seqno))
+        .map(ic => ({
+          name: ic.name === null || ic.name === undefined ? null : String(ic.name),
+          desc: Number(ic.desc) === 1,
+          coll: String(ic.coll || 'BINARY').toUpperCase(),
+        }));
+      indexes[row.name] = {
+        table: row.tbl_name,
+        unique: Number(meta?.unique ?? 0) === 1,
+        partial: Number(meta?.partial ?? 0) === 1,
+        columns: cols,
+        sql: normalizedSql,
+      };
+    } else if (row.type === 'trigger') {
+      triggers[row.name] = {
+        table: row.tbl_name,
+        sql: normalizedSql,
+      };
+    } else if (row.type === 'view') {
+      views[row.name] = {
+        sql: normalizedSql,
+      };
+    }
+  }
+
+  const canonical = { tables, indexes, triggers, views };
+  const fingerprint = createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+  return { ...canonical, fingerprint };
+}
+
+const REFERENCE_SCHEMA_CACHE = new Map();
+
+function getReferenceSchemaForMigrations(migrationsDir, diskMigrations, targetVersion) {
+  const appliedSlice = diskMigrations.filter(m => m.version <= targetVersion);
+  const cacheKey = `${resolve(migrationsDir)}|v${targetVersion}|${appliedSlice.map(m => `${m.version}:${m.filename}:${m.checksum}`).join(',')}`;
+  const cached = REFERENCE_SCHEMA_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  const memDb = openDatabase({ path: ':memory:' });
+  try {
+    ensureSchemaMigrationsTable(memDb);
+    for (const mig of appliedSlice) {
+      memDb.exec(mig.sql);
+    }
+    const schema = extractCanonicalDatabaseSchema(memDb);
+    REFERENCE_SCHEMA_CACHE.set(cacheKey, schema);
+    return schema;
+  } finally {
+    memDb.close();
+  }
+}
+
+export function compareCanonicalSchemas(expected, actual) {
+  const mismatches = [];
+
+  const expectedTables = Object.keys(expected.tables).sort();
+  const actualTables = Object.keys(actual.tables).sort();
+  const missingTables = expectedTables.filter(t => !actual.tables[t]);
+  const extraTables = actualTables.filter(t => !expected.tables[t]);
+  if (missingTables.length > 0) {
+    mismatches.push({ kind: 'missing_tables', names: missingTables, message: `缺少数据表: ${missingTables.join(', ')}` });
+  }
+  if (extraTables.length > 0) {
+    mismatches.push({ kind: 'unexpected_tables', names: extraTables, message: `存在超出迁移版本的额外数据表: ${extraTables.join(', ')}` });
+  }
+
+  for (const tbl of expectedTables) {
+    if (!actual.tables[tbl]) continue;
+    const exp = expected.tables[tbl];
+    const act = actual.tables[tbl];
+    if (JSON.stringify(exp.columns) !== JSON.stringify(act.columns)) {
+      mismatches.push({ kind: 'table_columns_mismatch', table: tbl, message: `数据表 ${tbl} 字段定义/主键/非空或默认值与标准迁移结构不一致` });
+    }
+    if (JSON.stringify(exp.foreignKeys) !== JSON.stringify(act.foreignKeys)) {
+      mismatches.push({ kind: 'foreign_keys_mismatch', table: tbl, message: `数据表 ${tbl} 外键或组合外键约束与标准迁移结构不一致` });
+    }
+    if (JSON.stringify(exp.uniqueConstraints) !== JSON.stringify(act.uniqueConstraints)) {
+      mismatches.push({ kind: 'unique_constraints_mismatch', table: tbl, message: `数据表 ${tbl} 主键或唯一约束与标准迁移结构不一致` });
+    }
+    if (exp.sql !== act.sql) {
+      mismatches.push({ kind: 'table_constraints_ddl_mismatch', table: tbl, message: `数据表 ${tbl} 建表约束结构（CHECK/UNIQUE/外键/STRICT）与标准迁移定义不一致` });
+    }
+  }
+
+  const expectedIndexes = Object.keys(expected.indexes).sort();
+  const actualIndexes = Object.keys(actual.indexes).sort();
+  const missingIndexes = expectedIndexes.filter(i => !actual.indexes[i]);
+  const extraIndexes = actualIndexes.filter(i => !expected.indexes[i]);
+  if (missingIndexes.length > 0) {
+    const missingUnique = missingIndexes.filter(i => expected.indexes[i]?.unique);
+    mismatches.push({
+      kind: missingUnique.length > 0 ? 'missing_unique_indexes' : 'missing_indexes',
+      names: missingIndexes,
+      message: missingUnique.length > 0
+        ? `缺少唯一索引或业务索引: ${missingIndexes.join(', ')}`
+        : `缺少业务索引: ${missingIndexes.join(', ')}`,
+    });
+  }
+  if (extraIndexes.length > 0) {
+    mismatches.push({ kind: 'unexpected_indexes', names: extraIndexes, message: `存在超出迁移版本的额外索引: ${extraIndexes.join(', ')}` });
+  }
+  for (const idx of expectedIndexes) {
+    if (!actual.indexes[idx]) continue;
+    if (JSON.stringify(expected.indexes[idx]) !== JSON.stringify(actual.indexes[idx])) {
+      mismatches.push({
+        kind: expected.indexes[idx].unique ? 'unique_index_mismatch' : 'index_mismatch',
+        index: idx,
+        table: expected.indexes[idx].table,
+        message: `${expected.indexes[idx].unique ? '唯一索引' : '业务索引'} ${idx} 定义与标准迁移结构不一致`,
+      });
+    }
+  }
+
+  const expectedTriggers = Object.keys(expected.triggers).sort();
+  const actualTriggers = Object.keys(actual.triggers).sort();
+  const missingTriggers = expectedTriggers.filter(tr => !actual.triggers[tr]);
+  const extraTriggers = actualTriggers.filter(tr => !expected.triggers[tr]);
+  if (missingTriggers.length > 0) {
+    mismatches.push({ kind: 'missing_triggers', names: missingTriggers, message: `缺少必要触发器（${missingTriggers.length} 个）: ${missingTriggers.slice(0, 6).join(', ')}` });
+  }
+  if (extraTriggers.length > 0) {
+    mismatches.push({ kind: 'unexpected_triggers', names: extraTriggers, message: `存在超出迁移版本的额外触发器: ${extraTriggers.slice(0, 6).join(', ')}` });
+  }
+  for (const tr of expectedTriggers) {
+    if (!actual.triggers[tr]) continue;
+    if (expected.triggers[tr].table !== actual.triggers[tr].table || expected.triggers[tr].sql !== actual.triggers[tr].sql) {
+      mismatches.push({ kind: 'trigger_mismatch', trigger: tr, table: expected.triggers[tr].table, message: `必要触发器 ${tr} 定义被修改或与标准迁移结构不一致` });
+    }
+  }
+
+  const expectedViews = Object.keys(expected.views).sort();
+  const actualViews = Object.keys(actual.views).sort();
+  const missingViews = expectedViews.filter(v => !actual.views[v]);
+  const extraViews = actualViews.filter(v => !expected.views[v]);
+  if (missingViews.length > 0) {
+    mismatches.push({ kind: 'missing_views', names: missingViews, message: `缺少视图: ${missingViews.join(', ')}` });
+  }
+  if (extraViews.length > 0) {
+    mismatches.push({ kind: 'unexpected_views', names: extraViews, message: `存在额外视图: ${extraViews.join(', ')}` });
+  }
+  for (const v of expectedViews) {
+    if (!actual.views[v]) continue;
+    if (expected.views[v].sql !== actual.views[v].sql) {
+      mismatches.push({ kind: 'view_mismatch', view: v, message: `视图 ${v} 定义与标准迁移结构不一致` });
+    }
+  }
+
+  if (mismatches.length === 0 && expected.fingerprint !== actual.fingerprint) {
+    mismatches.push({
+      kind: 'schema_fingerprint_mismatch',
+      message: `Schema Fingerprint 不一致（期望 ${expected.fingerprint}，实际 ${actual.fingerprint}）`,
+    });
+  }
+
+  return {
+    ok: mismatches.length === 0,
+    expectedFingerprint: expected.fingerprint,
+    actualFingerprint: actual.fingerprint,
+    mismatches,
+  };
+}
+
 function getFileIdentity(filePath) {
   const abs = resolve(filePath);
   let real = abs;
@@ -315,6 +686,10 @@ function inspectExistingTargetDbReadOnly(targetPath, { orgId = DEFAULT_ORG_ID, b
     const businessWriteCount = Number.isSafeInteger(meta.businessWriteCount) && meta.businessWriteCount >= 0
       ? meta.businessWriteCount
       : 0;
+    const recoveryEpoch = normalizeRecoveryEpoch(meta.recoveryEpoch);
+    const recoveryEpochSeq = Number.isSafeInteger(meta.recoveryEpochSeq) && meta.recoveryEpochSeq >= 0
+      ? meta.recoveryEpochSeq
+      : parseRecoveryEpochSeq(recoveryEpoch);
     return {
       exists: true,
       emptyFile: false,
@@ -329,6 +704,8 @@ function inspectExistingTargetDbReadOnly(targetPath, { orgId = DEFAULT_ORG_ID, b
       lastBusinessWriteAt: typeof meta.lastBusinessWriteAt === 'string' ? meta.lastBusinessWriteAt : null,
       lastBusinessWriteAction: typeof meta.lastBusinessWriteAction === 'string' ? meta.lastBusinessWriteAction : null,
       lastBusinessWriteId: typeof meta.lastBusinessWriteId === 'string' ? meta.lastBusinessWriteId : null,
+      recoveryEpoch,
+      recoveryEpochSeq,
       lastRecovery: meta.lastRecovery && typeof meta.lastRecovery === 'object' ? meta.lastRecovery : null,
       recoveryHistory: Array.isArray(meta.recoveryHistory) ? meta.recoveryHistory : [],
     };
@@ -484,6 +861,27 @@ export function verifySqliteBackup(
       );
     }
 
+    // 2.5) 以已应用迁移版本 1..schemaVersion 的标准结构为基准，完整校验实际 Schema Fingerprint
+    //      （表与字段、主键/唯一/检查约束、外键与组合外键、业务索引、必要触发器与视图），
+    //      杜绝缺触发器、缺业务约束/外键/唯一索引或 schema_migrations 与实际 Schema 不一致的库通过校验。
+    const expectedSchema = getReferenceSchemaForMigrations(migrationsDir, diskMigrations, schemaVersion);
+    const actualSchema = extractCanonicalDatabaseSchema(roDb);
+    const schemaDiff = compareCanonicalSchemas(expectedSchema, actualSchema);
+    if (!schemaDiff.ok) {
+      const summary = schemaDiff.mismatches.slice(0, 4).map(m => m.message).join('；');
+      const err = new Error(
+        `SQLite 备份实际 Schema 结构与迁移版本 v${schemaVersion} 标准结构不一致（${summary}），拒绝恢复`
+      );
+      err.code = 'ERR_SQLITE_SCHEMA_MISMATCH';
+      err.details = {
+        schemaVersion,
+        expectedFingerprint: schemaDiff.expectedFingerprint,
+        actualFingerprint: schemaDiff.actualFingerprint,
+        mismatches: schemaDiff.mismatches,
+      };
+      throw err;
+    }
+
     // 3) 项目组织标识与元数据核验
     const orgRow = roDb.get(
       'SELECT id, code, name, org_type, status, metadata_json FROM organizations WHERE id = ?',
@@ -521,6 +919,10 @@ export function verifySqliteBackup(
     const businessWriteCount = Number.isSafeInteger(orgMeta.businessWriteCount) && orgMeta.businessWriteCount >= 0
       ? orgMeta.businessWriteCount
       : 0;
+    const recoveryEpoch = normalizeRecoveryEpoch(orgMeta.recoveryEpoch);
+    const recoveryEpochSeq = Number.isSafeInteger(orgMeta.recoveryEpochSeq) && orgMeta.recoveryEpochSeq >= 0
+      ? orgMeta.recoveryEpochSeq
+      : parseRecoveryEpochSeq(recoveryEpoch);
 
     return {
       ok: true,
@@ -531,6 +933,10 @@ export function verifySqliteBackup(
       integrityCheck: 'ok',
       foreignKeyViolations: 0,
       schemaVersion,
+      latestSchemaVersion: diskMigrations.length,
+      minRequiredSchemaVersion,
+      isHistoricalSchemaVersion: schemaVersion < diskMigrations.length,
+      schemaFingerprint: actualSchema.fingerprint,
       appliedMigrationCount: appliedRows.length,
       orgId: orgRow.id,
       orgCode: orgRow.code,
@@ -547,6 +953,8 @@ export function verifySqliteBackup(
       lastBusinessWriteAt: typeof orgMeta.lastBusinessWriteAt === 'string' ? orgMeta.lastBusinessWriteAt : null,
       lastBusinessWriteAction: typeof orgMeta.lastBusinessWriteAction === 'string' ? orgMeta.lastBusinessWriteAction : null,
       lastBusinessWriteId: typeof orgMeta.lastBusinessWriteId === 'string' ? orgMeta.lastBusinessWriteId : null,
+      recoveryEpoch,
+      recoveryEpochSeq,
       lastRecovery: orgMeta.lastRecovery && typeof orgMeta.lastRecovery === 'object' ? orgMeta.lastRecovery : null,
       seededDemoData: Boolean(orgMeta.seededDemoData),
     };
@@ -847,6 +1255,7 @@ export function runSqliteRestore({
   _fsOps = DEFAULT_FS_OPS,
   _platform = process.platform,
   _beforeStageCopy = null,
+  _beforeManifestWrite = null,
 } = {}) {
   if (lockPath !== undefined) {
     throw new Error('禁止自定义服务锁路径（lockPath），服务锁路径固定由目标数据库路径推导');
@@ -1007,11 +1416,24 @@ export function runSqliteRestore({
       targetDbInfo?.schemaVersion || 0,
       ...applicableManifests.map(m => m.schemaVersion || 0)
     );
-    if (targetEnvSchemaVersion > 0 && verified.schemaVersion < targetEnvSchemaVersion) {
+    const historicalSchemaDowngrade = Boolean(
+      targetEnvSchemaVersion > 0 && verified.schemaVersion < targetEnvSchemaVersion
+    );
+    if (historicalSchemaDowngrade && !syncManifest) {
       throw new Error(
-        `待恢复快照迁移版本（v${verified.schemaVersion}）低于目标环境当前版本（v${targetEnvSchemaVersion}），拒绝降级恢复`
+        `待恢复快照迁移版本（v${verified.schemaVersion}）低于目标环境当前版本（v${targetEnvSchemaVersion}），默认拒绝降级恢复；` +
+          `若该快照为合法历史版本备份（>= v${verified.minRequiredSchemaVersion} 且完整通过对应版本 Schema 校验）并确需回退恢复，请显式传入 --sync-manifest（恢复后服务启动将按迁移序列自动前向升级）`
       );
     }
+    const schemaCompatibility = {
+      backupSchemaVersion: verified.schemaVersion,
+      latestSchemaVersion: verified.latestSchemaVersion,
+      minRequiredSchemaVersion: verified.minRequiredSchemaVersion,
+      targetEnvSchemaVersion,
+      isHistoricalSchemaVersion: verified.isHistoricalSchemaVersion,
+      historicalSchemaDowngradeAuthorized: historicalSchemaDowngrade && Boolean(syncManifest),
+      schemaFingerprint: verified.schemaFingerprint,
+    };
 
     // 5) 在同目录构建临时安装文件并在替换前二次全量校验（防止源快照 TOCTOU 替换或落盘损坏）
     if (typeof _beforeStageCopy === 'function') {
@@ -1087,23 +1509,6 @@ export function runSqliteRestore({
         });
         preRestoreBackupPath = preRes.backupPath;
       }
-
-      // 7) 原子替换主库并清理旧 -wal/-shm，校验安装后文件摘要与待恢复快照 100% 一致
-      removeSidecars(targetPath);
-      renameSync(tmpPath, targetPath);
-      tryChmod(targetPath, 0o600);
-      durableFsyncDirectory(dirname(targetPath), {
-        fsOps: _fsOps,
-        durabilityWarnings,
-        platform: _platform,
-      });
-
-      const installedSha256 = computeSha256(readFileSync(targetPath));
-      if (installedSha256 !== verified.sha256) {
-        throw new Error(
-          `最终安装文件 SHA-256 与待恢复快照不一致（期望 ${verified.sha256}，实际 ${installedSha256}）`
-        );
-      }
     } catch (err) {
       if (existsSync(tmpPath)) {
         try { unlinkSync(tmpPath); } catch { /* ignore */ }
@@ -1112,7 +1517,9 @@ export function runSqliteRestore({
       throw err;
     }
 
-    // 8) 计算恢复前指纹、切流保护状态与恢复记录（恢复绝不得自动解除曾正式切流的 cutoverLocked 保护）
+    // 7) 计算恢复前指纹、切流保护状态、新恢复世代（recoveryEpoch）与恢复记录
+    //    - 正式历史恢复生成独立于 businessWriteCount 的全新 recoveryEpoch，彻底阻断旧世代副本绕过启动校验；
+    //    - 恢复绝不得自动解除曾正式切流的 cutoverLocked 保护。
     const priorWriteCount = Math.max(
       targetDbInfo?.businessWriteCount || 0,
       ...applicableManifests.map(m => m.businessWriteCount || 0)
@@ -1129,9 +1536,36 @@ export function runSqliteRestore({
     const effectiveJsonPath = targetEnvJsonPath || stagedVerified.boundJsonPath || null;
 
     const authPriorManifest = [...applicableManifests]
-      .sort((a, b) => (b.businessWriteCount - a.businessWriteCount) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] || null;
+      .sort((a, b) => (
+        (b.recoveryEpochSeq || 0) - (a.recoveryEpochSeq || 0) ||
+        (b.businessWriteCount - a.businessWriteCount) ||
+        String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
+      ))[0] || null;
+    const priorRecoveryHistory = [
+      ...(authPriorManifest?.recoveryHistory || []),
+      ...applicableManifests.flatMap(m => m.recoveryHistory || []),
+      ...(targetDbInfo?.recoveryHistory || []),
+    ].reduce((acc, rec) => {
+      if (rec && rec.recoveryId && !acc.some(x => x.recoveryId === rec.recoveryId)) acc.push(rec);
+      return acc;
+    }, []);
+
+    const nextEpoch = createNextRecoveryEpoch([
+      targetDbInfo?.recoveryEpochSeq || 0,
+      targetDbInfo?.recoveryEpoch || null,
+      stagedVerified.recoveryEpochSeq || 0,
+      stagedVerified.recoveryEpoch || null,
+      ...applicableManifests.flatMap(m => [m.recoveryEpochSeq || 0, m.recoveryEpoch || null]),
+      ...priorRecoveryHistory.flatMap(r => [r?.recoveryEpochSeq || 0, r?.recoveryEpoch || null]),
+    ]);
+
     const previousFingerprint = {
       storageId: targetEnvStorageId || null,
+      recoveryEpoch: targetDbInfo?.recoveryEpoch || authPriorManifest?.recoveryEpoch || null,
+      recoveryEpochSeq: Math.max(
+        targetDbInfo?.recoveryEpochSeq || 0,
+        ...applicableManifests.map(m => m.recoveryEpochSeq || 0)
+      ),
       businessWriteCount: priorWriteCount,
       cutoverLocked: wasCutoverLocked,
       lastBusinessWriteAt:
@@ -1170,9 +1604,14 @@ export function runSqliteRestore({
       backupSha256: stagedVerified.sha256,
       preRestoreBackupPath,
       syncManifest: Boolean(syncManifest),
+      recoveryEpoch: nextEpoch.recoveryEpoch,
+      recoveryEpochSeq: nextEpoch.recoveryEpochSeq,
       previousFingerprint,
       restoredFingerprint: {
         storageId: effectiveStorageId,
+        recoveryEpoch: nextEpoch.recoveryEpoch,
+        recoveryEpochSeq: nextEpoch.recoveryEpochSeq,
+        backupRecoveryEpoch: stagedVerified.recoveryEpoch || null,
         businessWriteCount: stagedVerified.businessWriteCount,
         lastBusinessWriteAt: stagedVerified.lastBusinessWriteAt,
         lastBusinessWriteAction: stagedVerified.lastBusinessWriteAction,
@@ -1182,34 +1621,29 @@ export function runSqliteRestore({
       cutoverLockedAfter: finalCutoverLocked,
     };
 
-    const priorRecoveryHistory = [
-      ...(authPriorManifest?.recoveryHistory || []),
-      ...(targetDbInfo?.recoveryHistory || []),
-    ].reduce((acc, rec) => {
-      if (rec && rec.recoveryId && !acc.some(x => x.recoveryId === rec.recoveryId)) acc.push(rec);
-      return acc;
-    }, []);
     const nextRecoveryHistory = [...priorRecoveryHistory, recoveryRecord].slice(-20);
 
-    // 9) 以标准 WAL + PRAGMA 打开恢复后的库，复核 integrity_check 与 foreign_key_check，
-    //    并在事务内写入恢复记录、切流锁继承状态与审计日志
-    const reopened = openDatabase({ path: targetPath, busyTimeoutMs, env });
-    let restoredInfo;
+    // 8) 在临时安装文件（tmpPath）内写入新 recoveryEpoch、切流锁继承状态与恢复审计，
+    //    并完成 checkpoint + fsync；此步若失败，原目标库与双清单 100% 未动。
+    let stagedDb = null;
     try {
-      const ic = reopened.all('PRAGMA integrity_check');
+      stagedDb = openDatabase({ path: tmpPath, busyTimeoutMs, env });
+      const ic = stagedDb.all('PRAGMA integrity_check');
       if (ic.length !== 1 || ic[0]?.integrity_check !== 'ok') {
-        throw new Error(`恢复后 SQLite integrity_check 异常: ${JSON.stringify(ic)}`);
+        throw new Error(`临时安装文件 integrity_check 异常: ${JSON.stringify(ic)}`);
       }
-      const fk = reopened.all('PRAGMA foreign_key_check');
+      const fk = stagedDb.all('PRAGMA foreign_key_check');
       if (fk.length > 0) {
-        throw new Error(`恢复后 SQLite 存在 ${fk.length} 条外键违规`);
+        throw new Error(`临时安装文件存在 ${fk.length} 条外键违规`);
       }
 
-      withTransaction(reopened, tx => {
+      withTransaction(stagedDb, tx => {
         const catRepo = createCatalogRepository(tx);
         const auditRepo = createAuditRepository(tx);
         const patch = {
           cutoverLocked: finalCutoverLocked,
+          recoveryEpoch: nextEpoch.recoveryEpoch,
+          recoveryEpochSeq: nextEpoch.recoveryEpochSeq,
           lastRecovery: recoveryRecord,
           recoveryHistory: nextRecoveryHistory,
         };
@@ -1233,15 +1667,60 @@ export function runSqliteRestore({
         );
       });
 
+      stagedDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      stagedDb.close();
+      stagedDb = null;
+
+      removeSidecars(tmpPath);
+      tryChmod(tmpPath, 0o600);
+      durableFsyncFile(tmpPath, {
+        fsOps: _fsOps,
+        durabilityWarnings,
+        platform: _platform,
+      });
+
+      // 9) 原子替换主库并清理旧 -wal/-shm，再以标准 WAL + PRAGMA 复核完整性
+      removeSidecars(targetPath);
+      renameSync(tmpPath, targetPath);
+      tryChmod(targetPath, 0o600);
+      durableFsyncDirectory(dirname(targetPath), {
+        fsOps: _fsOps,
+        durabilityWarnings,
+        platform: _platform,
+      });
+    } catch (err) {
+      if (stagedDb) {
+        try { stagedDb.close(); } catch { /* ignore */ }
+      }
+      if (existsSync(tmpPath)) {
+        try { unlinkSync(tmpPath); } catch { /* ignore */ }
+      }
+      removeSidecars(tmpPath);
+      throw err;
+    }
+
+    const reopened = openDatabase({ path: targetPath, busyTimeoutMs, env });
+    let restoredInfo;
+    try {
+      const ic = reopened.all('PRAGMA integrity_check');
+      if (ic.length !== 1 || ic[0]?.integrity_check !== 'ok') {
+        throw new Error(`恢复后 SQLite integrity_check 异常: ${JSON.stringify(ic)}`);
+      }
+      const fk = reopened.all('PRAGMA foreign_key_check');
+      if (fk.length > 0) {
+        throw new Error(`恢复后 SQLite 存在 ${fk.length} 条外键违规`);
+      }
       restoredInfo = reopened.getInfo();
     } finally {
       reopened.close();
     }
 
     // 10) JSON/SQLite 双清单同步处理：
-    //     - 仅在显式 syncManifest=true 时更新清单；
+    //     - 仅在显式 syncManifest=true 时同步写入新 recoveryEpoch 与切流状态；
     //     - 严禁解除已切流环境的 cutoverLocked（cutoverLocked 只能保持 true，不可降级为 false）；
-    //     - 同目录或跨目录 JSON/SQLite 双清单保持完全一致。
+    //     - 同目录或跨目录 JSON/SQLite 双清单保持完全一致；
+    //     - 若中途清单落盘失败，抛出结构化可识别错误，保留 cutoverLocked 与 preRestoreBackupPath，
+    //       启动阶段立即识别世代分叉并拒绝误启动，重跑带 --sync-manifest 的恢复即可安全收口。
     const manifestTargets = [];
     const seenManifestPaths = new Set();
     const pushManifestTarget = (mPath, existing) => {
@@ -1288,27 +1767,61 @@ export function runSqliteRestore({
           lastBusinessWriteAction: stagedVerified.lastBusinessWriteAction,
           lastBusinessWriteId: stagedVerified.lastBusinessWriteId,
           schemaVersion: stagedVerified.schemaVersion || baseManifest.schemaVersion,
+          recoveryEpoch: nextEpoch.recoveryEpoch,
+          recoveryEpochSeq: nextEpoch.recoveryEpochSeq,
           lastRecovery: recoveryRecord,
           recoveryHistory: nextRecoveryHistory,
           updatedAt: clock.toISOString(),
         };
-        for (const item of manifestTargets) {
-          writeStorageManifest(item.path, nextManifestPayload);
-          syncedManifestPaths.push(item.path);
+        for (let idx = 0; idx < manifestTargets.length; idx++) {
+          const item = manifestTargets[idx];
+          try {
+            if (typeof _beforeManifestWrite === 'function') {
+              _beforeManifestWrite({
+                index: idx,
+                total: manifestTargets.length,
+                manifestPath: item.path,
+                syncedManifestPaths: [...syncedManifestPaths],
+                recoveryEpoch: nextEpoch.recoveryEpoch,
+              });
+            }
+            writeStorageManifest(item.path, nextManifestPayload);
+            syncedManifestPaths.push(item.path);
+          } catch (manifestErr) {
+            const remainingManifestPaths = manifestTargets.slice(idx).map(x => x.path);
+            const wrapped = new Error(
+              `SQLite 库已替换为新世代（recoveryEpoch=${nextEpoch.recoveryEpoch}），但同步切流状态清单 ${item.path} 失败：${manifestErr?.message || manifestErr}。` +
+                '当前处于可识别的安全阻塞态（服务将因世代分叉拒绝启动，JSON 写入仍保持禁止）；请在排查磁盘/权限后重新执行带 --sync-manifest 的恢复（或恢复 preRestoreBackupPath）完成收口。',
+              { cause: manifestErr }
+            );
+            wrapped.code = 'ERR_RECOVERY_MANIFEST_SYNC_FAILED';
+            wrapped.details = {
+              targetPath,
+              preRestoreBackupPath,
+              recoveryEpoch: nextEpoch.recoveryEpoch,
+              recoveryEpochSeq: nextEpoch.recoveryEpochSeq,
+              cutoverLocked: finalCutoverLocked,
+              syncedManifestPaths: [...syncedManifestPaths],
+              failedManifestPath: item.path,
+              remainingManifestPaths,
+            };
+            throw wrapped;
+          }
         }
         manifestSynced = syncedManifestPaths.length > 0;
       } else {
-        const ahead = manifestTargets.find(
+        const diverged = manifestTargets.find(
           item =>
             item.existing && (
+              item.existing.recoveryEpoch !== nextEpoch.recoveryEpoch ||
               item.existing.businessWriteCount > stagedVerified.businessWriteCount ||
               (item.existing.lastBusinessWriteId && item.existing.lastBusinessWriteId !== stagedVerified.lastBusinessWriteId)
             )
         );
-        if (ahead) {
+        if (diverged) {
           manifestWarning =
-            `持久化切流状态清单（${ahead.path}）记录的 businessWriteCount=${ahead.existing.businessWriteCount} 领先于已恢复快照（${stagedVerified.businessWriteCount}）；` +
-            '未传 --sync-manifest，批次 C 启动防回退闸门仍保持开启；如确认要以该历史时间点恢复对外服务，请显式传入 --sync-manifest（注：历史恢复仍不会解除切流保护，JSON 写入继续禁止）。';
+            `持久化切流状态清单（${diverged.path}）仍停留在旧世代/状态（recoveryEpoch=${diverged.existing.recoveryEpoch || '<none>'}, businessWriteCount=${diverged.existing.businessWriteCount}），而恢复后 SQLite 已进入新世代（recoveryEpoch=${nextEpoch.recoveryEpoch}, businessWriteCount=${stagedVerified.businessWriteCount}）；` +
+            '未传 --sync-manifest，启动防回退与世代校验闸门仍保持开启；如确认要以该历史时间点恢复对外服务，请显式传入 --sync-manifest（注：历史恢复仍不会解除切流保护，JSON 写入继续禁止）。';
         }
       }
     }
@@ -1320,7 +1833,11 @@ export function runSqliteRestore({
       sizeBytes: statSync(targetPath).size,
       sha256: stagedVerified.sha256,
       schemaVersion: stagedVerified.schemaVersion,
+      schemaFingerprint: stagedVerified.schemaFingerprint,
+      schemaCompatibility,
       storageId: effectiveStorageId,
+      recoveryEpoch: nextEpoch.recoveryEpoch,
+      recoveryEpochSeq: nextEpoch.recoveryEpochSeq,
       businessWriteCount: stagedVerified.businessWriteCount,
       cutoverLocked: finalCutoverLocked,
       journalMode: restoredInfo.pragmas.journalMode,

@@ -9,6 +9,7 @@ import { openReadOnlyDatabase } from './connection.mjs';
 import {
   compareJsonAndSqlite,
   extractDomainDetails,
+  normalizeReservationExpiresAt,
   summarizeDomainState,
 } from './dual-read.mjs';
 import { exportSqliteStateProjection } from './store-service.mjs';
@@ -1326,8 +1327,8 @@ export function reconcileJsonAndSqlite(
     for (const r of allSqlActiveResvs) {
       const balKey = `${r.store_id}|${r.ingredient_id}`;
       sqlAllActiveSumByKey.set(balKey, (sqlAllActiveSumByKey.get(balKey) || 0) + Number(r.qty));
-      const expMs = typeof r.expires_at === 'string' ? Date.parse(r.expires_at) : NaN;
-      const isEffective = Number.isFinite(expMs) && expMs > clockMs;
+      const normExp = normalizeReservationExpiresAt(r.expires_at);
+      const isEffective = Boolean(normExp && normExp.ms > clockMs);
       if (!Number.isSafeInteger(r.qty) || r.qty <= 0) {
         reservationViolations.push({ kind: 'invalid_reservation_qty', ...r });
         pushCheckDiff('inventoryThreeWay', `inventory_reservations.${r.id}`, '>0', r.qty, `SQLite 预占记录数量非法: ${r.qty}`);
@@ -1349,7 +1350,7 @@ export function reconcileJsonAndSqlite(
           `inventory_reservations.${r.id}.expires_at`,
           `>${clockIso}`,
           r.expires_at,
-          `SQLite 存在已超时但仍为 active 的预占记录(${r.store_id}/${r.order_id}/${r.ingredient_id}, qty=${r.qty})`
+          `SQLite 存在已超时或到期时间非法的 active 预占记录(${r.store_id}/${r.order_id}/${r.ingredient_id}, qty=${r.qty})`
         );
       } else {
         sqlEffectiveActiveSumByKey.set(balKey, (sqlEffectiveActiveSumByKey.get(balKey) || 0) + Number(r.qty));
@@ -1357,8 +1358,19 @@ export function reconcileJsonAndSqlite(
         if (sqlDocResvByKey.has(docKey)) {
           reservationViolations.push({ kind: 'duplicate_active_reservation', ...r });
           pushCheckDiff('inventoryThreeWay', `inventory_reservations.${docKey}`, 1, 'duplicate', `SQLite 同单据同原料存在重复有效预占: ${docKey}`);
+          const prev = sqlDocResvByKey.get(docKey);
+          sqlDocResvByKey.set(docKey, {
+            ...prev,
+            qty: prev.qty + Number(r.qty),
+          });
+        } else {
+          sqlDocResvByKey.set(docKey, {
+            qty: Number(r.qty),
+            expiresAtMs: normExp.ms,
+            expiresAtIso: normExp.iso,
+            rawExpiresAt: r.expires_at,
+          });
         }
-        sqlDocResvByKey.set(docKey, (sqlDocResvByKey.get(docKey) || 0) + Number(r.qty));
       }
     }
 
@@ -1393,7 +1405,8 @@ export function reconcileJsonAndSqlite(
         if (Number.isSafeInteger(qty)) jsonOnHandByKey.set(`${storeId}|${supId}`, qty);
       }
       for (const [orderId, hold] of Object.entries(inv.holds || {})) {
-        if (!hold || !Number.isFinite(hold.expiresAt) || hold.expiresAt <= clockMs) continue;
+        const normExp = hold ? normalizeReservationExpiresAt(hold.expiresAt) : null;
+        if (!hold || !normExp || normExp.ms <= clockMs) continue;
         const linkedOrder = jsonOrdersById.get(orderId);
         if (!linkedOrder || linkedOrder.storeId !== storeId) {
           reservationViolations.push({ kind: 'json_hold_order_mismatch', storeId, orderId, orderStoreId: linkedOrder?.storeId ?? null });
@@ -1408,13 +1421,23 @@ export function reconcileJsonAndSqlite(
         if (Number.isSafeInteger(hold.grams) && hold.grams > 0) {
           const bk = `${storeId}|rice-pho`;
           jsonHeldByKey.set(bk, (jsonHeldByKey.get(bk) || 0) + hold.grams);
-          jsonDocHoldByKey.set(`${storeId}|${orderId}|rice-pho`, hold.grams);
+          jsonDocHoldByKey.set(`${storeId}|${orderId}|rice-pho`, {
+            qty: hold.grams,
+            expiresAtMs: normExp.ms,
+            expiresAtIso: normExp.iso,
+            rawExpiresAt: hold.expiresAt,
+          });
         }
         for (const [ingId, qty] of Object.entries(hold.ingredients || {})) {
           if (Number.isSafeInteger(qty) && qty > 0) {
             const bk = `${storeId}|${ingId}`;
             jsonHeldByKey.set(bk, (jsonHeldByKey.get(bk) || 0) + qty);
-            jsonDocHoldByKey.set(`${storeId}|${orderId}|${ingId}`, qty);
+            jsonDocHoldByKey.set(`${storeId}|${orderId}|${ingId}`, {
+              qty,
+              expiresAtMs: normExp.ms,
+              expiresAtIso: normExp.iso,
+              rawExpiresAt: hold.expiresAt,
+            });
           }
         }
       }
@@ -1480,14 +1503,25 @@ export function reconcileJsonAndSqlite(
       }
     }
 
-    // Compare document-level (storeId, orderId, ingredientId) active reservations 1-to-1
+    // Compare document-level (storeId, orderId, ingredientId) active reservations 1-to-1 (qty AND normalized expiresAt)
     const allDocHoldKeys = new Set([...jsonDocHoldByKey.keys(), ...sqlDocResvByKey.keys()]);
     for (const docKey of [...allDocHoldKeys].sort()) {
-      const jsonQty = jsonDocHoldByKey.get(docKey) ?? 0;
-      const sqlQty = sqlDocResvByKey.get(docKey) ?? 0;
+      const jsonEntry = jsonDocHoldByKey.get(docKey) || null;
+      const sqlEntry = sqlDocResvByKey.get(docKey) || null;
+      const jsonQty = jsonEntry?.qty ?? 0;
+      const sqlQty = sqlEntry?.qty ?? 0;
+      const [storeId, orderId, ingredientId] = docKey.split('|');
       if (jsonQty !== sqlQty) {
-        const [storeId, orderId, ingredientId] = docKey.split('|');
-        const detail = { kind: 'order_reservation_qty_mismatch', storeId, orderId, ingredientId, jsonQty, sqlQty };
+        const detail = {
+          kind: 'order_reservation_qty_mismatch',
+          storeId,
+          orderId,
+          ingredientId,
+          jsonQty,
+          sqlQty,
+          jsonExpiresAt: jsonEntry?.expiresAtIso ?? null,
+          sqlExpiresAt: sqlEntry?.expiresAtIso ?? null,
+        };
         reservationViolations.push(detail);
         pushCheckDiff(
           'inventoryThreeWay',
@@ -1495,6 +1529,27 @@ export function reconcileJsonAndSqlite(
           jsonQty,
           sqlQty,
           `单据级库存预占不一致（门店=${storeId}, 订单=${orderId}, 原料=${ingredientId}）：JSON=${jsonQty}，SQLite=${sqlQty}`
+        );
+      } else if (jsonEntry && sqlEntry && jsonEntry.expiresAtMs !== sqlEntry.expiresAtMs) {
+        const detail = {
+          kind: 'order_reservation_expires_at_mismatch',
+          storeId,
+          orderId,
+          ingredientId,
+          qty: jsonQty,
+          jsonExpiresAt: jsonEntry.expiresAtIso,
+          sqlExpiresAt: sqlEntry.expiresAtIso,
+          jsonExpiresAtMs: jsonEntry.expiresAtMs,
+          sqlExpiresAtMs: sqlEntry.expiresAtMs,
+          sqlRawExpiresAt: sqlEntry.rawExpiresAt,
+        };
+        reservationViolations.push(detail);
+        pushCheckDiff(
+          'inventoryThreeWay',
+          `inventory_reservations.${storeId}.${orderId}.${ingredientId}.expiresAt`,
+          jsonEntry.expiresAtIso,
+          sqlEntry.expiresAtIso,
+          `单据级库存预占到期时间不一致（门店=${storeId}, 订单=${orderId}, 原料=${ingredientId}）：JSON=${jsonEntry.expiresAtIso}，SQLite=${sqlEntry.expiresAtIso}`
         );
       }
     }
