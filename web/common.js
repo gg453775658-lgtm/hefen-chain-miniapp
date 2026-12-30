@@ -17,6 +17,7 @@
 
   const cn = {
     expired: '已超时',
+    cancelled: '已取消',
     pending_payment: '待付款',
     paid: '已付款',
     preparing: '制作中',
@@ -101,27 +102,156 @@
   };
   const supplyState = s => E(supplyLabels[s] || s || '—');
 
+  function resultUnknown() {
+    return Object.assign(Error('请求结果未确认，请核对原操作状态。'), { code: 'RESULT_UNKNOWN' });
+  }
+
   function createApi(getToken) {
-    return async function api(url, body) {
+    return async function api(url, body, validateResult = null) {
       const headers = {};
       if (body !== undefined && body !== null) headers['Content-Type'] = 'application/json';
       const token = typeof getToken === 'function' ? getToken() : null;
       if (token) headers.Authorization = 'Bearer ' + token;
-      const res = await fetch('/api' + url, {
-        headers,
-        method: body !== undefined && body !== null ? 'POST' : 'GET',
-        body: body !== undefined && body !== null ? JSON.stringify(body) : undefined
-      });
-      let result = {};
-      try { result = await res.json(); } catch {}
-      if (!res.ok) {
-        const error = Error(result.error || '请求失败');
-        error.code = result.code;
-        error.status = res.status;
-        throw error;
+      // The strict DTO callers have a deadline covering the response body.
+      // Keep the existing timing of legacy portal actions until their
+      // dedicated intent-recovery package; fetch interruption is still unknown.
+      const controller = validateResult && typeof root.AbortController === 'function' ? new root.AbortController() : null;
+      const timer = controller && typeof root.setTimeout === 'function'
+        ? root.setTimeout(() => controller.abort(), 15000) : null;
+      try {
+        let res;
+        try {
+          res = await fetch('/api' + url, {
+            headers,
+            method: body !== undefined && body !== null ? 'POST' : 'GET',
+            body: body !== undefined && body !== null ? JSON.stringify(body) : undefined,
+            ...(controller ? { signal: controller.signal } : {})
+          });
+        } catch { throw resultUnknown(); }
+        let result;
+        try { result = await res.json(); } catch {
+          if (res.ok) throw resultUnknown();
+        }
+        if (!res.ok) {
+          const error = Error(result?.error || '请求失败');
+          error.code = result?.code;
+          error.status = res.status;
+          throw error;
+        }
+        // A syntactically valid but empty/array/primitive response is not a
+        // successful business acknowledgement. Callers may require a stricter DTO.
+        if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.keys(result).length) {
+          throw resultUnknown();
+        }
+        if (validateResult) {
+          let valid = false;
+          try { valid = validateResult(result) === true; } catch {}
+          if (!valid) throw resultUnknown();
+        }
+        return result;
+      } finally {
+        if (timer !== null && typeof root.clearTimeout === 'function') root.clearTimeout(timer);
       }
-      return result;
     };
+  }
+
+  function intentStorageError(message = '本机待核对记录无法可靠保存或读取，本次操作已暂停。') {
+    return Object.assign(Error(message), { code: 'INTENT_STORAGE_UNAVAILABLE' });
+  }
+  const validIntentId = x => typeof x === 'string' && /^[\w-]{8,90}$/.test(x);
+
+  // No safeStorage/memory fallback: missing durable storage must stop a write.
+  function durableLocalRead(key) {
+    try {
+      const storage = root.localStorage;
+      if (!storage || typeof storage.getItem !== 'function') throw intentStorageError();
+      return storage.getItem(key);
+    } catch { throw intentStorageError(); }
+  }
+  // Missing-identity recovery requires complete real Storage enumeration.
+  function durableLocalKeys() {
+    try {
+      const storage = root.localStorage;
+      const count = storage?.length;
+      if (!Number.isSafeInteger(count) || count < 0 || typeof storage.key !== 'function') throw intentStorageError();
+      const keys = [], seen = new Set();
+      for (let i=0; i<count; i++) {
+        const k=storage.key(i);
+        if (typeof k!=='string' || seen.has(k)) throw intentStorageError();
+        seen.add(k); keys.push(k);
+      }
+      if (storage.length!==count) throw intentStorageError();
+      return keys;
+    } catch { throw intentStorageError(); }
+  }
+
+  function durableLocalWrite(key, value) {
+    try {
+      const storage = root.localStorage;
+      storage.setItem(key, value);
+      if (storage.getItem(key) !== value) throw intentStorageError();
+    } catch { throw intentStorageError(); }
+  }
+
+  // One independent durable key per operation, with a context index. Browser
+  // enumeration also recovers concurrent keys not yet present in the index.
+  // A partially written index or malformed record fails closed rather than
+  // silently forgetting an unresolved operation.
+  function durableIntentJournal(contextKey) {
+    const indexKey = contextKey + ':index';
+    const prefix = contextKey + ':record:';
+    function indexed() {
+      const raw = durableLocalRead(indexKey);
+      if (raw === null) return [];
+      try {
+        const ids = JSON.parse(raw);
+        if (!Array.isArray(ids) || !ids.every(validIntentId) || new Set(ids).size !== ids.length) throw intentStorageError();
+        return ids;
+      } catch { throw intentStorageError(); }
+    }
+    function ids() {
+      const result = new Set(indexed());
+      try {
+        const storage = root.localStorage;
+        if (typeof storage.key === 'function' && Number.isSafeInteger(storage.length)) {
+          for (let i = 0; i < storage.length; i++) {
+            const k = storage.key(i);
+            if (typeof k === 'string' && k.startsWith(prefix)) {
+              const id = k.slice(prefix.length);
+              if (!validIntentId(id)) throw intentStorageError();
+              result.add(id);
+            }
+          }
+        }
+      } catch { throw intentStorageError(); }
+      return [...result];
+    }
+    function read() {
+      return ids().map(id => {
+        try {
+          const rec = JSON.parse(durableLocalRead(prefix + id));
+          if (!rec || rec.id !== id || rec.v !== 1) throw intentStorageError();
+          return rec;
+        } catch { throw intentStorageError(); }
+      });
+    }
+    function save(record, previous = null) {
+      if (!validIntentId(record?.id) || record.v !== 1 || (previous && previous.id !== record.id)) throw intentStorageError();
+      const key = prefix + record.id;
+      const raw = durableLocalRead(key);
+      if (raw !== (previous ? JSON.stringify(previous) : null)) {
+        throw Object.assign(Error('待核对记录已变化，请重新查证。'), { code: 'INTENT_STATE_CHANGED' });
+      }
+      if (!previous) {
+        const index = indexed();
+        if (!index.includes(record.id)) {
+          durableLocalWrite(indexKey, JSON.stringify([...index, record.id]));
+        }
+      }
+      durableLocalWrite(key, JSON.stringify(record));
+      return record;
+    }
+    return { read, save };
   }
 
   // UI capability checks are driven only by the server's current /auth/me.
@@ -251,19 +381,19 @@
       + '</svg>';
   }
 
-  function menuGrid(catalog) {
+  function menuGrid(catalog, { intentLocked = false } = {}) {
     const storeClosed = catalog?.isOpen === false;
     return '<div id="menu" class="section-head"><h2>今日现切河粉菜单</h2><span class="soft">全称展示 · 规格与配菜实时计价（人民币 RMB）</span></div>'
       + '<div class="grid">'
       + catalog.products.map(p => {
         const manualSoldOut = Boolean(p.manualSoldOut);
         const soldOut = manualSoldOut || p.available === false || p.sizes.every(s => s.available === false);
-        const disabled = soldOut || storeClosed;
+        const disabled = soldOut || storeClosed || intentLocked;
         const defaultSize = p.sizes.find(s => s.available !== false) || p.sizes[0];
         const initPrice = p.priceFen + (defaultSize ? defaultSize.priceFen : 0);
         const btnLabel = manualSoldOut
           ? '已售罄（门店下架）'
-          : (soldOut ? '本店售罄' : (storeClosed ? '门店已打烊' : '加入购物袋 · ' + fmt(initPrice)));
+          : (soldOut ? '本店售罄' : (storeClosed ? '门店已打烊' : (intentLocked ? '请先核对原请求' : '加入购物袋 · ' + fmt(initPrice))));
         return '<form class="card product-card add' + (soldOut ? ' is-sold-out' : '') + '" data-id="' + O(p, 'id') + '">'
           + '<div class="product-top">'
           + '<div>'
@@ -509,7 +639,7 @@
         + (role && can('orders:refund') && ['paid', 'preparing', 'ready', 'completed'].includes(o.status)
           ? '<button type="button" class="danger" data-refund="' + O(o, 'id') + '">模拟退款</button>'
           : '')
-        + (!role && o.status === 'pending_payment'
+        + (!role && can('orders:pay_own', o) && o.status === 'pending_payment'
           ? '<button type="button" class="primary" data-pay="' + O(o, 'id') + '">继续模拟付款</button>'
           : '')
         + '</div>'
@@ -838,7 +968,8 @@
   root.HF = {
     fmt, E, O, rowsOf, uuid, cDate, cnTime, state, eventState, supplyState,
     approvalState, discrepancyType, discrepancyState,
-    createApi, diagnoseAuthError, hasPermission, portalIdentity, scopedPortalApi, supplyActionAllowed,
+    createApi, resultUnknown, intentStorageError, validIntentId, durableLocalRead, durableLocalKeys, durableLocalWrite, durableIntentJournal,
+    diagnoseAuthError, hasPermission, portalIdentity, scopedPortalApi, supplyActionAllowed,
     safeStorage, section, blank, heroArt, dishArt,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,
     diningLabel, orderCards, formatStockQty, inventoryView, supplyOrders
