@@ -253,6 +253,15 @@
       || !validOrder(order,scope) || order.storeId!==scope.owner.storeId || order.demoAnonymous!==true) return null;
     return order;
   }
+  const pendingConflictNotice = '部分历史待付单的编号或演示归属尚未确认，仅供只读核对。';
+  function hasUnconfirmedPending(list, scope) {
+    return list.some(o => o.storeId===scope.owner.storeId && o.status==='pending_payment'
+      && uniqueDemoOrder(list,o.id,o.requestId,scope)!==o);
+  }
+  function requireConfirmedPending(list, scope) {
+    scope.check();
+    if (hasUnconfirmedPending(list,scope)) throw Error(pendingConflictNotice);
+  }
   function findProof(record, list, scope) {
     const byRequest=list.filter(o=>o.requestId===record.payload.requestId);
     const byId=record.orderId?list.filter(o=>o.id===record.orderId):[];
@@ -370,16 +379,18 @@
     scope.check();
     catalog = cat;
     orders = list.filter(o=>o.storeId === scope.owner.storeId);
-    if (orders.some(o=>o.status==='pending_payment' && uniqueDemoOrder(list,o.id,o.requestId,scope)!==o)) {
-      notice=notice || '部分历史待付单的编号或演示归属尚未确认，仅供只读核对。';
-    }
+    const pendingConflict = readable && hasUnconfirmedPending(list,scope);
+    if (pendingConflict) notice=notice || pendingConflictNotice;
     pending = entries;
-    editable = storageOK && readable && !pending.length;
+    const writable = storageOK && readable && !pendingConflict;
+    editable = writable && !pending.length;
     const stockKg = (Number(catalog.stockGrams || 0) / 1000).toFixed(2);
     const storeClosed = catalog.isOpen === false;
-    const sidebar = pending.length ? intentPanel(pending, storageOK && readable)
+    const sidebar = pending.length ? intentPanel(pending, writable)
       : editable ? cartSection(cart, { inSidebar: true, submitLabel: '提交订单并模拟付款', diningType, tableNo, storeClosed, catalog })
-        : '<aside class="card bag-sticky"><h2>购物袋</h2><p class="notice">当前只能浏览；请先确认本机记录与演示点单权限。</p><button type="button" class="ghost" id="refresh-intent">重新核对</button></aside>';
+        : '<aside class="card bag-sticky"><h2>购物袋</h2><p class="notice">当前只能浏览；请先确认本机记录与演示点单权限。</p>'
+          + cart.map(x=>'<p class="soft">'+E(x.name)+' · '+E(x.spec)+' × '+E(x.qty)+'</p>').join('')
+          + '<button type="button" class="ghost" id="refresh-intent">重新核对</button></aside>';
     screen.innerHTML = hero(catalog.banner)
       + '<div class="card store-bar">'
       + '<div class="store-bar-left">'
@@ -482,9 +493,13 @@
     }
     return rec;
   }
-  async function payOriginal(scope, record) {
+  async function payOriginal(scope, record, list) {
     requireCurrentRecord(scope,record);
+    requireConfirmedPending(list,scope);
     if (!record.orderId) throw resultUnknown();
+    const proof = findProof(record,list,scope);
+    if (proof.kind!=='found') throw resultUnknown();
+    if (TERMINAL.has(proof.order.status)) return finish(scope,record,proof.order);
     // The attempt nonce only fences late local callbacks. The original order
     // ID and the server's payment idempotency remain the business identity.
     record=saveRecord(scope,{...record,phase:'pay_pending',attemptId:uuid()},record);
@@ -494,8 +509,9 @@
     if (!TERMINAL.has(o.status)) throw resultUnknown();
     return finish(scope,record,o);
   }
-  async function createOriginal(scope, record, first) {
+  async function createOriginal(scope, record, first, list) {
     requireCurrentRecord(scope,record);
+    requireConfirmedPending(list,scope);
     // A later explicit same-request retry in another window must not let the
     // older response release or overwrite this local intent.
     record=saveRecord(scope,{...record,attemptId:uuid()},record);
@@ -518,7 +534,13 @@
     // Before any follow-on POST, durably remember the authoritative original
     // order ID. Failed persistence leaves this attempt frozen for GET recovery.
     record=saveRecord(scope,{...record,orderId:o.id,phase:'order_known'},record);
-    if (first && o.status==='pending_payment') return payOriginal(scope,record);
+    if (first && o.status==='pending_payment') {
+      // Even a valid creation reply is not a fresh read of all currently
+      // pending orders. Persist the ID, then confirm scope and the complete
+      // authorized list before the original explicit click may continue.
+      const fresh = await fetchOrders(scope);
+      return payOriginal(scope,record,fresh);
+    }
     return '已查到原订单 ' + o.number + '，请核对后手动继续模拟付款。';
   }
 
@@ -539,25 +561,27 @@
     });
     if (d.retryIntent) return run(scope=>withIntentLock(scope,async()=>{
       const list=await fetchOrders(scope);
+      requireConfirmedPending(list,scope);
       const {remaining,notice}=reconcile(scope,list);
       if (remaining.length!==1 || remaining[0].record.id!==d.retryIntent
         || remaining[0].proof.kind!=='absent' || !remaining[0].proof.retry) return notice || '原请求状态已变化，请核对。';
-      return createOriginal(scope,remaining[0].record,false);
+      return createOriginal(scope,remaining[0].record,false,list);
     }));
     if (d.pay) return run(scope=>withIntentLock(scope,async()=>{
       const list=await fetchOrders(scope);
+      requireConfirmedPending(list,scope);
       const {remaining,notice}=reconcile(scope,list);
       if (remaining.length) {
         if (remaining.length!==1 || remaining[0].proof.kind!=='found' || remaining[0].proof.order.id!==d.pay) {
           return notice || '请先查证原订单，不自动付款。';
         }
-        return payOriginal(scope,remaining[0].record);
+        return payOriginal(scope,remaining[0].record,list);
       }
       const order=uniqueDemoOrder(list,d.pay,null,scope);
       if (!order || order.status!=='pending_payment') return notice || '原订单编号、演示归属或待付状态未确认，暂不模拟付款。';
       const payload=canonicalOrder(order);
       if (!payload) throw resultUnknown();
-      return payOriginal(scope,startRecord(scope,payload,'pay',order.id));
+      return payOriginal(scope,startRecord(scope,payload,'pay',order.id),list);
     }));
   });
 
@@ -593,6 +617,11 @@
     if (f.matches('.add')) return run(scope=>{requireEditable(scope);return addCartItem(cart,catalog,f,fd);});
     if (f.id === 'checkout') return run(scope=>withIntentLock(scope,async()=>{
       requireEditable(scope);
+      // A rendered enabled button is not proof of the current server state.
+      // Re-read inside the intent lock before even allocating a request ID.
+      const list=await fetchOrders(scope);
+      requireConfirmedPending(list,scope);
+      requireEditable(scope);
       if (catalog?.isOpen === false) throw Error('当前门店已打烊，暂不接单。');
       const chosenDiningType = String(fd.get('diningType') || diningType || 'pickup');
       const chosenTableNo = chosenDiningType === 'dine_in' ? String(fd.get('tableNo') ?? tableNo ?? '').trim() : null;
@@ -604,7 +633,7 @@
       if (!payload) throw Error('购物袋或备注不合法，请重新核对。');
       const record=startRecord(scope,payload,'checkout');
       cartIntentId=record.id;
-      return createOriginal(scope,record,true);
+      return createOriginal(scope,record,true,list);
     }));
   });
 

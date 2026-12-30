@@ -687,3 +687,240 @@ test('04A-R2 存在明确合法的不同hfClient时仍各自隔离，旧未知jo
   assert.ok(active(local).some(r=>r.id===old.id&&r.owner.clientId===oldClient));
 });
 
+
+async function exampleHistorical(f,local,requestId,storeId='longxu'){
+  const res=await f.http('/api/orders',{storeId,clientId:local.getItem('hfClient'),requestId,
+    channel:'mini',items:[{productId:'beef-pho',sizeId:'regular',toppingIds:[],qty:1}]});
+  assert.equal(res.status,200);
+  return res.data;
+}
+function assertReadOnlyBusiness(env){
+  const html=env.screen.innerHTML;
+  const addButtons=html.match(/<button[^>]*data-add-btn[^>]*>/g)||[];
+  assert.ok(addButtons.length>0,'保留公开菜单');
+  assert.ok(addButtons.every(b=>/\bdisabled\b/.test(b)),'所有加购控件均禁用');
+  assert.doesNotMatch(html,/id="checkout"|data-pay="|data-retry-intent=|data-minus=|data-plus=/);
+  assert.match(html,/id="refresh-intent"/);
+}
+const orderGET=call=>call.method==='GET'&&call.path.startsWith('/api/orders?');
+
+for(const backend of ['json','sqlite']){
+  test('04A-R3 '+backend+' 当前店历史待付不明冻结所有业务：旧结账画面重新读、保篮、不新意图，恢复只下单一次',async t=>{
+    const f=await fixture(t,{backend}),local=storage();
+    const {target,other}=await twoHistorical(f,local);
+    const valid=await exampleHistorical(f,local,'example-r3-valid-pending');
+    let conflict='';
+    const a=await portal(f.origin,local,{after:async(call,res)=>{
+      if(conflict&&orderGET(call)){
+        const altered=alterAuthorizedList(await res.json(),target.id,other.id,conflict);
+        return new Response(JSON.stringify(altered),{status:200});
+      }
+      return res;
+    }});
+    // Both real history buttons are available before the changed server view.
+    payButton(a,valid.id);payButton(a,target.id);
+    await a.add('tomato-pho','regular',['greens']);
+    assert.ok(checkoutPresent(a));
+    const saved=localSnapshot(local);
+    const initialStock=(await f.http('/api/catalog?storeId=longxu')).data.stockGrams;
+    const expectedItems=[{productId:'tomato-pho',sizeId:'regular',toppingIds:['greens'],qty:1}];
+    // The already rendered checkout handler still gets an actual submit
+    // event, but a current GET finds a newly unconfirmed pending row.
+    conflict='duplicate-request';
+    const beforeSubmit=a.calls.length;
+    await a.checkout();
+    assert.ok(a.calls.slice(beforeSubmit).some(orderGET),'结账入口先发新鲜GET');
+    assert.equal(createPosts(a).length,0);assert.equal(payPosts(a).length,0);
+    assert.deepEqual(localSnapshot(local),saved,'未创建任何新意图/尝试编号');
+    assertReadOnlyBusiness(a);
+    assert.match(a.screen.innerHTML,/仅供只读核对/);
+    assert.match(a.screen.innerHTML,/购物袋[\s\S]*× 1/);
+    // A different, otherwise valid paid action must also be unavailable
+    // while this store has an unresolved historical pending order.
+    await a.pay(valid.id);
+    assert.equal(payPosts(a).length,0);assert.deepEqual(localSnapshot(local),saved);
+    for(const mode of ['unmarked','duplicate-id']){
+      conflict=mode;
+      const b=await portal(f.origin,local,{after:async(call,res)=>orderGET(call)
+        ?new Response(JSON.stringify(alterAuthorizedList(await res.json(),target.id,other.id,mode)),{status:200}):res});
+      assertReadOnlyBusiness(b);assert.match(b.screen.innerHTML,/仅供只读核对/);
+      await b.add();await b.checkout();await b.pay(valid.id);
+      assert.equal(b.calls.filter(c=>c.method==='POST').length,0);
+      assert.deepEqual(localSnapshot(local),saved);
+    }
+    assert.equal((await f.orders(local)).length,3);
+    assert.equal((await f.sales(valid.id)).length,0);
+    assert.equal((await f.sales(target.id)).length,0);
+    assert.equal((await f.http('/api/catalog?storeId=longxu')).data.stockGrams,initialStock);
+    conflict='';await a.check();
+    assert.ok(checkoutPresent(a));payButton(a,valid.id);
+    await a.checkout();
+    assert.equal(createPosts(a).length,1);assert.deepEqual(createPosts(a)[0].body.items,expectedItems);
+    assert.equal(payPosts(a).length,1);assert.equal(active(local).length,0);
+    const rows=await f.orders(local), created=rows.find(r=>r.requestId===createPosts(a)[0].body.requestId);
+    assert.equal(rows.length,4);assert.equal(created.status,'paid');assert.equal((await f.sales(created.id)).length,1);
+    assert.equal((await f.http('/api/catalog?storeId=longxu')).data.stockGrams,initialStock-200);
+  });
+}
+
+test('04A-R3 原本机重试/待付按钮同样重核本店其他未确证待付，未解不得发送；恢复沿用原意图',async t=>{
+  const f=await fixture(t),local=storage();let dropped=false,conflict=false;
+  const a=await portal(f.origin,local,{before:call=>{
+    if(!dropped&&call.method==='POST'&&call.path==='/api/orders'){dropped=true;return lost();}
+  }});
+  await a.add();await a.checkout();
+  const record=active(local)[0];assert.equal(record.phase,'create_pending');
+  assert.equal((await f.orders(local)).length,0);
+  const other=await exampleHistorical(f,local,'example-r3-ambiguous-pending');
+  const b=await portal(f.origin,local,{after:async(call,res)=>{
+    if(conflict&&orderGET(call)){
+      const data=await res.json();
+      delete data.orders.find(o=>o.id===other.id).demoAnonymous;
+      return new Response(JSON.stringify(data),{status:200});
+    }return res;
+  }});
+  assert.match(b.screen.innerHTML,new RegExp('data-retry-intent="'+record.id+'"'));
+  const old=localSnapshot(local);
+  conflict=true;await b.retry(record.id);
+  assert.equal(b.calls.filter(c=>c.method==='POST').length,0);
+  assert.deepEqual(localSnapshot(local),old);
+  assertReadOnlyBusiness(b);assert.match(b.screen.innerHTML,/购物袋 · 待核对/);
+  conflict=false;await b.check();await b.retry(record.id);
+  assert.equal(createPosts(b).length,1);assert.deepEqual(createPosts(b)[0].body,record.payload);
+  assert.equal(payPosts(b).length,0);
+  const known=active(local)[0], row=(await f.orders(local)).find(o=>o.id===known.orderId);
+  assert.equal(known.phase,'order_known');payButton(b,row.id);
+  const unchanged=localSnapshot(local);
+  conflict=true;await b.pay(row.id);
+  assert.equal(payPosts(b).length,0);assert.deepEqual(localSnapshot(local),unchanged);
+  assertReadOnlyBusiness(b);assert.equal((await f.sales(row.id)).length,0);
+  conflict=false;await b.check();payButton(b,row.id);await b.pay(row.id);
+  assert.equal(payPosts(b).length,1);assert.equal((await f.sales(row.id)).length,1);
+  assert.equal((await f.orders(local)).length,2);assert.equal(active(local).length,0);
+});
+
+for(const backend of ['json','sqlite']){
+  test('04A-R3 '+backend+' 首次创建合法回包后先耐久原ID再新GET：待付歧义/失读均停止自动模拟付款',async t=>{
+    const f=await fixture(t,{backend});
+    for(const mode of ['conflict','network','payload']){
+      const local=storage();let created=null,verifiedGET=false,blocked=false;
+      const a=await portal(f.origin,local,{after:async(call,res)=>{
+        if(call.method==='POST'&&call.path==='/api/orders'){
+          assert.equal(res.status,200);created=await res.clone().json();blocked=true;
+        }else if(blocked&&orderGET(call)){
+          const known=active(local)[0];
+          assert.equal(known.phase,'order_known');assert.equal(known.orderId,created.id);
+          verifiedGET=true;
+          if(mode==='network')return lost();
+          const data=await res.json(),row=data.orders.find(o=>o.id===created.id);
+          assert.ok(row);
+          if(mode==='conflict')delete row.demoAnonymous;
+          else row.note='[示例]载荷不一致';
+          return new Response(JSON.stringify(data),{status:200});
+        }return res;
+      }});
+      await a.add();await a.checkout();assert.ok(verifiedGET);
+      assert.equal(createPosts(a).length,1);assert.equal(payPosts(a).length,0);
+      const known=active(local)[0];assert.equal(known.phase,'order_known');assert.equal(known.orderId,created.id);
+      assertReadOnlyBusiness(a);
+      assert.doesNotMatch(a.message.textContent,/模拟付款已完成/);
+      assert.equal((await f.orders(local)).length,1);
+      assert.equal((await f.sales(created.id)).length,0);
+      blocked=false;await a.check();assert.equal(payPosts(a).length,0);
+      payButton(a,created.id);await a.pay(created.id);
+      assert.equal(payPosts(a).length,1);assert.equal(createPosts(a).length,1);
+      assert.equal((await f.sales(created.id)).length,1);
+    }
+  });
+}
+
+test('04A-R3 不相干的他店未决/旧终态缺标记不误锁，当前真实唯一历史待付可明确付款与新购',async t=>{
+  const f=await fixture(t),local=storage();await portal(f.origin,local);
+  const target=await exampleHistorical(f,local,'example-r3-confirmed-history');
+  const other=await exampleHistorical(f,local,'example-r3-other-pending','wanxiu');
+  const closed=await exampleHistorical(f,local,'example-r3-old-terminal');
+  assert.equal((await f.http('/api/orders/'+closed.id+'/pay',{clientId:local.getItem('hfClient')})).status,200);
+  const a=await portal(f.origin,local,{after:async(call,res)=>{
+    if(orderGET(call)){
+      const data=await res.json();
+      delete data.orders.find(o=>o.id===other.id).demoAnonymous;
+      const old=data.orders.find(o=>o.id===closed.id);
+      delete old.demoAnonymous;
+      // Ambiguity confined to terminal history, unrelated to current
+      // pending identifiers, must not lock today's unrelated purchase.
+      data.orders.push({...old});
+      return new Response(JSON.stringify(data),{status:200});
+    }return res;
+  }});
+  payButton(a,target.id);
+  await a.pay(target.id);assert.equal(payPosts(a).length,1);
+  await a.add();assert.ok(checkoutPresent(a));await a.checkout();
+  assert.equal(createPosts(a).length,1);assert.equal(payPosts(a).length,2);
+  const rows=await f.orders(local);assert.equal(rows.length,4);
+  assert.equal(rows.find(o=>o.id===other.id).status,'pending_payment');
+  assert.equal((await f.sales(target.id)).length,1);
+  assert.equal((await f.sales(closed.id)).length,1);
+});
+
+test('04A-R3 新鲜GET在途期间换店或本机身份变化，不得新建意图/下单/续付',async t=>{
+  const f=await fixture(t);
+  for(const kind of ['store','identity']){
+    const local=storage();let holdRead=false,held=false,release;
+    const hold=new Promise(r=>{release=r;});t.after(release);
+    const a=await portal(f.origin,local,{after:async(call,res)=>{
+      if(holdRead&&!held&&orderGET(call)){held=true;await hold;}return res;
+    }});
+    await a.add();assert.ok(checkoutPresent(a));holdRead=true;
+    const old=a.checkout();await waitFor(()=>held);
+    const oldClient=local.getItem('hfClient');
+    if(kind==='store')await a.select('wanxiu');
+    else local.setItem('hfClient',crypto.randomUUID());
+    release();await old;
+    await waitFor(()=>a.screen.innerHTML.includes('今日现切河粉菜单'));
+    assert.equal(createPosts(a).length,0);assert.equal(payPosts(a).length,0);
+    assert.equal(local.records().length,0);
+    const prior=await f.http('/api/orders?channel=mini&clientId='+encodeURIComponent(oldClient));
+    assert.equal(prior.data.orders.length,0);
+    if(kind==='store')assert.match(a.screen.innerHTML,/<option value="wanxiu" selected>/);
+    else assert.notEqual(local.getItem('hfClient'),oldClient);
+  }
+});
+
+test('04A-R3 新鲜GET确认原单已真实进入模拟付态，只收口原意图不另发付款POST',async t=>{
+  const f=await fixture(t),local=storage();let known;
+  const a=await portal(f.origin,local,{after:async(call,res)=>{
+    if(call.method==='POST'&&call.path==='/api/orders'){
+      known=await res.clone().json();
+      // An independent authorized demo action concluded this same order.
+      const done=await f.http('/api/orders/'+known.id+'/pay',{clientId:local.getItem('hfClient')});
+      assert.equal(done.status,200);assert.equal(done.data.status,'paid');
+    }return res;
+  }});
+  await a.add();await a.checkout();
+  assert.equal(createPosts(a).length,1);assert.equal(payPosts(a).length,0);
+  assert.equal(active(local).length,0);assert.match(a.message.textContent,/模拟付款已完成/);
+  assert.equal((await f.orders(local)).length,1);assert.equal((await f.sales(known.id)).length,1);
+});
+
+test('04A-R3 创建后核对GET在途换门店，旧ID耐久保留、原回包不得自动续付或覆盖新店',async t=>{
+  const f=await fixture(t),local=storage();let created,held=false,release;
+  const hold=new Promise(r=>{release=r;});t.after(release);
+  const a=await portal(f.origin,local,{after:async(call,res)=>{
+    if(call.method==='POST'&&call.path==='/api/orders')created=await res.clone().json();
+    else if(created&&!held&&orderGET(call)){
+      held=true;assert.equal(active(local)[0].orderId,created.id);await hold;
+    }return res;
+  }});
+  await a.add();const old=a.checkout();await waitFor(()=>held);
+  const rec=active(local)[0];assert.equal(rec.phase,'order_known');
+  await a.select('wanxiu');
+  const html=a.screen.innerHTML,msg=a.message.textContent;
+  release();await old;
+  assert.equal(a.screen.innerHTML,html);assert.equal(a.message.textContent,msg);
+  assert.equal(payPosts(a).length,0);assert.equal(createPosts(a).length,1);
+  assert.deepEqual(active(local)[0],rec);
+  assert.equal((await f.orders(local))[0].status,'pending_payment');
+  assert.equal((await f.sales(created.id)).length,0);
+  await a.select('longxu');payButton(a,created.id);
+  assert.equal(payPosts(a).length,0);
+});
