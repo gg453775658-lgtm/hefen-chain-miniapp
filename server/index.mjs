@@ -876,9 +876,10 @@ export function createDemoServer({
     }
   }
 
-  function authorizeRoute(who, session, permission, { storeId = null, message = null, path = '', method = '', clock = now() } = {}) {
+  function authorizeRoute(who, session, permission, { storeId = null, organizationId = null, message = null, path = '', method = '', clock = now() } = {}) {
     return authorize(who, permission, {
       storeId,
+      organizationId,
       message,
       onDenied: decision => {
         const financial = isFinancialPermission(permission);
@@ -1349,7 +1350,7 @@ export function createDemoServer({
         });
       }
       if (pathname === '/api/hq' && method === 'GET') {
-        authorizeRoute(who, session, 'hq:read', { path: pathname, method, clock, message: '仅供已授权总部账号查看' });
+        authorizeRoute(who, session, 'hq:read', { path: pathname, method, clock, organizationId: isSqlite ? sqliteService.orgId : null, message: '仅供本组织已授权总部账号查看' });
         const targetDate = searchParams.get('date') || day;
         if (isSqlite) {
           return json(res, sqliteService.getHqView(targetDate, clock));

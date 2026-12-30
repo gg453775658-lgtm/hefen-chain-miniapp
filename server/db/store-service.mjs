@@ -228,9 +228,22 @@ function toApiOrder(dbOrder) {
   return out;
 }
 
-function toApiPurchaseOrder(po, now, catalog) {
+function toApiPurchaseOrder(po, now, catalog, { historicalStore = false } = {}) {
   if (!po) return null;
   const snap = po.snapshot || {};
+  // Retired stores need a read-only historical rendering path: prefer persisted
+  // facts, not a route inferred from the current store registration or clock.
+  const originalShipment = historicalStore
+    ? (po.shipments || []).find(sh => sh.stage === 'initial' && sh.purchase_order_id === po.id && sh.store_id === po.storeId)
+    : null;
+  const historicalText = value => typeof value === 'string' && value.trim() ? value : null;
+  const historicalTime = value => historicalText(value) && Number.isFinite(Date.parse(value)) ? value : null;
+  const historicalRoute = historicalStore ? parseJsonSafe(originalShipment?.route_snapshot_json, []) : [];
+  const recordedPoRoute = historicalStore && Array.isArray(snap.nodes) && snap.nodes.length > 0;
+  const recordedShipmentRoute = historicalStore && Array.isArray(historicalRoute) && historicalRoute.length > 0;
+  const routeSource = recordedPoRoute ? 'purchase_snapshot' : recordedShipmentRoute ? 'shipment_snapshot' : 'unknown';
+  const historyPlannedStart = historicalStore ? historicalTime(snap.plannedStart) || historicalTime(originalShipment?.planned_start_at) : null;
+  const historyPlannedEnd = historicalStore ? historicalTime(snap.plannedEnd) || historicalTime(originalShipment?.planned_end_at) : null;
   const initialReceipt = (po.receipts || []).find(r => r.stage === 'initial') || null;
   const reshipReceiptRec = (po.receipts || []).find(r => r.stage === 'reship') || null;
   const receiptRows = initialReceipt
@@ -321,12 +334,13 @@ function toApiPurchaseOrder(po, now, catalog) {
     createdAt: po.createdAt,
     businessDate: po.businessDate,
     deliveryDate: po.deliveryDate,
-    plannedStart: snap.plannedStart || `${po.deliveryDate}T09:00:00+08:00`,
-    plannedEnd: snap.plannedEnd || `${po.deliveryDate}T12:00:00+08:00`,
-    cutoff: snap.cutoff || '16:00',
-    timezone: snap.timezone || 'Asia/Shanghai',
-    nodes: snap.nodes || supplyQuote(po.storeId, now, catalog).nodes,
-    deliveryAddress: snap.deliveryAddress || storeById(po.storeId, catalog).address,
+    plannedStart: historicalStore ? historyPlannedStart : snap.plannedStart || `${po.deliveryDate}T09:00:00+08:00`,
+    plannedEnd: historicalStore ? historyPlannedEnd : snap.plannedEnd || `${po.deliveryDate}T12:00:00+08:00`,
+    cutoff: historicalStore ? historicalText(snap.cutoff) : snap.cutoff || '16:00',
+    timezone: historicalStore ? historicalText(snap.timezone) : snap.timezone || 'Asia/Shanghai',
+    nodes: historicalStore ? (recordedPoRoute ? snap.nodes : recordedShipmentRoute ? historicalRoute : []) : snap.nodes || supplyQuote(po.storeId, now, catalog).nodes,
+    deliveryAddress: historicalStore ? historicalText(snap.deliveryAddress) : snap.deliveryAddress || storeById(po.storeId, catalog).address,
+    ...(historicalStore ? { routeSource, deliveryAddressSource: historicalText(snap.deliveryAddress) ? 'purchase_snapshot' : 'unknown' } : {}),
     deliveryStatus: po.deliveryStatus,
     paymentStatus: po.paymentStatus,
     paymentMethod: snap.paymentMethod ?? null,
@@ -363,7 +377,10 @@ function toApiPurchaseOrder(po, now, catalog) {
   const actual = Date.parse(out.deliveredAt);
   const isFinal = Number.isFinite(actual);
   const reference = isFinal ? actual : now.getTime();
-  const slaStatus = out.deliveryStatus === 'cancelled'
+  const slaStatus = historicalStore && (!Number.isFinite(deadline) ||
+      (!isFinal && ['delivered','received','received_with_issue','reship_pending'].includes(out.deliveryStatus)))
+    ? 'unknown'
+    : out.deliveryStatus === 'cancelled'
     ? 'cancelled'
     : out.approvalStatus === 'rejected'
       ? 'rejected'
@@ -377,7 +394,7 @@ function toApiPurchaseOrder(po, now, catalog) {
   const transitMinutes = isFinal && out.dispatchedAt
     ? Math.max(0, Math.round((actual - Date.parse(out.dispatchedAt)) / 60000))
     : null;
-  const lateMinutes = ['late', 'overdue'].includes(slaStatus)
+  const lateMinutes = slaStatus === 'unknown' ? null : ['late', 'overdue'].includes(slaStatus)
     ? Math.max(1, Math.ceil((reference - deadline) / 60000))
     : 0;
   out.sla = { status: slaStatus, transitMinutes, lateMinutes };
@@ -398,7 +415,7 @@ function publicLogistics(order) {
 
 export function exportSqliteStateProjection(
   db,
-  { catalog = defaultCatalog, now = new Date(), orgId = DEFAULT_ORG_ID } = {}
+  { catalog = defaultCatalog, now = new Date(), orgId = DEFAULT_ORG_ID, organizationOnly = false } = {}
 ) {
   const clock = now instanceof Date ? now : new Date(now);
   const catRepo = createCatalogRepository(db);
@@ -423,7 +440,13 @@ export function exportSqliteStateProjection(
   }
 
   // Orders
-  const orderRows = db.all('SELECT id FROM orders ORDER BY created_at ASC, rowid ASC');
+  // Only the authorized HQ projection opts into an organization filter.
+  // Storage reconciliation/backup callers retain the full storage projection by default.
+  const scopeParams = organizationOnly ? [orgId] : [];
+  const orderRows = db.all(
+    `SELECT id FROM orders ${organizationOnly ? 'WHERE organization_id = ?' : ''} ORDER BY created_at ASC, rowid ASC`,
+    scopeParams
+  );
   const orders = orderRows.map(r => toApiOrder(ordersRepo.getOrderById(r.id)));
 
   // Retail ledger + allocated batch ids
@@ -432,7 +455,9 @@ export function exportSqliteStateProjection(
        FROM ledger_entries le
        LEFT JOIN settlement_items si ON si.ledger_entry_id = le.id
       WHERE le.account_type IN ('retail_revenue', 'retail_refund')
-      ORDER BY le.created_at ASC, le.rowid ASC`
+        ${organizationOnly ? 'AND le.organization_id = ?' : ''}
+      ORDER BY le.created_at ASC, le.rowid ASC`,
+    scopeParams
   );
   const ledger = retailLedgerRows.map(r => {
     const snap = parseJsonSafe(r.snapshot_json, {});
@@ -454,7 +479,9 @@ export function exportSqliteStateProjection(
   const batchRows = db.all(
     `SELECT * FROM settlement_batches
       WHERE status IN ('pending_payout', 'transferred', 'settled', 'carry_forward')
-      ORDER BY settlement_date ASC, created_at ASC, rowid ASC`
+        ${organizationOnly ? 'AND organization_id = ?' : ''}
+      ORDER BY settlement_date ASC, created_at ASC, rowid ASC`,
+    scopeParams
   );
   const batches = batchRows.map(b => {
     const items = db.all(
@@ -477,7 +504,25 @@ export function exportSqliteStateProjection(
   });
 
   // Procurement
-  const procurement = procRepo.listAll().map(po => toApiPurchaseOrder(po, clock, catalog));
+  const purchaseOrders = organizationOnly
+    ? db.all('SELECT id FROM purchase_orders WHERE organization_id = ? ORDER BY created_at ASC, rowid ASC', [orgId])
+      .map(row => procRepo.getById(row.id))
+    : procRepo.listAll();
+  // For the authorized HQ view only, check removed stores against actual DB
+  // ownership. Use persisted procurement/shipment snapshots and mark unknown
+  // evidence; a retired store cannot be a new card or a fabricated route.
+  const currentStoreIds = new Set(catalog.stores.map(store => store.id));
+  const historicalStoreIds = organizationOnly
+    ? new Set(db.all('SELECT id FROM stores WHERE organization_id = ?', [orgId])
+      .filter(row => !currentStoreIds.has(row.id)).map(row => row.id))
+    : new Set();
+  const procurement = purchaseOrders.map(po => {
+    const historicalStore = historicalStoreIds.has(po.storeId);
+    if (organizationOnly && !currentStoreIds.has(po.storeId) && !historicalStore) {
+      throw new Error('历史采购门店归属不一致');
+    }
+    return toApiPurchaseOrder(po, clock, catalog, { historicalStore });
+  });
 
   // Supply wallets & payment events
   const wallets = {};
@@ -639,7 +684,7 @@ export function exportSqliteStateProjection(
     orders,
     ledger,
     batches,
-    reversals: listSettlementReversals(db),
+    reversals: listSettlementReversals(db, organizationOnly ? { organizationId: orgId } : {}),
     procurement,
     storeOps,
     pickupCounters,
@@ -1098,10 +1143,12 @@ export function createSqliteStoreService({
     },
 
     getHqView(date, clock = now()) {
-      const proj = exportLegacyStateProjection(clock);
-      // Full storage projections retain every reversal for reconciliation. HTTP HQ views are org-scoped.
-      proj.reversals = proj.reversals.filter(r=>r.organizationId===orgId);
-      return computeHqView(proj, date || bizDate(clock), catalog);
+      // Catalog controls active dashboard cards only. All authoritative org facts,
+      // including the history of a store removed from the catalog, remain visible.
+      const ownedStoreIds = new Set(db.all('SELECT id FROM stores WHERE organization_id = ?', [orgId]).map(r => r.id));
+      const scopedCatalog = { ...catalog, stores: catalog.stores.filter(store => ownedStoreIds.has(store.id)) };
+      const proj = exportSqliteStateProjection(db, { catalog: scopedCatalog, now: clock, orgId, organizationOnly: true });
+      return computeHqView(proj, date || bizDate(clock), scopedCatalog);
     },
 
     getReportsView(options = {}, clock = now()) {

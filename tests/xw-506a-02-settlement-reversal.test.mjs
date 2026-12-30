@@ -16,6 +16,9 @@ import { createDemoServer } from '../server/index.mjs';
 
 import { createLedgerRepository, listSettlementReversals } from '../server/db/repositories/ledger.mjs';
 import { createAuthRepository } from '../server/db/repositories/auth.mjs';
+import { createOrdersRepository } from '../server/db/repositories/orders.mjs';
+import { createProcurementRepository } from '../server/db/repositories/procurement.mjs';
+import { catalog as baseCatalog } from '../server/catalog.mjs';
 import { compareJsonAndSqlite, reconcileJsonAndSqlite, runMigrations, openDatabase, openReadOnlyDatabase, runSqliteBackup, verifySqliteBackup, importJsonToSqlite } from '../server/db/index.mjs';
 import { exportSqliteStateProjection } from '../server/db/store-service.mjs';
 import { emptyState, createOrder, payOrder, settle } from '../server/model.mjs';
@@ -56,23 +59,28 @@ async function setup(t, actors, initial = START) {
     if (server?.listening) await new Promise(resolve => server.close(resolve));
     rmSync(dir, { recursive: true, force: true });
   });
-  server = createDemoServer({
-    db: null,
-    sqlitePath: join(dir, 'acceptance.sqlite'),
-    storageBackend: 'sqlite',
-    auditLogPath: join(dir, 'audit.jsonl'),
-    seed: false,
-    now: () => clock,
-    env: {
-      DEMO_MODE: '1',
-      STORAGE_BACKEND: 'sqlite',
-      AUTH_USERS_JSON: JSON.stringify(Object.values(people).map(p => p.registration)),
-    },
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const port = server.address().port;
-  const origin = `http://127.0.0.1:${port}`;
+  let port, origin;
+  const start = async (catalog = undefined) => {
+    server = createDemoServer({
+      db: null,
+      sqlitePath: join(dir, 'acceptance.sqlite'),
+      storageBackend: 'sqlite',
+      auditLogPath: join(dir, 'audit.jsonl'),
+      seed: false,
+      now: () => clock,
+      ...(catalog ? { catalog } : {}),
+      env: {
+        DEMO_MODE: '1',
+        STORAGE_BACKEND: 'sqlite',
+        AUTH_USERS_JSON: JSON.stringify(Object.values(people).map(p => p.registration)),
+      },
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    port = server.address().port;
+    origin = `http://127.0.0.1:${port}`;
+  };
+  await start();
   async function call(path, body, headers = {}) {
     const response = await fetch(origin + path, body === undefined
       ? { headers }
@@ -94,7 +102,12 @@ async function setup(t, actors, initial = START) {
   assert.equal(health.data.mode, 'simulation');
   assert.equal(health.data.storage.backend, 'sqlite');
   assert.equal(server.address().address, '127.0.0.1');
-  return { server, port, call, login, dir, people, db: server.sqliteService.db,
+  return { get server(){return server;}, get port(){return port;}, call, login, dir, people,
+    get db(){return server.sqliteService.db;},
+    restart: async catalog => {
+      await new Promise(resolve => server.close(resolve));
+      await start(catalog);
+    },
     clock: () => clock,
     at: iso => { clock = new Date(iso); } };
 }
@@ -199,7 +212,7 @@ const allEvents=db=>db.all('SELECT * FROM settlement_reversals ORDER BY id');
 const eventAudits=db=>db.all("SELECT * FROM audit_logs WHERE action='hq.settlement.reverse' AND outcome='success' ORDER BY id");
 const eventKeys=db=>db.all("SELECT * FROM idempotency_keys WHERE scope='hq.settlement.reverse' ORDER BY id");
 const version=db=>JSON.parse(db.get('SELECT metadata_json FROM organizations WHERE id=?',[ORG]).metadata_json).businessWriteCount;
-const originalTables=['settlement_batches','settlement_items','ledger_entries','orders','order_items','inventory_balances','inventory_reservations','inventory_movements','inventory_batches','batch_movements','payment_intents','payment_transactions','refunds','purchase_orders','purchase_items'];
+const originalTables=['settlement_batches','settlement_items','ledger_entries','orders','order_items','inventory_balances','inventory_reservations','inventory_movements','inventory_batches','batch_movements','payment_intents','payment_transactions','refunds','purchase_orders','purchase_items','shipments','purchase_receipts','receipt_items'];
 const originals=db=>Object.fromEntries(originalTables.map(t=>[t,db.all('SELECT * FROM '+t+' ORDER BY rowid')]));
 async function twoBatches(ctx){
   const customer=await ctx.login('customer');
@@ -479,4 +492,143 @@ test('XW-506A-02 真009历史迁移与备份兼容，升级010不改已归集旧
     db.exec('DROP TRIGGER trg_settlement_reversed_batch_no_update; DROP TRIGGER trg_settlement_reversed_batch_no_delete; DROP TRIGGER trg_settlement_reversal_actor_org_immutable; DROP TABLE settlement_reversals;');
     assert.throws(()=>listSettlementReversals(db),err=>err.code==='ERR_SETTLEMENT_REVERSAL_SCHEMA_MISSING');
   }finally{db.close();}
+});
+
+test('XW-506A-02-R2 当前运营目录缩减后，历史原批/逆向仍完整进入本组织总部勾稽（真实服务重启）', async t=>{
+  const ctx=await setup(t,['customer','finance']);
+  const {finance,lxBatch,wxBatch}=await twoBatches(ctx);
+  const wxReversal=ok(await reverse(ctx,wxBatch,finance,'history-wx')).reversal;
+  // Legal older procurement row predates route/address snapshots, so a missing
+  // current catalog store must not cause the entire historical HQ view to fail.
+  const poRepo=createProcurementRepository(ctx.db);
+  const legacyPoInput={organizationId:ORG,storeId:WX,businessDate:D2.slice(0,10),deliveryDate:D2.slice(0,10),
+    totalFen:100,items:[{productId:'rice-pho',name:SAMPLE,unit:'箱',qty:1,unitFen:100,totalFen:100}]};
+  const historicalPo=poRepo.createPurchaseOrder({...legacyPoInput,poNo:'R2-LEGACY-SNAPSHOT'},ctx.clock());
+  const shipmentOnlyPo=poRepo.createPurchaseOrder({...legacyPoInput,poNo:'R2-SHIPMENT-SNAPSHOT'},ctx.clock());
+  const recordedNodes=[{id:'fixture-original-hub',name:'[示例]历史配送节点'}];
+  const planned={plannedStart:'2026-12-17T01:00:00.000Z',plannedEnd:'2026-12-17T04:00:00.000Z'};
+  poRepo.ensureShipment(shipmentOnlyPo.id,WX,shipmentOnlyPo.poNo,'initial',{...planned,routeSnapshot:recordedNodes},ctx.clock());
+  const originalPoNodes=[{id:'fixture-order-route',name:'[示例]原采购快照节点'}];
+  const originalAddress='[示例]原采购地址';
+  const recordedPo=poRepo.createPurchaseOrder({...legacyPoInput,poNo:'R2-PO-SNAPSHOT',
+    snapshot:{nodes:originalPoNodes,deliveryAddress:originalAddress,plannedStart:planned.plannedStart,plannedEnd:planned.plannedEnd,
+      cutoff:'16:00',timezone:'Asia/Shanghai'}},ctx.clock());
+  poRepo.ensureShipment(recordedPo.id,WX,recordedPo.poNo,'initial',{...planned,routeSnapshot:recordedNodes},ctx.clock());
+  const before=ok(await ctx.call('/api/hq?date='+D2.slice(0,10),undefined,finance));
+  assert.deepEqual(before.storeSummaries.map(x=>x.storeId),baseCatalog.stores.map(s=>s.id));
+  assert.equal(before.summary.originalSettledFen,lxBatch.netFen+wxBatch.netFen);
+  assert.equal(before.summary.reversalFen,-wxBatch.netFen);
+  const frozen=originals(ctx.db);
+  // Change only the active operating catalog; never delete the historical store or its facts.
+  const reduced={...structuredClone(baseCatalog),version:'xw506a02-r2-reduced-fixture',stores:baseCatalog.stores.filter(s=>s.id!==WX)};
+  await ctx.restart(reduced);
+  const f=await ctx.login('finance');
+  const reducedView=ok(await ctx.call('/api/hq?date='+D2.slice(0,10),undefined,f));
+  assert.deepEqual(reducedView.stores.map(x=>x.id),reduced.stores.map(s=>s.id));
+  assert.deepEqual(reducedView.storeSummaries.map(x=>x.storeId),reduced.stores.map(s=>s.id));
+  assert.equal(reducedView.batches.length,2);
+  const legacy=reducedView.procurement.find(x=>x.id===historicalPo.id);
+  assert.equal(legacy.totalFen,historicalPo.totalFen);
+  assert.equal(legacy.storeId,WX);
+  assert.deepEqual(legacy.nodes,[]);
+  assert.equal(legacy.routeSource,'unknown'); assert.equal(legacy.deliveryAddress,null);
+  assert.equal(legacy.deliveryAddressSource,'unknown');
+  assert.equal(legacy.plannedStart,null);assert.equal(legacy.plannedEnd,null);
+  assert.equal(legacy.cutoff,null);assert.equal(legacy.timezone,null);
+  assert.equal(legacy.sla.status,'unknown');assert.equal(legacy.sla.lateMinutes,null);
+  const shipmentView=reducedView.procurement.find(x=>x.id===shipmentOnlyPo.id);
+  assert.deepEqual(shipmentView.nodes,recordedNodes);assert.equal(shipmentView.routeSource,'shipment_snapshot');
+  assert.equal(shipmentView.plannedStart,planned.plannedStart);assert.equal(shipmentView.plannedEnd,planned.plannedEnd);
+  assert.equal(shipmentView.deliveryAddress,null);assert.equal(shipmentView.deliveryAddressSource,'unknown');
+  const recordedView=reducedView.procurement.find(x=>x.id===recordedPo.id);
+  assert.deepEqual(recordedView.nodes,originalPoNodes);assert.equal(recordedView.routeSource,'purchase_snapshot');
+  assert.equal(recordedView.deliveryAddress,originalAddress);assert.equal(recordedView.deliveryAddressSource,'purchase_snapshot');
+  assert.equal(recordedView.plannedStart,planned.plannedStart);assert.equal(recordedView.plannedEnd,planned.plannedEnd);
+  assert.equal(reducedView.reversals.length,1);
+  assert.equal(reducedView.reversals[0].id,wxReversal.id);
+  assert.equal(reducedView.batches.find(x=>x.id===wxBatch.id).reversal.id,wxReversal.id);
+  assert.equal(reducedView.summary.settledFen,reducedView.batches.reduce((a,b)=>a+b.netFen,0));
+  assert.equal(reducedView.summary.originalSettledFen,before.summary.originalSettledFen);
+  assert.equal(reducedView.summary.reversalFen,reducedView.reversals.reduce((a,b)=>a+b.deltaFen,0));
+  assert.equal(reducedView.summary.reversalFen,before.summary.reversalFen);
+  assert.equal(reducedView.summary.effectiveSettledFen,lxBatch.netFen);
+  assert.equal(reducedView.summary.reversalReviewFen,-wxBatch.netFen);
+  assert.deepEqual(reducedView.storeSummaries[0],before.storeSummaries.find(x=>x.storeId===LX));
+  assert.deepEqual(originals(ctx.db),frozen);
+  assert.equal(ctx.db.get('SELECT organization_id FROM stores WHERE id=?',[WX]).organization_id,ORG);
+  ctx.at(D3);
+  const f3=await ctx.login('finance');
+  const lxReversal=ok(await reverse(ctx,lxBatch,f3,'history-lx-next-day')).reversal;
+  const next=ok(await ctx.call('/api/hq?date='+D3.slice(0,10),undefined,f3));
+  assert.equal(next.summary.originalSettledFen,0);
+  assert.equal(next.summary.reversalFen,lxReversal.deltaFen);
+  assert.equal(next.summary.effectiveSettledFen,-lxBatch.netFen);
+  assert.equal(next.summary.reversalReviewFen,-lxBatch.netFen-wxBatch.netFen);
+  const previous=ok(await ctx.call('/api/hq?date='+D2.slice(0,10),undefined,f3));
+  assert.equal(previous.summary.reversalReviewFen,-wxBatch.netFen,'historical day does not include tomorrow reversal');
+  assert.equal(previous.summary.effectiveSettledFen,lxBatch.netFen);
+  assert.deepEqual(originals(ctx.db),frozen);
+});
+
+test('XW-506A-02-R2 HQ读取绑定组织；真实异组织职责、合法原批/逆向/原订单/采购隔离且全库勾稽投影不丢事实',async t=>{
+  const ctx=await setup(t,['customer','finance']);
+  const {db}=ctx;
+  const {finance,lxBatch,wxBatch}=await twoBatches(ctx);
+  const ownReverse=ok(await reverse(ctx,lxBatch,finance,'own-r2')).reversal;
+  const ownView=ok(await ctx.call('/api/hq?date='+D2.slice(0,10),undefined,finance));
+  const otherOrg='r2-fixture-organization',otherStore='r2-fixture-store',otherProduct='r2-fixture-product',otherIngredient='r2-fixture-ingredient';
+  const ts=ctx.clock().toISOString(), businessDate=D2.slice(0,10), foreignAmount=9876;
+  db.run("INSERT INTO organizations(id,code,name,org_type,created_at,updated_at) VALUES (?,?,?,'headquarters',?,?)",[otherOrg,otherOrg,SAMPLE,ts,ts]);
+  db.run("INSERT INTO stores(id,organization_id,code,name,store_type,created_at,updated_at) VALUES (?,?,?,?,'direct',?,?)",[otherStore,otherOrg,otherStore,SAMPLE,ts,ts]);
+  db.run('INSERT INTO products(id,organization_id,sku_code,name,category,base_price_fen,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',[otherProduct,otherOrg,otherProduct,SAMPLE,'fixture',foreignAmount,ts,ts]);
+  db.run("INSERT INTO ingredients(id,organization_id,code,name,unit,unit_type,created_at,updated_at) VALUES(?,?,?,?,?,'piece',?,?)",[otherIngredient,otherOrg,otherIngredient,SAMPLE,'份',ts,ts]);
+  const username='r2-fixture-foreign-finance',password=randomBytes(24).toString('hex'),ar=createAuthRepository(db);
+  const user=ar.createUser({organizationId:otherOrg,username,displayName:SAMPLE,passwordHash:hashPassword(password)},ctx.clock());
+  ar.grantRoleScope({userId:user.id,organizationId:otherOrg,roleCode:'hq_finance'},ctx.clock());
+  const foreignOrder=createOrdersRepository(db).createOrderWithItems({
+    id:'r2-fixture-order',organizationId:otherOrg,storeId:otherStore,orderNo:'R2-FIXTURE-ORDER',businessDate,
+    status:'paid',paymentStatus:'paid',paidFen:foreignAmount,subtotalFen:foreignAmount,totalFen:foreignAmount,
+    paidAt:ts,ext:{paidBusinessDate:businessDate},items:[{productId:otherProduct,productNameSnapshot:SAMPLE,qty:1,unitPriceFen:foreignAmount,lineTotalFen:foreignAmount}],
+  },ctx.clock());
+  const ledger=createLedgerRepository(db);
+  const sale=ledger.appendEntry({organizationId:otherOrg,storeId:otherStore,accountType:'retail_revenue',
+    sourceType:'order',sourceId:foreignOrder.id,entryType:'credit',amountFen:foreignAmount,businessDate,
+    snapshot:{orderId:foreignOrder.id,orderNumber:foreignOrder.orderNo},isSimulated:true},ctx.clock());
+  const foreignBatch=ledger.createSettlementBatchWithItems({
+    organizationId:otherOrg,storeId:otherStore,batchNo:'R2-FIXTURE-SETTLEMENT',settlementDate:businessDate,
+    periodStartDate:businessDate,periodEndDate:businessDate,status:'settled',grossFen:foreignAmount,netFen:foreignAmount,
+    isSimulated:true,createdByUserId:user.id,items:[{ledgerEntryId:sale.id,amountFen:foreignAmount}],
+  },ctx.clock());
+  const foreignReversal=ledger.createSettlementReversal({organizationId:otherOrg,storeId:otherStore,originalBatchId:foreignBatch.id,
+    businessDate,deltaFen:-foreignAmount,actorUserId:user.id,reasonCode:REASON},ctx.clock());
+  const foreignPo=createProcurementRepository(db).createPurchaseOrder({
+    organizationId:otherOrg,storeId:otherStore,poNo:'R2-FIXTURE-PURCHASE',businessDate,deliveryDate:businessDate,
+    totalFen:100,items:[{productId:otherIngredient,name:SAMPLE,unit:'份',qty:1,unitFen:100,totalFen:100}],
+    snapshot:{deliveryAddress:'[示例]独立组织门店',nodes:[{id:'fixture-factory',name:'[示例]分拣仓'},{id:otherStore+'-hub',name:'[示例]配送站'},{id:otherStore+'-store',name:'[示例]门店'}]},
+  },ctx.clock());
+  const frozen=originals(db), events=allEvents(db);
+  const foreignLogin=ok(await ctx.call('/api/auth/login',{username,password}));
+  assert.equal(foreignLogin.userId,user.id);
+  const foreignHeaders={authorization:'Bearer '+foreignLogin.token};
+  const foreignMe=ok(await ctx.call('/api/auth/me',undefined,foreignHeaders));
+  assert.ok(foreignMe.roleScopes.some(s=>s.organizationId===otherOrg&&s.role==='hq_finance'));
+  assert.equal((await ctx.call('/api/hq?date='+businessDate,undefined,foreignHeaders)).status,403);
+  const own=ok(await ctx.call('/api/hq?date='+businessDate,undefined,finance));
+  assert.deepEqual(own,ownView,'other-org facts never change authorized HQ response');
+  assert.equal(own.summary.originalSettledFen,lxBatch.netFen+wxBatch.netFen);
+  assert.equal(own.summary.reversalFen,ownReverse.deltaFen);
+  assert.equal(own.summary.reversalReviewFen,ownReverse.deltaFen);
+  assert.equal(own.summary.effectiveSettledFen,wxBatch.netFen);
+  assert.ok(!JSON.stringify(own).includes(otherOrg));
+  assert.ok(!JSON.stringify(own).includes(otherStore));
+  assert.ok(!JSON.stringify(own).includes(foreignReversal.id));
+  // Full storage projection must remain intact for storage-level reconciliation.
+  const all=exportSqliteStateProjection(db,{now:ctx.clock()});
+  assert.ok(all.orders.some(x=>x.id===foreignOrder.id));
+  assert.ok(all.ledger.some(x=>x.id===sale.id));
+  assert.ok(all.batches.some(x=>x.id===foreignBatch.id));
+  assert.ok(all.reversals.some(x=>x.id===foreignReversal.id));
+  assert.ok(all.procurement.some(x=>x.id===foreignPo.id));
+  assert.deepEqual(originals(db),frozen);
+  assert.deepEqual(allEvents(db),events);
 });
