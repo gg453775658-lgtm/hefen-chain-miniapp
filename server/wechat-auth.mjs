@@ -205,7 +205,7 @@ export function createWechatAuth({
     const controller = new AbortController();
     let timer = null;
     let timedOut = false;
-    let res;
+    let data;
     try {
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
@@ -215,8 +215,12 @@ export function createWechatAuth({
         }, upstreamTimeoutMs);
         if (typeof timer.unref === 'function') timer.unref();
       });
-      res = await Promise.race([
-        Promise.resolve().then(() => httpFetch(url.toString(), { method: 'GET', signal: controller.signal })),
+      data = await Promise.race([
+        Promise.resolve().then(async () => {
+          const res = await httpFetch(url.toString(), { method: 'GET', signal: controller.signal });
+          if (!res?.ok) throw fault('微信 code2Session 上游返回异常', 502, 'WECHAT_UPSTREAM_ERROR');
+          return await res.json();
+        }),
         timeoutPromise,
       ]);
     } catch (err) {
@@ -227,17 +231,7 @@ export function createWechatAuth({
       throw fault('微信 code2Session 请求失败', 502, 'WECHAT_UPSTREAM_ERROR');
     } finally {
       if (timer) clearTimeout(timer);
-    }
-
-    if (!res || !res.ok) {
-      throw fault('微信 code2Session 上游返回异常', 502, 'WECHAT_UPSTREAM_ERROR');
-    }
-
-    let data;
-    try {
-      data = await res.json();
-    } catch {
-      throw fault('微信 code2Session 响应格式无效', 502, 'WECHAT_UPSTREAM_ERROR');
+      controller.abort();
     }
 
     if (data && data.errcode && Number(data.errcode) !== 0) {
@@ -295,7 +289,7 @@ export function createWechatAuth({
             }
             user = {
               ...foundUser,
-              roleScopes: [{ role: 'customer', scopeLevel: SCOPE_LEVELS.GLOBAL, organizationId, storeId: null }],
+              roleScopes: repo.getActiveRoleScopes(foundUser.id),
               deniedPermissions: [],
             };
           } else {
@@ -392,11 +386,7 @@ export function createWechatAuth({
       if (found.userType !== 'customer') {
         throw fault('员工账号请使用个人账号登录，不可经顾客微信入口越权登录', 403, 'CUSTOMER_LOGIN_ONLY');
       }
-      user = {
-        ...found,
-        roleScopes: [{ role: 'customer', scopeLevel: SCOPE_LEVELS.GLOBAL, organizationId, storeId: null }],
-        deniedPermissions: [],
-      };
+      user = found;
     } else {
       user = auth.ensureCustomerUser({
         displayName: wx.simulated ? '微信模拟顾客' : '微信顾客',
@@ -609,9 +599,9 @@ export function createWechatAuth({
         sessionType: liveSession?.sessionType || actorUser.sessionType || liveUser.userType,
         authMethod: liveSession?.authMethod || actorUser.authMethod || 'password',
         role: liveSession?.role || actorUser.role,
-        roles: (liveUser.roleScopes || []).map(rs => rs.role),
-        roleScopes: liveUser.roleScopes || [],
-        deniedPermissions: liveUser.deniedPermissions || [],
+        roles: (liveSession?.roleScopes || []).map(rs => rs.role),
+        roleScopes: liveSession?.roleScopes || [],
+        deniedPermissions: liveSession?.deniedPermissions || [],
         storeId: liveSession?.storeId ?? actorUser.storeId ?? null,
         organizationId,
       };

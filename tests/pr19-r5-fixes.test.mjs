@@ -1,3 +1,4 @@
+import { TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -28,7 +29,7 @@ function makeTempDir(t, prefix = 'xunwei-pr19-r5-') {
 
 async function startTestServer(t, {
   initial = '2026-12-30T06:00:00.000Z',
-  env = { DEMO_MODE: '1' },
+  env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   storageBackend = 'sqlite',
   sqlitePath = undefined,
   db = null,
@@ -136,7 +137,7 @@ test('PR19-R5 R5-N01 (a) 隔离写入/fsync/回读失败注入：活跃文件残
       { id: 'usr-r5-a1', username: 'r5-a1', passwordHash: hashPassword('R5UserA1#2026'), roleScopes: [{ role: 'store_cashier', storeId: 'longxu' }] },
       { id: 'usr-r5-a2', username: 'r5-a2', passwordHash: hashPassword('R5UserA2#2026'), roleScopes: [{ role: 'store_kitchen', storeId: 'longxu' }] },
     ];
-    const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
+    const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
 
     const fdPathMap = new Map();
     let partialActiveArm = false;
@@ -271,7 +272,7 @@ test('PR19-R5 R5-N01 (a) 隔离写入/fsync/回读失败注入：活跃文件残
       { id: 'usr-r5-b0', username: 'r5-b0', passwordHash: hashPassword('R5UserB0#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
       { id: 'usr-r5-b1', username: 'r5-b1', passwordHash: hashPassword('R5UserB1#2026'), roleScopes: [{ role: 'store_cashier', storeId: 'longxu' }] },
     ];
-    const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
+    const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
 
     const fdPathMap = new Map();
     let quarantineFaultMode = 'none'; // 'fsync' | 'partial_write' | 'corrupt_bytes' | 'none'
@@ -399,7 +400,7 @@ test('PR19-R5 R5-N01 (b) 隔离追加完整性校验：新记录带 xunwei-comp-
   const users = [
     { id: 'usr-r5-t0', username: 'r5-t0', passwordHash: hashPassword('R5Tamper0#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
 
   const srv1 = await startTestServer(t, {
     storageBackend: 'sqlite',
@@ -499,7 +500,7 @@ test('PR19-R5 R5-N01 (c) 隔离文件损坏/截断/读取异常告警跨重启�
   const users = [
     { id: 'usr-r5-c0', username: 'r5-c0', passwordHash: hashPassword('R5Corrupt0#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
 
   // 先生成 1 条正常补偿记录 + 1 条完好 xunwei-comp-v2 隔离记录
   const srv1 = await startTestServer(t, {
@@ -676,7 +677,7 @@ test('PR19-R5 R5-N01 (d) 正常补偿记录恢复与幂等补录不受影响：�
     { id: 'usr-r5-n0', username: 'r5-n0', passwordHash: hashPassword('R5Norm0#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
     { id: 'usr-r5-n1', username: 'r5-n1', passwordHash: hashPassword('R5Norm1#2026'), roleScopes: [{ role: 'store_cashier', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
 
   const srv1 = await startTestServer(t, {
     storageBackend: 'sqlite',
@@ -764,7 +765,7 @@ test('PR19-R5 R5-N01 (e) 旧格式隔离记录兼容：预置无 _fmt/_len/_crc 
   const users = [
     { id: 'usr-r5-l0', username: 'r5-l0', passwordHash: hashPassword('R5Legacy0#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(users) };
 
   const srvInit = await startTestServer(t, {
     storageBackend: 'sqlite',

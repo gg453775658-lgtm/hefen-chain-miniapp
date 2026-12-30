@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -19,7 +20,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDemoServer } from '../server/index.mjs';
 import {
-  DEMO_CREDENTIALS,
   hashPassword,
   sha256Hex,
 } from '../server/auth.mjs';
@@ -36,7 +36,7 @@ function makeTempDir(t, prefix = 'xunwei-pr19-r4-') {
 
 async function startTestServer(t, {
   initial = '2026-12-30T05:00:00.000Z',
-  env = { DEMO_MODE: '1' },
+  env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   storageBackend = 'sqlite',
   sqlitePath = undefined,
   db = null,
@@ -102,7 +102,7 @@ test('PR19-R4 P1-03-R4 批量配置变更存储异常注入：历史会话持续
       storageBackend: 'sqlite',
       sqlitePath,
       auditLogPath,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     const db = srv.server.sqliteService.db;
 
@@ -178,7 +178,7 @@ test('PR19-R4 P1-03-R4 批量配置变更存储异常注入：历史会话持续
       assert.doesNotMatch(JSON.stringify(batchFailAudits), new RegExp(tokStore));
 
       // 2) 存储异常仍未解除时恢复配置（DEMO_MODE=1）-> 历史会话绝不复活，健康告警继续保留
-      const reloadRestoreWhileFault = srv.server.auth.reloadCompatConfig({ DEMO_MODE: '1' });
+      const reloadRestoreWhileFault = srv.server.auth.reloadCompatConfig({ ...TEST_DEMO_ENV, DEMO_MODE: '1' });
       assert.equal(reloadRestoreWhileFault.demoMode, true);
       assert.equal(reloadRestoreWhileFault.pendingCompatRevocations, 2);
       assert.equal(reloadRestoreWhileFault.healthy, false);
@@ -189,7 +189,7 @@ test('PR19-R4 P1-03-R4 批量配置变更存储异常注入：历史会话持续
 
       // 3) 解除存储异常 -> 重新执行配置重载/刷新后，两条撤销成功落库、指纹一致、健康恢复
       db.exec('DROP TRIGGER trg_r4_batch_compat_revoke_fault;');
-      const reloadAfterHeal = srv.server.auth.reloadCompatConfig({ DEMO_MODE: '1' });
+      const reloadAfterHeal = srv.server.auth.reloadCompatConfig({ ...TEST_DEMO_ENV, DEMO_MODE: '1' });
       assert.equal(reloadAfterHeal.revokedCompatSessions, 2, '存储异常解除后两条待撤销会话应全部落库');
       assert.equal(reloadAfterHeal.pendingCompatRevocations, 0);
       assert.equal(reloadAfterHeal.failedCompatRevocations, 0);
@@ -230,7 +230,7 @@ test('PR19-R4 P1-03-R4 批量配置变更存储异常注入：历史会话持续
       storageBackend: 'sqlite',
       sqlitePath,
       auditLogPath,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     assert.equal((await srvRestart.call('/api/auth/me', undefined, bearer(tokHq))).status, 401);
     assert.equal((await srvRestart.call('/api/auth/me', undefined, bearer(tokStore))).status, 401);
@@ -254,7 +254,7 @@ test('PR19-R4 P1-03-R4 批量配置变更存储异常注入：历史会话持续
       storageBackend: 'sqlite',
       sqlitePath,
       auditLogPath,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     const db = srv.server.sqliteService.db;
     const hqLogin = await srv.call('/api/auth/hq/login', {
@@ -287,7 +287,7 @@ test('PR19-R4 P1-03-R4 批量配置变更存储异常注入：历史会话持续
       assert.equal(healthScanFault.data.security.compatRevocation.pendingSweepCount, 1);
 
       // 在扫描故障仍存在时恢复配置（DEMO_MODE=1）-> 待补扫策略快照拦截历史会话，禁止复活！
-      srv.server.auth.reloadCompatConfig({ DEMO_MODE: '1' });
+      srv.server.auth.reloadCompatConfig({ ...TEST_DEMO_ENV, DEMO_MODE: '1' });
       const meDuringScanFault = await srv.call('/api/auth/me', undefined, bearer(oldToken));
       assert.equal(meDuringScanFault.status, 401, '待补扫快照生效期间即使恢复配置也不得令历史会话复活');
       assert.equal((await srv.call('/api/health')).data.security.healthy, false);
@@ -327,7 +327,7 @@ test('PR19-R4 R4-N01 补偿文件部分写入异常注入：不完整尾部隔�
       { id: 'usr-r4-s1', username: 'r4-staff-1', passwordHash: hashPassword('R4Staff1#2026'), roleScopes: [{ role: 'store_cashier', storeId: 'longxu' }] },
       { id: 'usr-r4-s2', username: 'r4-staff-2', passwordHash: hashPassword('R4Staff2#2026'), roleScopes: [{ role: 'store_kitchen', storeId: 'longxu' }] },
     ];
-    const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+    const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
     // 真实故障注入器：在指定写操作时先向真实 OS fd 写入一半字节（不含结尾 \n），第二段抛出 EIO
     let partialWriteArm = false;
@@ -551,7 +551,7 @@ test('PR19-R4 R4-N01 补偿文件部分写入异常注入：不完整尾部隔�
       { id: 'usr-r4-v1', username: 'r4-verify-1', passwordHash: hashPassword('R4Verify1#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
       { id: 'usr-r4-v2', username: 'r4-verify-2', passwordHash: hashPassword('R4Verify2#2026'), roleScopes: [{ role: 'store_cashier', storeId: 'longxu' }] },
     ];
-    const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+    const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
     // 注入一次「落盘字节静默损坏」（返回满长度但实际写入被破坏的不可解析字节），验证回读校验拒绝误报 persisted=true
     let corruptNextWriteBytes = true;

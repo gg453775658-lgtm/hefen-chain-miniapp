@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -6,7 +7,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDemoServer } from '../server/index.mjs';
 import {
-  DEMO_CREDENTIALS,
   hashPassword,
   sha256Hex,
 } from '../server/auth.mjs';
@@ -28,7 +28,7 @@ function makeTempDir(t, prefix = 'xunwei-pr19-') {
 
 async function startTestServer(t, {
   initial = '2026-12-30T02:00:00.000Z',
-  env = { DEMO_MODE: '1' },
+  env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   storageBackend = 'json',
   sqlitePath = undefined,
   db = null,
@@ -103,7 +103,7 @@ test('PR19 P0-01 全撤销角色（JSON 与 SQLite 双后端）：普通与资�
       { id: 'usr-p0-sec', username: 'p0-sec', passwordHash: hashPassword('P0Sec#2026'), roles: ['hq_security'] },
       { id: 'usr-p0-fin', username: 'p0-fin', passwordHash: hashPassword('P0Fin#2026'), roles: ['hq_finance'] },
     ];
-    const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+    const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
     const srv = await startTestServer(t, { storageBackend: backend, sqlitePath, auditLogPath, env });
     const adminLogin = await srv.call('/api/auth/login', { username: 'p0-admin', password: 'P0Admin#2026' });
@@ -219,7 +219,7 @@ test('PR19 P1-01 职责分离：hq_ops 移除 orders:pay、管理员禁自授资
   const { call } = await startTestServer(t, {
     storageBackend: 'sqlite',
     sqlitePath: join(makeTempDir(t, 'xunwei-p1-01-'), 'sod.sqlite'),
-    env: { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
   });
 
   const admin = (await call('/api/auth/login', { username: 'sod-admin', password: 'SodAdmin#01' })).data;
@@ -298,7 +298,7 @@ test('PR19 P1-02 用户创建内部 ID 不可复用：重复 ID 报 409、指定
     const { call } = await startTestServer(t, {
       storageBackend: backend,
       sqlitePath,
-      env: { DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
     });
 
     const admin = (await call('/api/auth/login', { username: 'p2-admin', password: 'P2Admin#2026' })).data;
@@ -366,7 +366,7 @@ test('PR19 P1-03 旧兼容账号改密生效与兼容关闭后历史会话失效
       { id: 'usr-p3-sec', username: 'p3-sec', passwordHash: hashPassword('P3Sec#2026'), roles: ['hq_security'] },
     ];
     const baseEnv = {
-      DEMO_MODE: '1',
+      ...TEST_DEMO_ENV, DEMO_MODE: '1',
       AUTH_USERS_JSON: JSON.stringify(personalUsers),
     };
 
@@ -489,7 +489,7 @@ test('PR19 P1-04 跨顾客下单幂等重放隔离（JSON 与 SQLite 双后端�
     const { call } = await startTestServer(t, {
       storageBackend: backend,
       sqlitePath,
-      env: { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
     });
 
     const custA = (await call('/api/auth/login', { username: 'idem-cust-a', password: 'IdemCustA#1' })).data;
@@ -604,7 +604,7 @@ test('PR19 P1-05 微信邀请并发原子消费与异步提交最终校验（JSO
       sqlitePath,
       wechatFetch: delayedFetch,
       env: {
-        DEMO_MODE: '1',
+        ...TEST_DEMO_ENV, DEMO_MODE: '1',
         WECHAT_APPID: 'wx_p105_app',
         WECHAT_APPSECRET: 'wx_p105_secret',
         AUTH_USERS_JSON: JSON.stringify(personalUsers),
@@ -725,7 +725,7 @@ test('PR19 P1-06 登录组合限速：多账号来源限速且忽略伪造 XFF�
       storageBackend: 'sqlite',
       sqlitePath: join(makeTempDir(t, 'xunwei-p1-06-src-'), 'rl.sqlite'),
       env: {
-        DEMO_MODE: '1',
+        ...TEST_DEMO_ENV, DEMO_MODE: '1',
         AUTH_LOGIN_MAX_ATTEMPTS: '10',
         AUTH_SOURCE_MAX_ATTEMPTS: '4',
         AUTH_SOURCE_WINDOW_SECONDS: '300',
@@ -778,7 +778,7 @@ test('PR19 P1-06 登录组合限速：多账号来源限速且忽略伪造 XFF�
   {
     const { call } = await startTestServer(t, {
       env: {
-        DEMO_MODE: '1',
+        ...TEST_DEMO_ENV, DEMO_MODE: '1',
         AUTH_LOGIN_MAX_ATTEMPTS: '10',
         AUTH_SOURCE_MAX_ATTEMPTS: '20',
         AUTH_ENTRY_MAX_ATTEMPTS: '2',
@@ -857,7 +857,7 @@ test('PR19 P1-07 顾客与员工身份持续约束：禁止跨类型授权、篡
     { id: 'usr-p7-admin', username: 'p7-admin', passwordHash: hashPassword('P7Admin#01'), roles: ['hq_admin'] },
     { id: 'usr-p7-sec', username: 'p7-sec', passwordHash: hashPassword('P7Sec#02'), roles: ['hq_security'] },
   ];
-  const demoEnv = { DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+  const demoEnv = { ...TEST_DEMO_ENV, DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
   const srv1 = await startTestServer(t, { storageBackend: 'sqlite', sqlitePath, env: demoEnv });
   const admin = (await srv1.call('/api/auth/login', { username: 'p7-admin', password: 'P7Admin#01' })).data;
@@ -934,7 +934,7 @@ test('PR19 P1-08 SQLite 安全状态恢复保护：安全变更推进切流指�
     { id: 'usr-p8-admin', username: 'p8-admin', passwordHash: hashPassword('P8Admin#01'), roles: ['hq_admin'] },
     { id: 'usr-p8-staff', username: 'p8-staff', passwordHash: hashPassword('P8Staff#02'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
   const srv1 = await startTestServer(t, { storageBackend: 'sqlite', sqlitePath, env });
   const adminLogin = (await srv1.call('/api/auth/login', { username: 'p8-admin', password: 'P8Admin#01' })).data;
@@ -1041,7 +1041,7 @@ test('PR19 P1-09 安全审计事务一致性：审计故障回滚登录与建用
     storageBackend: 'sqlite',
     sqlitePath,
     auditLogPath,
-    env: { DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
   });
 
   // 正常态先登录 admin 与两名员工

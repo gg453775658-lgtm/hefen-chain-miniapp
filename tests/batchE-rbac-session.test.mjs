@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -6,7 +7,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDemoServer } from '../server/index.mjs';
 import {
-  DEMO_CREDENTIALS,
   hashPassword,
   isScryptHash,
   sha256Hex,
@@ -26,7 +26,7 @@ function makeTempDir(t, prefix = 'xunwei-batchE-') {
 
 async function startTestServer(t, {
   initial = '2026-12-30T02:00:00.000Z',
-  env = { DEMO_MODE: '1' },
+  env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   storageBackend = 'json',
   sqlitePath = undefined,
   db = null,
@@ -164,7 +164,7 @@ test('XW-502 RBAC 职责分离与默认拒绝：hq_admin 无资金权、hq_finan
 
   const { call } = await startTestServer(t, {
     initial: '2026-12-30T02:00:00.000Z',
-    env: { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
     auditLogPath: auditPath,
   });
 
@@ -334,7 +334,7 @@ test('XW-502 一人多角色与采购自审拦截（JSON 与 SQLite 双后端）
       storageBackend: backend,
       sqlitePath,
       auditLogPath,
-      env: { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
     });
 
     const dualLogin = await call('/api/auth/login', { username: 'dual-mgr-supply', password: 'DualPass#2026' });
@@ -465,7 +465,7 @@ test('XW-502 会话安全：SHA-256 摘要存储、8h 截断、30min 闲置超�
 
   // 故意配置 SESSION_TTL_SECONDS=86400 (24h)，验证员工会话被截断至 8h (28800s)
   const env = {
-    DEMO_MODE: '1',
+    ...TEST_DEMO_ENV, DEMO_MODE: '1',
     SESSION_TTL_SECONDS: '86400',
     AUTH_USERS_JSON: JSON.stringify(personalUsers),
   };
@@ -613,7 +613,7 @@ test('XW-502 登录限速：连续失败触发 429 LOGIN_RATE_LIMITED + 入审�
     initial: '2026-12-30T02:00:00.000Z',
     auditLogPath,
     env: {
-      DEMO_MODE: '1',
+      ...TEST_DEMO_ENV, DEMO_MODE: '1',
       AUTH_LOGIN_MAX_ATTEMPTS: '3',
       AUTH_LOGIN_WINDOW_SECONDS: '600',
       AUTH_LOGIN_LOCK_SECONDS: '600',
@@ -653,7 +653,7 @@ test('XW-502 登录限速：连续失败触发 429 LOGIN_RATE_LIMITED + 入审�
 test('XW-502 微信登录地基与员工邀请绑定：未配置 503、生产禁 mock、mock 标记+不回传 OpenID、可注入 code2Session 不泄漏密钥、邀请单次/过期/禁顾客升权', async t => {
   // 1) 未配置 AppID/Secret 且未开 mock -> 503 WECHAT_NOT_CONFIGURED
   {
-    const { call } = await startTestServer(t, { env: { DEMO_MODE: '1' } });
+    const { call } = await startTestServer(t, { env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
     const res = await call('/api/auth/wechat/login', { code: 'wx-code-unconfigured' });
     assert.equal(res.status, 503);
     assert.equal(res.data.code, 'WECHAT_NOT_CONFIGURED');
@@ -726,7 +726,7 @@ test('XW-502 微信登录地基与员工邀请绑定：未配置 503、生产禁
       sqlitePath,
       auditLogPath,
       env: {
-        DEMO_MODE: '1',
+        ...TEST_DEMO_ENV, DEMO_MODE: '1',
         WECHAT_MOCK: '1',
         AUTH_USERS_JSON: JSON.stringify(personalUsers),
       },
@@ -832,7 +832,7 @@ test('XW-502 JSON 内存会话仅存 SHA-256 摘要 + 登出撤销 + SQLite 服�
   // 1) JSON 模式内存 Map 仅以 64-hex SHA-256 摘要为键，绝不存原文，且登出立即撤销
   const { call, server } = await startTestServer(t, {
     storageBackend: 'json',
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const login = await call('/api/auth/hq/login', {
     username: DEMO_CREDENTIALS.hq.user,
@@ -856,7 +856,7 @@ test('XW-502 JSON 内存会话仅存 SHA-256 摘要 + 登出撤销 + SQLite 服�
   const sq = await startTestServer(t, {
     storageBackend: 'sqlite',
     sqlitePath: join(dir, 'svc.sqlite'),
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const hqAdminActor = {
     authenticated: true,
@@ -880,4 +880,124 @@ test('XW-502 JSON 内存会话仅存 SHA-256 摘要 + 登出撤销 + SQLite 服�
   );
   const finSettled = sq.server.sqliteService.settleDay(hqFinanceActor, { date: '2026-12-30' }, new Date('2026-12-30T02:00:00Z'));
   assert.ok(Array.isArray(finSettled.result.batches));
+});
+
+// R2: current authority at request completion, independent of when the request began.
+test('XW-502-R2 当前会话到期或撤权时业务拒绝且宣传内容不变', async t => {
+  for (const backend of ['json', 'sqlite']) {
+    const dir = makeTempDir(t, 'xunwei-r2-current-');
+    const password = DEMO_CREDENTIALS.hq.pass;
+    const person = { id: 'usr-r2-current', username: 'fixture-current', passwordHash: hashPassword(password), roles: ['hq_ops'] };
+    const ctx = await startTestServer(t, { storageBackend: backend, sqlitePath: backend === 'sqlite' ? join(dir, 'state.sqlite') : undefined, env: { DEMO_MODE: '1', SESSION_TTL_SECONDS: '60', AUTH_USERS_JSON: JSON.stringify([person]) } });
+    const login = await ctx.call('/api/auth/hq/login', { username: person.username, password });
+    assert.equal(login.status, 200);
+    const before = (await ctx.call('/api/catalog')).data.banner;
+    const change = { active: true, kicker: '示例', title: '验收样稿', subtitle: '', cta: '点单' };
+    const expireAtBodyEnd = req => {
+      if (req.method === 'POST' && req.url === '/api/hq/banner') req.once('end', () => ctx.advanceMs(61_000));
+    };
+    ctx.server.prependListener('request', expireAtBodyEnd);
+    assert.equal((await ctx.call('/api/hq/banner', change, bearer(login.data.token))).status, 403);
+    ctx.server.removeListener('request', expireAtBodyEnd);
+    assert.deepEqual((await ctx.call('/api/catalog')).data.banner, before);
+    const current = await ctx.call('/api/auth/hq/login', { username: person.username, password });
+    assert.equal(current.status, 200);
+    const revokeAtBodyEnd = req => {
+      if (req.method === 'POST' && req.url === '/api/hq/banner') req.once('end', () => ctx.server.auth.revokeUserRole(person.id, { role: 'hq_ops' }));
+    };
+    ctx.server.prependListener('request', revokeAtBodyEnd);
+    assert.equal((await ctx.call('/api/hq/banner', change, bearer(current.data.token))).status, 403);
+    ctx.server.removeListener('request', revokeAtBodyEnd);
+    assert.deepEqual((await ctx.call('/api/catalog')).data.banner, before);
+  }
+});
+
+test('XW-502-R2 专用入口会话跨重启仍只包含合法选店或总部授权，个人组合保留', async t => {
+  const dir = makeTempDir(t, 'xunwei-r2-portals-');
+  const password = DEMO_CREDENTIALS.hq.pass;
+  const member = { id: 'usr-r2-portals', username: 'fixture-portals', passwordHash: hashPassword(password), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }, { role: 'store_cashier', storeId: 'wanxiu' }, { role: 'hq_supply' }] };
+  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify([member]) };
+  for (const backend of ['json', 'sqlite']) {
+    const opts = { storageBackend: backend, sqlitePath: backend === 'sqlite' ? join(dir, 'state.sqlite') : undefined, env };
+    let srv = await startTestServer(t, opts);
+    const login = (path, storeId) => srv.call(path, { username: member.username, password, ...(storeId ? { storeId } : {}) });
+    const store = await login('/api/auth/store/login', 'longxu');
+    const hq = await login('/api/auth/hq/login');
+    const personal = await login('/api/auth/login');
+    assert.equal(store.status, 200); assert.equal(hq.status, 200); assert.equal(personal.status, 200);
+    assert.deepEqual(store.data.roles, ['store_manager']);
+    assert.deepEqual(store.data.storeIds, ['longxu']);
+    assert.deepEqual(hq.data.roles, ['hq_supply']);
+    assert.deepEqual(personal.data.roles.sort(), ['hq_supply', 'store_cashier', 'store_manager']);
+    if (backend === 'sqlite') { await srv.close(); srv = await startTestServer(t, opts); }
+    for (const issued of [store, hq, personal]) {
+      const current = await srv.call('/api/auth/me', undefined, bearer(issued.data.token));
+      assert.equal(current.status, 200);
+      assert.deepEqual(current.data.roleScopes, issued.data.roleScopes);
+      assert.deepEqual(current.data.permissions, issued.data.permissions);
+    }
+    srv.server.auth.revokeUserRole(member.id, { role: 'store_manager', storeId: 'longxu' });
+    const limited = await srv.call('/api/auth/me', undefined, bearer(store.data.token));
+    assert.equal(limited.status, 200);
+    assert.equal(limited.data.role, 'none');
+    assert.deepEqual(limited.data.permissions, []);
+    assert.deepEqual(limited.data.roleScopes, []);
+  }
+});
+
+test('XW-502-R2 模拟模式不自动开放账号，配置移除后旧会话不复活', async t => {
+  const credentials = { username: DEMO_CREDENTIALS.hq.user, password: DEMO_CREDENTIALS.hq.pass };
+  const absent = await startTestServer(t, { env: { DEMO_MODE: '1' } });
+  assert.equal((await absent.call('/api/auth/hq/login', credentials)).status, 503);
+  const dir = makeTempDir(t, 'xunwei-r2-demo-config-');
+  const fullEnv = { DEMO_MODE: '1', ...TEST_DEMO_ENV };
+  const srv = await startTestServer(t, { storageBackend: 'sqlite', sqlitePath: join(dir, 'state.sqlite'), env: fullEnv });
+  const old = await srv.call('/api/auth/hq/login', credentials);
+  assert.equal(old.status, 200);
+  srv.server.auth.reloadCompatConfig({ DEMO_MODE: '1' });
+  assert.equal((await srv.call('/api/auth/me', undefined, bearer(old.data.token))).status, 401);
+  assert.equal((await srv.call('/api/auth/hq/login', credentials)).status, 503);
+  srv.server.auth.reloadCompatConfig(fullEnv);
+  assert.equal((await srv.call('/api/auth/me', undefined, bearer(old.data.token))).status, 401);
+  assert.equal((await srv.call('/api/auth/hq/login', credentials)).status, 200);
+});
+
+test('XW-502-R2 微信上游正文消费共用请求预算，仅使用注入的本地替身', async t => {
+  let aborted = false;
+  const srv = await startTestServer(t, {
+    env: { WECHAT_APPID: 'fixture-app', WECHAT_APPSECRET: DEMO_CREDENTIALS.hq.pass, WECHAT_UPSTREAM_TIMEOUT_MS: '40' },
+    wechatFetch: async (_url, options) => ({ ok: true, json: () => new Promise(() => {
+      options.signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+    }) }),
+  });
+  const out = await srv.call('/api/auth/wechat/login', { code: 'fixture-code' });
+  assert.equal(out.status, 504);
+  assert.equal(out.data.code, 'WECHAT_UPSTREAM_TIMEOUT');
+  assert.equal(aborted, true);
+});
+
+test('XW-502-R2 重复微信顾客登录与 me 均遵守实时撤权，旧凭据不转匿名订单', async t => {
+  for (const backend of ['json', 'sqlite']) {
+    const dir = makeTempDir(t, 'xunwei-r2-wechat-scope-');
+    const srv = await startTestServer(t, { storageBackend: backend, sqlitePath: backend === 'sqlite' ? join(dir, 'state.sqlite') : undefined, env: { DEMO_MODE: '1', WECHAT_MOCK: '1' } });
+    const first = await srv.call('/api/auth/wechat/login', { code: 'fixture-customer' });
+    assert.equal(first.status, 200);
+    srv.server.auth.revokeUserRole(first.data.userId, { role: 'customer' });
+    const again = await srv.call('/api/auth/wechat/login', { code: 'fixture-customer' });
+    assert.equal(again.status, 200);
+    assert.equal(again.data.userId, first.data.userId);
+    assert.equal(again.data.role, 'none');
+    assert.deepEqual(again.data.roleScopes, []);
+    assert.deepEqual(again.data.permissions, []);
+    const me = await srv.call('/api/auth/me', undefined, bearer(again.data.token));
+    assert.equal(me.status, 200);
+    assert.equal(me.data.role, again.data.role);
+    assert.deepEqual(me.data.permissions, again.data.permissions);
+    await srv.call('/api/auth/logout', {}, bearer(again.data.token));
+    const item = { storeId: 'longxu', clientId: 'fixture-order-client', requestId: 'fixture-order-id', items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }] };
+    const rejected = await srv.call('/api/orders', item, bearer(again.data.token));
+    assert.equal(rejected.status, 403);
+    assert.equal((await srv.call('/api/orders?clientId=fixture-order-client', undefined, bearer(again.data.token))).status, 403);
+    assert.equal((await srv.call('/api/orders?clientId=fixture-order-client')).data.orders.length, 0);
+  }
 });

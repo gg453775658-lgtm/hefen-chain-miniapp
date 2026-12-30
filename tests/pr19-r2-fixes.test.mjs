@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -7,7 +8,6 @@ import { join } from 'node:path';
 import { createDemoServer } from '../server/index.mjs';
 import {
   COMPAT_SESSION_STATES,
-  DEMO_CREDENTIALS,
   hashPassword,
   sha256Hex,
 } from '../server/auth.mjs';
@@ -34,7 +34,7 @@ function makeTempDir(t, prefix = 'xunwei-pr19-r2-') {
 
 async function startTestServer(t, {
   initial = '2026-12-30T03:00:00.000Z',
-  env = { DEMO_MODE: '1' },
+  env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   storageBackend = 'json',
   sqlitePath = undefined,
   db = null,
@@ -94,18 +94,18 @@ test('PR19-R2 P1-03-R2 兼容会话永久撤销：演示关闭、配送停用、
   const scenarios = [
     {
       name: 'demo_mode_disabled',
-      initialEnv: { DEMO_MODE: '1' },
+      initialEnv: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
       disabledEnv: { DEMO_MODE: '0' },
-      restoredEnv: { DEMO_MODE: '1' },
+      restoredEnv: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
       loginPath: '/api/auth/hq/login',
       loginBody: { username: DEMO_CREDENTIALS.hq.user, password: DEMO_CREDENTIALS.hq.pass },
       expectedRevokeReason: 'compat_demo_disabled',
     },
     {
       name: 'logistics_disabled',
-      initialEnv: { DEMO_MODE: '1', DISABLE_LOGISTICS_LOGIN: '0' },
-      disabledEnv: { DEMO_MODE: '1', DISABLE_LOGISTICS_LOGIN: '1' },
-      restoredEnv: { DEMO_MODE: '1', DISABLE_LOGISTICS_LOGIN: '0' },
+      initialEnv: { ...TEST_DEMO_ENV, DEMO_MODE: '1', DISABLE_LOGISTICS_LOGIN: '0' },
+      disabledEnv: { ...TEST_DEMO_ENV, DEMO_MODE: '1', DISABLE_LOGISTICS_LOGIN: '1' },
+      restoredEnv: { ...TEST_DEMO_ENV, DEMO_MODE: '1', DISABLE_LOGISTICS_LOGIN: '0' },
       loginPath: '/api/auth/logistics/login',
       loginBody: { username: DEMO_CREDENTIALS.logistics.user, password: DEMO_CREDENTIALS.logistics.pass },
       expectedRevokeReason: 'compat_logistics_disabled',
@@ -225,7 +225,7 @@ test('PR19-R2 P1-06-R2 限速容量清理保护有效锁定记录且容量耗尽
         storageBackend: backend,
         sqlitePath,
         env: {
-          DEMO_MODE: '1',
+          ...TEST_DEMO_ENV, DEMO_MODE: '1',
           AUTH_LOGIN_MAX_ATTEMPTS: '2',
           AUTH_LOGIN_WINDOW_SECONDS: '300',
           AUTH_LOGIN_LOCK_SECONDS: '180',
@@ -270,7 +270,7 @@ test('PR19-R2 P1-06-R2 限速容量清理保护有效锁定记录且容量耗尽
         storageBackend: backend,
         sqlitePath,
         env: {
-          DEMO_MODE: '1',
+          ...TEST_DEMO_ENV, DEMO_MODE: '1',
           AUTH_LOGIN_MAX_ATTEMPTS: '2',
           AUTH_LOGIN_WINDOW_SECONDS: '300',
           AUTH_LOGIN_LOCK_SECONDS: '180',
@@ -331,7 +331,7 @@ test('PR19-R2 P1-08-R2 主动登出纳入恢复保护指纹：推进计数与清
     { id: 'usr-lo-s1', username: 'lo-staff-1', passwordHash: hashPassword('LoStaff1#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
     { id: 'usr-lo-s2', username: 'lo-staff-2', passwordHash: hashPassword('LoStaff2#2026'), roleScopes: [{ role: 'store_cashier', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
   const readOrgMeta = srv => JSON.parse(
     srv.server.sqliteService.db.get("SELECT metadata_json FROM organizations WHERE id = 'org-xunwei'").metadata_json
@@ -448,7 +448,7 @@ test('PR19-R2 P1-09-R2 审计补偿持久化闭环：重启加载未完成补偿
     { id: 'usr-c-s1', username: 'comp-staff-1', passwordHash: hashPassword('CompStaff1#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
     { id: 'usr-c-s2', username: 'comp-staff-2', passwordHash: hashPassword('CompStaff2#2026'), roleScopes: [{ role: 'store_cashier', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
   // 1) 故障注入 -> 产生登出与管理员撤销补偿并落盘，同时验证补偿文件脱敏且已撤销会话立刻失效
   const srv1 = await startTestServer(t, { storageBackend: 'sqlite', sqlitePath, auditLogPath, env });
@@ -606,7 +606,7 @@ test('PR19-R2 R2-N01 auditor 账号治理：高权限角色目录单一来源、
     const { call } = await startTestServer(t, {
       storageBackend: backend,
       sqlitePath,
-      env: { DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', WECHAT_MOCK: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) },
     });
 
     const admin = (await call('/api/auth/login', { username: 'n01-admin', password: 'N01Admin#2026' })).data;

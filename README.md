@@ -6,7 +6,7 @@
 
 1. 解压源码；安装 **Node.js 20 或以上**。
 2. 在有 `package.json` 的目录，按需选择以下任一方式启动（无 NPM 依赖，无需 `npm install`）：
-   - **本机演示模式**（显式开启 `DEMO_MODE=1` 才启用演示默认账号；Windows 可直接双击 `start-demo.cmd`）：
+   - **本机演示模式**（显式开启 `DEMO_MODE=1` 仅启用模拟业务；门店/总部/配送登录仍需单独配置凭证，Windows 可在已配置环境中运行 `start-demo.cmd`）：
      ~~~sh
      DEMO_MODE=1 npm start
      ~~~
@@ -34,17 +34,17 @@
 
 - **真实密码严禁进入代码仓库**；必须通过启动环境变量或部署密钥注入。
 - **三类账号（门店、总部、配送）以及各门店之间不得共用密码**；服务端检测到共用密码时将拒绝启用冲突账号登录。
-- **非本机演示模式门禁**：只有明确设置 `DEMO_MODE=1`（或 `DEMO_MODE=true`）时才允许使用演示默认账号；未开启 `DEMO_MODE` 时，任何未配置完整用户名与密码的门店/总部/配送登录入口均直接拒绝启用（返回 `503`），**绝不静默回退默认密码**。
-- **自定义覆盖立即令默认密码失效**：即使开启了 `DEMO_MODE=1`，只要配置了对应角色或门店的自定义环境变量，该项对应的演示默认密码立即失效（返回 `401`）；若只配用户名未配密码（或反之）亦不会回退默认密码。
+- **登录门禁**：无论是否开启 `DEMO_MODE=1`，未配置完整用户名与密码的登录入口均返回 `503`。演示环境必须单独注入 `DEMO_STORE_LONGXU_USER/PASS`、`DEMO_STORE_WANXIU_USER/PASS`、`DEMO_HQ_USER/PASS`、`DEMO_LOGISTICS_USER/PASS`；这些账号仅在演示模式下启用。旧公开演示账号名退役，请使用新的独立身份；不要复用旧库中的公开兼容账号。
+- **自定义配置优先**：如设置该角色或门店的自定义用户名/密码，即不使用专用演示凭证；配置不完整仍拒绝启用。持久化个人改密以数据库为权威；配置关闭后的撤销不可恢复旧会话。
 - **试点禁用配送登录入口**：若试点暂不使用配送员登录，在非 `DEMO_MODE` 下不配置 `LOGISTICS_USER`/`LOGISTICS_PASS` 即默认不启用；也可显式设置 `DISABLE_LOGISTICS_LOGIN=1`（或 `ENABLE_LOGISTICS_LOGIN=0`），使 `/api/auth/logistics/login` 与 `role=logistics` 登录入口一律返回 `403`。
 
-| 账号类别 | 独立入口 / 接口 | 环境变量（按类/按店独立改密） | 仅在 `DEMO_MODE=1` 时可用的演示默认值（切勿用于生产） |
+| 账号类别 | 独立入口 / 接口 | 环境变量（按类/按店独立改密） | 演示环境变量（需自行设置，不得提交） |
 |---|---|---|---|
 | 顾客端 | `/` | 无需登录（`clientId` 仅作本机演示标识，**非真实身份认证**；真实微信身份见 **v0.6**） | — |
-| 门店账号（梧州龙圩店） | `/store` / `POST /api/auth/store/login` | `STORE_LONGXU_USER` / `STORE_LONGXU_PASS`（或 `STORE_ACCOUNTS` JSON 映射） | `store-longxu-demo` / `store-longxu-demo-pass` |
-| 门店账号（梧州万秀店） | `/store` / `POST /api/auth/store/login` | `STORE_WANXIU_USER` / `STORE_WANXIU_PASS`（或 `STORE_ACCOUNTS` JSON 映射） | `store-wanxiu-demo` / `store-wanxiu-demo-pass` |
-| 总部账号（全门店管理员） | `/hq` / `POST /api/auth/hq/login` | `HQ_USER` / `HQ_PASS`（全门店管理员权限；区域分级授权留待 **v0.6 RBAC**） | `hq-demo` / `hq-demo-pass` |
-| 配送账号 | `POST /api/auth/logistics/login` | `LOGISTICS_USER` / `LOGISTICS_PASS`（可设 `DISABLE_LOGISTICS_LOGIN=1` 禁用入口） | `logistics-demo` / `logistics-demo-pass` |
+| 门店账号（梧州龙圩店） | `/store` / `POST /api/auth/store/login` | `STORE_LONGXU_USER` / `STORE_LONGXU_PASS`（或 `STORE_ACCOUNTS` JSON 映射） | `DEMO_STORE_LONGXU_USER` / `DEMO_STORE_LONGXU_PASS` |
+| 门店账号（梧州万秀店） | `/store` / `POST /api/auth/store/login` | `STORE_WANXIU_USER` / `STORE_WANXIU_PASS`（或 `STORE_ACCOUNTS` JSON 映射） | `DEMO_STORE_WANXIU_USER` / `DEMO_STORE_WANXIU_PASS` |
+| 总部账号（全门店管理员） | `/hq` / `POST /api/auth/hq/login` | `HQ_USER` / `HQ_PASS`（全门店管理员权限；区域分级授权留待 **v0.6 RBAC**） | `DEMO_HQ_USER` / `DEMO_HQ_PASS` |
+| 配送账号 | `POST /api/auth/logistics/login` | `LOGISTICS_USER` / `LOGISTICS_PASS`（可设 `DISABLE_LOGISTICS_LOGIN=1` 禁用入口） | `DEMO_LOGISTICS_USER` / `DEMO_LOGISTICS_PASS` |
 
 - `STORE_ACCOUNTS` 服务端映射示例（支持按门店对象映射或账号数组映射）：
   ~~~sh

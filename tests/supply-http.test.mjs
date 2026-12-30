@@ -1,12 +1,13 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 
 async function demo(t, initial) {
   let time = new Date(initial);
-  const server = createDemoServer({ db: null, now: () => time, env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: null, now: () => time, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = 'http://127.0.0.1:' + server.address().port;

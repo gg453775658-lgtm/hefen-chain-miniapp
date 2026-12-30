@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { Fault, requireThat, stores, storeById } from './model.mjs';
@@ -66,14 +66,8 @@ export const SCRYPT_DEFAULTS = Object.freeze({
   saltBytes: 16,
 });
 
-export const DEMO_CREDENTIALS = Object.freeze({
-  stores: Object.freeze({
-    longxu: Object.freeze({ user: 'store-longxu-demo', pass: 'store-longxu-demo-pass' }),
-    wanxiu: Object.freeze({ user: 'store-wanxiu-demo', pass: 'store-wanxiu-demo-pass' }),
-  }),
-  hq: Object.freeze({ user: 'hq-demo', pass: 'hq-demo-pass' }),
-  logistics: Object.freeze({ user: 'logistics-demo', pass: 'logistics-demo-pass' }),
-});
+// 已公开的旧演示账号名退役，须配置新的独立身份。
+const RETIRED_DEMO_USERNAMES = new Set(['store-longxu-demo', 'store-wanxiu-demo', 'hq-demo', 'logistics-demo']);
 
 function fault(message, status, code) {
   const err = new Fault(message, status);
@@ -221,13 +215,19 @@ export function verifyPassword(password, storedHash) {
   }
 }
 
-// 进程内缓存演示常量密码的 scrypt 哈希（启动时按随机盐生成一次，不保留明文到账户对象中）
-const DEMO_HASH_CACHE = new Map();
-function getCachedDemoHash(key, plain) {
-  if (!DEMO_HASH_CACHE.has(key)) {
-    DEMO_HASH_CACHE.set(key, hashPassword(plain));
+// 仅复用本进程内完全相同的显式演示配置的随机盐 scrypt 输出；不缓存明文或无密钥口令摘要。
+// 配置密码变化必定生成不同缓存键，认证仍使用持久化 scrypt 校验；缓存有固定上限。
+const DEMO_CACHE_KEY = randomBytes(32);
+const demoHashCache = new Map();
+function hashConfiguredDemoCredential(category, username, password) {
+  const key = createHmac('sha256', DEMO_CACHE_KEY)
+    .update(JSON.stringify([category, username, password]))
+    .digest('hex');
+  if (!demoHashCache.has(key)) {
+    if (demoHashCache.size >= 32) demoHashCache.delete(demoHashCache.keys().next().value);
+    demoHashCache.set(key, hashPassword(password));
   }
-  return DEMO_HASH_CACHE.get(key);
+  return demoHashCache.get(key);
 }
 
 // ================= TTL / RATE LIMIT CONFIG =================
@@ -438,7 +438,7 @@ function parsePersonalUsersConfig(source, { organizationId, catalogStores }) {
   return parsed;
 }
 
-function resolveSingleAccount(userRaw, passRaw, demoCred, demoMode) {
+function resolveSingleAccount(userRaw, passRaw, demoUserRaw, demoPassRaw, demoMode) {
   const user = trimmed(userRaw);
   const pass = rawPassword(passRaw);
   if (user || pass) {
@@ -447,8 +447,11 @@ function resolveSingleAccount(userRaw, passRaw, demoCred, demoMode) {
     }
     return { account: null, misconfigured: true };
   }
-  if (demoMode && demoCred) {
-    return { account: { user: demoCred.user, pass: demoCred.pass, source: 'demo', conflict: false }, misconfigured: false };
+  if (demoMode) {
+    const demoUser = trimmed(demoUserRaw);
+    const demoPass = rawPassword(demoPassRaw);
+    if (demoUser && demoPass) return { account: { user: demoUser, pass: demoPass, source: 'demo', conflict: false }, misconfigured: false };
+    if (demoUser || demoPass) return { account: null, misconfigured: true };
   }
   return { account: null, misconfigured: false };
 }
@@ -494,7 +497,7 @@ function buildPublicSessionPayload({
   const hasOrgScope = (roleScopes || []).some(rs => rs.scopeLevel === SCOPE_LEVELS.ORGANIZATION);
   const resolvedStore = store || (activeStoreId ? catalogStores.find(s => s.id === activeStoreId) || null : null);
 
-  return {
+  const payload = {
     ...(token !== undefined ? { token } : {}),
     userId,
     ...(userType ? { userType } : {}),
@@ -524,6 +527,8 @@ function buildPublicSessionPayload({
     ...(simulated ? { simulated: true } : {}),
     mfaEnabled: Boolean(mfaEnabled),
   };
+  Object.defineProperty(payload, 'deniedPermissions', { value: [...deniedPermissions], enumerable: false });
+  return payload;
 }
 
 function resolvePortalRoleFromScopes(roleScopes, preferredLegacyRole = null) {
@@ -1933,8 +1938,9 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     if (!globalStoreConfigError && currentDemoMode) {
       for (const s of catalogStores) {
         if (configuredStoreIds.has(s.id)) continue;
-        const demo = DEMO_CREDENTIALS.stores[s.id];
-        if (demo) {
+        const prefix = 'DEMO_STORE_' + s.id.toUpperCase();
+        const demo = { user: trimmed(targetEnv?.[prefix + '_USER']), pass: rawPassword(targetEnv?.[prefix + '_PASS']) };
+        if (demo.user && demo.pass) {
           rawStoreEntries.push({
             user: demo.user,
             pass: demo.pass,
@@ -1947,10 +1953,10 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       }
     }
 
-    const hqCfg = resolveSingleAccount(targetEnv?.HQ_USER, targetEnv?.HQ_PASS, DEMO_CREDENTIALS.hq, currentDemoMode);
+    const hqCfg = resolveSingleAccount(targetEnv?.HQ_USER, targetEnv?.HQ_PASS, targetEnv?.DEMO_HQ_USER, targetEnv?.DEMO_HQ_PASS, currentDemoMode);
     const logisticsCfg = currentLogisticsDisabled
       ? { account: null, misconfigured: false }
-      : resolveSingleAccount(targetEnv?.LOGISTICS_USER, targetEnv?.LOGISTICS_PASS, DEMO_CREDENTIALS.logistics, currentDemoMode);
+      : resolveSingleAccount(targetEnv?.LOGISTICS_USER, targetEnv?.LOGISTICS_PASS, targetEnv?.DEMO_LOGISTICS_USER, targetEnv?.DEMO_LOGISTICS_PASS, currentDemoMode);
 
     // 2) 校验三类兼容账号及门店账号之间不得共用密码、门店账号之间不得重名（与 P1-02 保持一致）
     const activeLegacyRaw = [
@@ -1958,6 +1964,12 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       ...(hqCfg.account ? [{ ...hqCfg.account, category: 'hq', _ref: hqCfg.account }] : []),
       ...(logisticsCfg.account ? [{ ...logisticsCfg.account, category: 'logistics', _ref: logisticsCfg.account }] : []),
     ];
+    for (const entry of activeLegacyRaw) {
+      if (RETIRED_DEMO_USERNAMES.has(entry.user.toLowerCase())) {
+        entry.conflict = true;
+        if (entry._ref) entry._ref.conflict = true;
+      }
+    }
     for (let i = 0; i < activeLegacyRaw.length; i++) {
       for (let j = i + 1; j < activeLegacyRaw.length; j++) {
         const a = activeLegacyRaw[i];
@@ -1976,7 +1988,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     // 立即将环境变量/演示账号密码转为 scrypt 哈希并丢弃明文，不在内存长期保留明文密码
     const storeAccounts = rawStoreEntries.map(entry => {
       const passwordHash = entry.source === 'demo'
-        ? getCachedDemoHash(`store:${entry.user}`, entry.pass)
+        ? hashConfiguredDemoCredential('store', entry.user, entry.pass)
         : hashPassword(entry.pass);
       const roleScopes = entry.storeIds.map(sid => ({
         role: 'store_manager',
@@ -2009,7 +2021,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     let hqAccount = null;
     if (hqCfg.account) {
       const passwordHash = hqCfg.account.source === 'demo'
-        ? getCachedDemoHash(`hq:${hqCfg.account.user}`, hqCfg.account.pass)
+        ? hashConfiguredDemoCredential('hq', hqCfg.account.user, hqCfg.account.pass)
         : hashPassword(hqCfg.account.pass);
       hqAccount = {
         id: `usr:hq:${hqCfg.account.user}`,
@@ -2039,7 +2051,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     let logisticsAccount = null;
     if (logisticsCfg.account) {
       const passwordHash = logisticsCfg.account.source === 'demo'
-        ? getCachedDemoHash(`logistics:${logisticsCfg.account.user}`, logisticsCfg.account.pass)
+        ? hashConfiguredDemoCredential('logistics', logisticsCfg.account.user, logisticsCfg.account.pass)
         : hashPassword(logisticsCfg.account.pass);
       logisticsAccount = {
         id: `usr:logistics:${logisticsCfg.account.user}`,
@@ -3182,6 +3194,19 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     revokeDisallowedCompatSessions(now());
   }
 
+  function confinePortalScopes(scopes, context, selectedStoreId) {
+    if (context === 'personal') return scopes;
+    if (context === 'store') return scopes.filter(rs => rs.scopeLevel === SCOPE_LEVELS.STORE && rs.storeId === selectedStoreId);
+    if (context === 'hq') return scopes.filter(rs => rs.scopeLevel === SCOPE_LEVELS.ORGANIZATION && ROLES[rs.role]?.userType === 'staff');
+    if (context === 'logistics') return scopes.filter(rs => rs.role === 'courier');
+    if (context === 'customer' || context === 'auditor') return scopes.filter(rs => rs.role === context);
+    if (Object.hasOwn(ROLES, context)) {
+      const def = ROLES[context];
+      return scopes.filter(rs => rs.role === context && (def.scopeLevel !== SCOPE_LEVELS.STORE || rs.storeId === selectedStoreId));
+    }
+    return null; // 无可靠入口上下文的历史会话必须重新登录。
+  }
+
   function applyContinuousSessionConstraints(user, sess, meta) {
     const authMethod = meta?.authMethod || 'password';
     const isWechatCustomerAuth = authMethod === 'wechat_miniapp' || authMethod === 'wechat_mock';
@@ -3194,7 +3219,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         authMethod,
         userType: user.userType,
       });
-      return confined;
+      return meta?.portalContextVersion === 1 ? confinePortalScopes(confined, meta.portalContext, sess.activeStoreId) : null;
     }
 
     // 员工 / 配送员 / 审计员会话必须来自独立员工认证，且用户类型与会话类型持续一致
@@ -3208,12 +3233,13 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     if (compat.logisticsDisabled || isLogisticsDisabledEnv(activeEnv)) {
       confined = confined.filter(rs => rs.role !== 'courier');
     }
-    return confined;
+    return meta?.portalContextVersion === 1 ? confinePortalScopes(confined, meta.portalContext, sess.activeStoreId) : null;
   }
 
   function issueSessionForUser(user, {
     activeStoreId = null,
     legacyRole = null,
+    portalContext = 'personal',
     demo = false,
     authMethod = 'password',
     simulated = false,
@@ -3231,11 +3257,14 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     if (isWechatCustomerAuth && user.userType !== 'customer') {
       throw fault('非顾客账号不可通过顾客微信认证签发会话', 403, 'CUSTOMER_LOGIN_ONLY');
     }
-    const roleScopes = filterRoleScopesForSession(user.roleScopes || [], {
+    const context = isWechatCustomerAuth ? 'customer' : portalContext;
+    const filtered = filterRoleScopesForSession(user.roleScopes || [], {
       sessionType,
       authMethod,
       userType: user.userType,
     });
+    const roleScopes = confinePortalScopes(filtered, context, activeStoreId);
+    if (!roleScopes) throw fault('会话入口无效，请重新登录', 403, 'PERMISSION_DENIED');
 
     const isCustomer = sessionType === 'customer';
     const effectiveTtlMs = isCustomer ? customerTtlMs : ttlMs;
@@ -3247,12 +3276,15 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     const tokenDigest = sha256Hex(token);
     const effectiveDenied = deniedPermissions ?? user.deniedPermissions ?? [];
     const portalRole = resolvePortalRoleFromScopes(roleScopes, legacyRole);
-    const effectiveActiveStoreId = roleScopes.length > 0 ? activeStoreId : null;
+    const effectiveActiveStoreId = roleScopes.some(rs => rs.scopeLevel === SCOPE_LEVELS.STORE && rs.storeId === activeStoreId) ? activeStoreId : null;
     const store = effectiveActiveStoreId ? catalogStores.find(s => s.id === effectiveActiveStoreId) || null : null;
+    const selectedStoreId = catalogStores.some(s => s.id === activeStoreId) ? activeStoreId : null;
 
     const meta = {
       ...clientMeta,
       portalRole,
+      portalContext: context,
+      portalContextVersion: 1,
       demo: Boolean(demo || user.demo),
       authMethod,
       simulated: Boolean(simulated),
@@ -3269,7 +3301,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         tokenDigest,
         sessionType,
         organizationId: user.organizationId || orgId,
-        activeStoreId: store ? store.id : null,
+        activeStoreId: selectedStoreId,
         idleExpiresAt: new Date(idleExpiresAtMs).toISOString(),
         expiresAt: new Date(expiresAtMs).toISOString(),
         clientMeta: meta,
@@ -3312,7 +3344,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         tokenDigest,
         sessionType,
         organizationId: user.organizationId || orgId,
-        activeStoreId: store ? store.id : null,
+        activeStoreId: selectedStoreId,
         status: 'active',
         createdAtMs,
         lastSeenAtMs: createdAtMs,
@@ -3444,11 +3476,9 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         } catch { /* ignore */ }
       }
 
-      const deniedPermissions = Array.isArray(meta.deniedPermissions)
-        ? meta.deniedPermissions
-        : (user.deniedPermissions || []);
+      const deniedPermissions = [...new Set([...(Array.isArray(meta.deniedPermissions) ? meta.deniedPermissions : []), ...(user.deniedPermissions || [])])];
       const portalRole = resolvePortalRoleFromScopes(effectiveRoleScopes, meta.portalRole || null);
-      const effectiveActiveStoreId = effectiveRoleScopes.length > 0 ? (sess.activeStoreId || null) : null;
+      const effectiveActiveStoreId = effectiveRoleScopes.some(rs => rs.scopeLevel === SCOPE_LEVELS.STORE && rs.storeId === sess.activeStoreId) ? sess.activeStoreId : null;
 
       return buildPublicSessionPayload({
         userId: user.id,
@@ -3461,7 +3491,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         deniedPermissions,
         activeStoreId: effectiveActiveStoreId,
         expiresAtMs: expMs,
-        idleExpiresAtMs: nextIdleExpMs,
+        idleExpiresAtMs: touch && !sqliteTx ? nextIdleExpMs : idleExpMs,
         ttlSeconds: Math.floor(effectiveTtlMs / 1000),
         idleTtlSeconds: Math.floor(effectiveIdleMs / 1000),
         demo: Boolean(meta.demo || user.demo),
@@ -3507,11 +3537,9 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       sess.idleExpiresAtMs = Math.min(sess.expiresAtMs, nowMs + effectiveIdleMs);
     }
 
-    const deniedPermissions = Array.isArray(meta.deniedPermissions)
-      ? meta.deniedPermissions
-      : (user.deniedPermissions || []);
+    const deniedPermissions = [...new Set([...(Array.isArray(meta.deniedPermissions) ? meta.deniedPermissions : []), ...(user.deniedPermissions || [])])];
     const portalRole = resolvePortalRoleFromScopes(effectiveRoleScopes, meta.portalRole || null);
-    const effectiveActiveStoreId = effectiveRoleScopes.length > 0 ? sess.activeStoreId : null;
+    const effectiveActiveStoreId = effectiveRoleScopes.some(rs => rs.scopeLevel === SCOPE_LEVELS.STORE && rs.storeId === sess.activeStoreId) ? sess.activeStoreId : null;
 
     return buildPublicSessionPayload({
       userId: user.id,
@@ -3543,9 +3571,9 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     return resolveSessionInternal(reqOrToken, { currentNow, touch: false, sqliteTx });
   }
 
-  function actor(req) {
-    // 旧 x-demo-role / x-demo-store 自报头不再作为授权依据，仅信任服务端签发的会话令牌（摘要校验）。
-    const session = resolveSession(req);
+  function actor(req, resolvedSession = undefined) {
+    // 使用同源已校验会话，不再二次读取或重复触碰会话。
+    const session = resolvedSession === undefined ? resolveSession(req) : resolvedSession;
     if (!session) {
       return {
         authenticated: false,
@@ -3559,13 +3587,12 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         storeId: null,
       };
     }
-    const u = loadUserWithScopesById(session.userId);
-    const deniedPermissions = u?.deniedPermissions || [];
+    const deniedPermissions = session.deniedPermissions || [];
     return {
       authenticated: true,
       rbacAuthoritative: true,
       userId: session.userId,
-      userType: session.userType || u?.userType || null,
+      userType: session.userType || null,
       role: session.role,
       sessionType: session.sessionType,
       roles: session.roles,
@@ -3687,7 +3714,8 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       const storeScopes = scopes.filter(rs => rs.scopeLevel === SCOPE_LEVELS.STORE && rs.storeId);
       let activeStoreId = null;
 
-      if (requestedRole === 'store') {
+      const exactStore = ROLES[requestedRole]?.scopeLevel === SCOPE_LEVELS.STORE;
+      if (requestedRole === 'store' || exactStore) {
         requireThat(requestedStoreId.length > 0, '请选择登录门店', 400);
         if (scopes.length > 0) {
           const allowedStores = new Set(storeScopes.map(rs => rs.storeId));
@@ -3695,8 +3723,9 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
             throw fault('该账号无权登录所选门店', 403, 'STORE_ACCESS_DENIED');
           }
           storeById(requestedStoreId, activeCatalog);
-          activeStoreId = requestedStoreId;
         }
+        storeById(requestedStoreId, activeCatalog);
+        activeStoreId = requestedStoreId;
       } else if (requestedStoreId) {
         if (scopes.length > 0) {
           const allowedStores = new Set(storeScopes.map(rs => rs.storeId));
@@ -3711,11 +3740,15 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         activeStoreId = storeScopes[0].storeId;
       }
 
-      const portalRole = resolvePortalRoleFromScopes(scopes, requestedRole === 'store' ? 'store' : null);
+      const portalContext = requestedRole || 'personal';
+      const allowedScopes = confinePortalScopes(scopes, portalContext, activeStoreId);
+      if (scopes.length > 0 && !allowedScopes?.length) throw fault('该账号无权登录所选入口', 403, 'PERMISSION_DENIED');
+      const portalRole = resolvePortalRoleFromScopes(allowedScopes || [], requestedRole);
 
       return issueSessionForUser(registeredPersonal, {
         activeStoreId,
         legacyRole: portalRole,
+        portalContext,
         demo: false,
         authMethod: 'password',
         clientMeta: { clientIp },
@@ -3752,7 +3785,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         throw fault(compat.globalStoreConfigError, 503, 'AUTH_NOT_CONFIGURED');
       }
       if (compat.storeAccounts.length === 0) {
-        throw fault('未配置门店登录凭证且未开启演示模式（DEMO_MODE=1），门店登录未启用', 503, 'AUTH_NOT_CONFIGURED');
+        throw fault('未配置门店登录凭证（包括显式演示凭证），门店登录未启用', 503, 'AUTH_NOT_CONFIGURED');
       }
 
       let matched = null;
@@ -3777,13 +3810,10 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
           throw fault('该账号已被停用或锁定，无法登录', 403, 'USER_DISABLED');
         }
         storeById(requestedStoreId, activeCatalog);
-        const liveScopes = liveUser.roleScopes || [];
-        const hasRequestedStore = liveScopes.some(
-          rs => rs.scopeLevel === SCOPE_LEVELS.ORGANIZATION || (rs.scopeLevel === SCOPE_LEVELS.STORE && rs.storeId === requestedStoreId)
-        );
         return issueSessionForUser(liveUser, {
-          activeStoreId: hasRequestedStore ? requestedStoreId : null,
-          legacyRole: hasRequestedStore ? 'store' : 'none',
+          activeStoreId: requestedStoreId,
+          legacyRole: 'store',
+          portalContext: 'store',
           demo: matched.demo,
           authMethod: 'password',
           deniedPermissions: matched.deniedPermissions,
@@ -3801,7 +3831,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       if (targetAccounts.length === 0) {
         const knownStore = catalogStores.some(s => s.id === requestedStoreId);
         if (knownStore) {
-          throw fault('该门店未配置登录凭证且未开启演示模式（DEMO_MODE=1），登录未启用', 503, 'AUTH_NOT_CONFIGURED');
+          throw fault('该门店未配置登录凭证（包括显式演示凭证），登录未启用', 503, 'AUTH_NOT_CONFIGURED');
         }
         return failWithRateLimit(fault('账号或密码错误', 401));
       }
@@ -3818,7 +3848,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         throw fault('该角色账号密码配置不完整，拒绝启用登录', 503, 'AUTH_NOT_CONFIGURED');
       }
       if (!acc) {
-        throw fault('未配置该角色登录凭证且未开启演示模式（DEMO_MODE=1），登录未启用', 503, 'AUTH_NOT_CONFIGURED');
+        throw fault('未配置该角色登录凭证（包括显式演示凭证），登录未启用', 503, 'AUTH_NOT_CONFIGURED');
       }
       if (acc.conflict) {
         throw fault('门店、总部与配送账号不得共用相同密码，请分别配置独立凭证', 503, 'SHARED_CREDENTIALS_FORBIDDEN');
@@ -3835,7 +3865,8 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       }
       return issueSessionForUser(liveUser, {
         activeStoreId: null,
-        legacyRole: resolvePortalRoleFromScopes(liveUser.roleScopes, requestedRole),
+        legacyRole: requestedRole,
+        portalContext: requestedRole,
         demo: acc.demo,
         authMethod: 'password',
         deniedPermissions: acc.deniedPermissions,
@@ -3859,16 +3890,13 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
           if (!liveUser || liveUser.status !== 'active') {
             throw fault('该账号已被停用或锁定，无法登录', 403, 'USER_DISABLED');
           }
-          const liveScopes = liveUser.roleScopes || [];
           const candidateStore = legacyRole === 'store'
             ? (requestedStoreId && acc.storeIds.includes(requestedStoreId) ? requestedStoreId : acc.storeIds[0])
             : null;
-          const activeStoreId = candidateStore && liveScopes.some(rs => rs.scopeLevel === SCOPE_LEVELS.STORE && rs.storeId === candidateStore)
-            ? candidateStore
-            : null;
           return issueSessionForUser(liveUser, {
-            activeStoreId,
-            legacyRole: resolvePortalRoleFromScopes(liveScopes, legacyRole),
+            activeStoreId: candidateStore,
+            legacyRole,
+            portalContext: legacyRole,
             demo: acc.demo,
             authMethod: 'password',
             deniedPermissions: acc.deniedPermissions,

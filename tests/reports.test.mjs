@@ -1,9 +1,10 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import vm from 'node:vm';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 import { emptyState, createOrder, payOrder, refundOrder } from '../server/model.mjs';
 import { reserveRetail, consumeRetail } from '../server/inventory.mjs';
 import {
@@ -56,7 +57,7 @@ function parseCsv(text) {
   return lines.map(parseCsvLine);
 }
 
-async function startDemo(t, { initial = '2026-12-16T04:00:00Z', env = { DEMO_MODE: '1' } } = {}) {
+async function startDemo(t, { initial = '2026-12-16T04:00:00Z', env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' } } = {}) {
   let time = new Date(initial);
   const server = createDemoServer({ db: null, now: () => time, env });
   server.listen(0, '127.0.0.1');
@@ -466,7 +467,7 @@ test('v0.5 CSV 导出内容校验：BOM、模拟标记行、人民币元表头�
 test('v0.5 经营报表与 CSV 越权拒绝：仅已登录总部可查/导出，无令牌/伪造/旧头/门店/配送/URL传token/过期/登出全部返回403', async t => {
   const { call, login, advanceMs } = await startDemo(t, {
     initial: '2026-12-16T04:00:00Z',
-    env: { DEMO_MODE: '1', SESSION_TTL_SECONDS: '3600' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', SESSION_TTL_SECONDS: '3600' },
   });
   const hq = await login('hq');
   const lx = await login('store', 'longxu');

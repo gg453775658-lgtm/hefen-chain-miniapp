@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -5,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 import { beijingIso, createAuditLogger, maskIdentifier, sanitizeDetail } from '../server/audit.mjs';
 
 function makeTempDir(t) {
@@ -14,7 +15,7 @@ function makeTempDir(t) {
   return dir;
 }
 
-async function startAuditedServer(t, { auditLogPath, initial = '2026-12-28T02:00:00Z', env = { DEMO_MODE: '1' } }) {
+async function startAuditedServer(t, { auditLogPath, initial = '2026-12-28T02:00:00Z', env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' } }) {
   let time = new Date(initial);
   const server = createDemoServer({
     db: null,
@@ -46,7 +47,7 @@ test('XW-505 审计日志单元：目录自动创建与 0700/0600 权限、北�
 
   const logger = createAuditLogger({ filePath: nestedLog, now: () => fixed });
   const ok1 = logger.log({
-    session: { role: 'hq', username: 'hq-demo' },
+    session: { role: 'hq', username: 'fixture-hq-actor' },
     action: 'test.sensitive',
     target: 'order:123',
     detail: {
@@ -87,7 +88,7 @@ test('XW-505 审计日志单元：目录自动创建与 0700/0600 权限、北�
   const lines = raw.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(lines.length, 2);
   assert.equal(lines[0].ts, '2026-12-28T17:30:45.678+08:00');
-  assert.equal(lines[0].actor, 'hq/hq-demo');
+  assert.equal(lines[0].actor, 'hq/fixture-hq-actor');
   assert.equal(lines[0].action, 'test.sensitive');
   assert.deepEqual(lines[0].detail, { note: 'ok', nested: { safe: 42 } });
   assert.equal(lines[1].actor, 'anonymous');

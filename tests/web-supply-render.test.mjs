@@ -1,9 +1,10 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import vm from 'node:vm';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 
 function makeStorage() {
   const m = new Map();
@@ -51,7 +52,7 @@ async function waitFor(pred) {
 }
 
 test('三个独立网页入口（顾客/门店/总部）分别渲染、登录后显示采购与配送且使用人民币元显示', async t => {
-  const server = createDemoServer({ db: null, now: () => new Date('2026-12-16T04:00:00Z'), env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: null, now: () => new Date('2026-12-16T04:00:00Z'), env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = 'http://127.0.0.1:' + server.address().port;
@@ -168,7 +169,7 @@ test('三个独立网页入口（顾客/门店/总部）分别渲染、登录后
 
 test('XW-305 总部端信息架构：首页展示门店汇总卡与T+1说明、不平铺流水订单，点击门店卡进入详情并支持返回', async t => {
   let now = new Date('2026-12-16T04:00:00Z');
-  const server = createDemoServer({ db: null, now: () => now, env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: null, now: () => now, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = 'http://127.0.0.1:' + server.address().port;
@@ -374,7 +375,7 @@ test('XW-305 总部端信息架构：首页展示门店汇总卡与T+1说明、�
 
 test('XW-305 审查修复：总部汇总待结算纳入历史未结流水与跨日退款抵扣，并与实际结算批次金额对账一致', async t => {
   let now = new Date('2026-12-16T04:00:00Z');
-  const server = createDemoServer({ db: null, now: () => now, env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: null, now: () => now, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = 'http://127.0.0.1:' + server.address().port;

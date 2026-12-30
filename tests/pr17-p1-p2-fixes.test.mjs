@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -7,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILTIN_CATALOG } from '../server/catalog.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 import { createDemoServer } from '../server/index.mjs';
 import {
   emptyState,
@@ -90,7 +91,7 @@ function spawnIpcWorker(script, env = {}) {
   const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-    env: { ...process.env, ...env },
+    env: { ...process.env, ...TEST_DEMO_ENV, ...env },
   });
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
@@ -166,7 +167,7 @@ test('P1-01 回滚闸门绑定：异路径配置下 SQLite 写入后 JSON 服务
     auditLogPath: null,
     seed: false,
     now: () => fixedNow,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const storageId = ctx.server.storageId;
   assert.ok(typeof storageId === 'string' && storageId.length > 0);
@@ -199,7 +200,7 @@ test('P1-01 回滚闸门绑定：异路径配置下 SQLite 写入后 JSON 服务
       storageBackend: 'json',
       auditLogPath: null,
       now: () => fixedNow,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof RollbackGateError && err.code === 'ERR_JSON_ROLLBACK_FORBIDDEN'
   );
@@ -214,7 +215,7 @@ test('P1-01 回滚闸门绑定：异路径配置下 SQLite 写入后 JSON 服务
       storageBackend: 'json',
       auditLogPath: null,
       now: () => fixedNow,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_STORAGE_CONFIG_MISMATCH'
   );
@@ -227,7 +228,7 @@ test('P1-01 回滚闸门绑定：异路径配置下 SQLite 写入后 JSON 服务
       storageBackend: 'json',
       auditLogPath: null,
       now: () => fixedNow,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_STORAGE_CONFIG_MISMATCH'
   );
@@ -239,7 +240,7 @@ test('P1-01 回滚闸门绑定：异路径配置下 SQLite 写入后 JSON 服务
       storageBackend: 'sqlite',
       auditLogPath: null,
       now: () => fixedNow,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_STORAGE_CONFIG_MISMATCH'
   );
@@ -255,7 +256,7 @@ test('P1-01 回滚闸门绑定：异路径配置下 SQLite 写入后 JSON 服务
       storageBackend: 'json',
       auditLogPath: null,
       now: () => fixedNow,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_STORAGE_STATE_CORRUPT'
   );
@@ -292,7 +293,7 @@ test('P1-01 多进程并发启动：异路径 JSON 与 SQLite 同时竞争启动
           auditLogPath: null,
           seed: false,
           now: () => new Date('2026-12-16T04:00:00Z'),
-          env: { DEMO_MODE: '1' },
+          env: { ...process.env, DEMO_MODE: '1' },
         });
         srv.listen(0, '127.0.0.1');
         await once(srv, 'listening');
@@ -359,7 +360,7 @@ test('P1-02 双读明细校验：金额汇总完全一致但营业日期/门店/
 
   let clock = day1;
   const service = createSqliteStoreService({ db, seed: false, now: () => clock });
-  const hqWho = { role: 'hq', username: 'hq-demo' };
+  const hqWho = { role: 'hq', username: 'fixture-hq-actor' };
   const custWho = { role: 'customer' };
 
   const orderInput1 = {
@@ -445,7 +446,7 @@ test('P1-03 旧客户端无显式幂等键重放下单与采购创建：返回�
     auditLogPath: null,
     seed: false,
     now: () => fixedNow,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const db = server.sqliteService.db;
   const hq = await login('hq');
@@ -540,7 +541,7 @@ test('P1-04 零金额限制：SQLite 与 JSON 模式下零元订单/采购创建
     auditLogPath: null,
     seed: false,
     now: () => fixedNow,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const db = sq.server.sqliteService.db;
   const sqStore = await sq.login('store', 'longxu');
@@ -601,7 +602,7 @@ test('P1-04 零金额限制：SQLite 与 JSON 模式下零元订单/采购创建
     catalog: zeroCatalog,
     auditLogPath: null,
     now: () => fixedNow,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const jsStore = await js.login('store', 'longxu');
   const ordersBefore = (await js.call('/api/orders?storeId=longxu', undefined, jsStore)).data.orders.length;
@@ -755,7 +756,7 @@ test('P2 多进程并发：并发付款与并发退款（含付款/退款并发�
           db.close();
           process.send({ type: 'result', workerId, mode, ok: true, status: out.status }, () => process.exit(0));
         } else {
-          const out = svc.refundOrder({ role: 'store', storeId: 'longxu', username: 'store-longxu-demo' }, orderId, {}, new Date(${JSON.stringify(fixedIso)}));
+          const out = svc.refundOrder({ role: 'store', storeId: 'longxu', username: 'fixture-longxu-actor' }, orderId, {}, new Date(${JSON.stringify(fixedIso)}));
           db.close();
           process.send({ type: 'result', workerId, mode, ok: true, status: out.order.status, alreadyRefunded: out.auditDetail.alreadyRefunded }, () => process.exit(0));
         }
@@ -848,9 +849,9 @@ test('P2 多进程并发：并发签收（6 进程同签同一采购单，严格
   {
     const db = openDatabase({ path: sqliteFile });
     const svc = createSqliteStoreService({ db, seed: false, now: () => new Date(fixedIso) });
-    const hq = { role: 'hq', username: 'hq-demo' };
-    const lx = { role: 'store', storeId: 'longxu', username: 'store-longxu-demo' };
-    const courier = { role: 'logistics', username: 'logistics-demo' };
+    const hq = { role: 'hq', username: 'fixture-hq-actor' };
+    const lx = { role: 'store', storeId: 'longxu', username: 'fixture-longxu-actor' };
+    const courier = { role: 'logistics', username: 'fixture-logistics-actor' };
     const now = new Date(fixedIso);
 
     const po = svc.placeSupplyOrder(lx, { requestId: 'mp-po-receipt-01', items: [{ productId: 'rice-pho', qty: 1 }] }, now);
@@ -876,7 +877,7 @@ test('P2 多进程并发：并发签收（6 进程同签同一采购单，严格
       if (msg?.type !== 'go') return;
       try {
         const res = svc.receiptSupplyOrder(
-          { role: 'store', storeId: 'longxu', username: 'store-longxu-demo' },
+          { role: 'store', storeId: 'longxu', username: 'fixture-longxu-actor' },
           poId,
           { items: [{ productId: 'rice-pho', acceptedQty: 1 }], note: '并发签收' },
           new Date(${JSON.stringify(fixedIso)})
@@ -954,7 +955,7 @@ test('P2 多进程并发：同日结算（6 进程同时发起 T+1 结算，每�
       if (msg?.type !== 'go') return;
       try {
         const out = svc.settleDay(
-          { role: 'hq', username: 'hq-demo' },
+          { role: 'hq', username: 'fixture-hq-actor' },
           { date: '2026-12-17' },
           new Date(${JSON.stringify(day2Iso)})
         );
@@ -1165,7 +1166,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => t1,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     const ord = await ctx1.call('/api/orders', {
       storeId: 'longxu',
@@ -1188,7 +1189,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => t2,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     const pay = await ctx2.call(`/api/orders/${orderId}/pay`, { clientId: 'r2-p101-client' });
     assert.equal(pay.status, 200);
@@ -1227,7 +1228,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => t2,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_DB_MISSING'
   );
@@ -1242,7 +1243,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       storageBackend: 'json',
       auditLogPath: null,
       now: () => t2,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof RollbackGateError && err.code === 'ERR_JSON_ROLLBACK_FORBIDDEN'
   );
@@ -1258,7 +1259,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => t2,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
   );
@@ -1279,7 +1280,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => t2,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
   );
@@ -1305,7 +1306,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => t2,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_DB_EMPTY_REPLACEMENT'
   );
@@ -1326,7 +1327,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => t2,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_STORAGE_CONFIG_MISMATCH'
   );
@@ -1343,7 +1344,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => t2,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_STATE_REGRESSION'
   );
@@ -1376,7 +1377,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
       auditLogPath: null,
       seed: false,
       now: () => tFork,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_STATE_REGRESSION'
   );
@@ -1392,7 +1393,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
     auditLogPath: null,
     seed: false,
     now: () => t2,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const ordList = await recovered.call('/api/orders?clientId=r2-p101-client');
   assert.equal(ordList.status, 200);
@@ -1411,7 +1412,7 @@ test('PR17 二轮 P1-01 已切流 SQLite 数据库缺失、空库替换与旧版
     auditLogPath: null,
     seed: false,
     now: () => t2,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   assert.equal(readStorageManifest(jsonManifestPath).businessWriteCount, 2);
   assert.equal(readStorageManifest(sqliteManifestPath).businessWriteCount, 2);
@@ -1431,9 +1432,9 @@ test('PR17 二轮 P1-02 双读库存批次全量核对：51 条批次下修改�
   const service = createSqliteStoreService({ db, seed: false, now: () => clock });
   const jsonState = emptyState();
 
-  const hqWho = { role: 'hq', username: 'hq-demo' };
-  const storeWho = { role: 'store', storeId: 'longxu', username: 'store-longxu-demo' };
-  const logisticsWho = { role: 'logistics', username: 'logistics-demo' };
+  const hqWho = { role: 'hq', username: 'fixture-hq-actor' };
+  const storeWho = { role: 'store', storeId: 'longxu', username: 'fixture-longxu-actor' };
+  const logisticsWho = { role: 'logistics', username: 'fixture-logistics-actor' };
 
   // 在 SQLite 与 JSON 同步完成 51 笔采购签收入库，生成 51 条入库批次（使用 broth-base，效期 30 天）
   for (let i = 1; i <= 51; i++) {
@@ -1454,14 +1455,14 @@ test('PR17 二轮 P1-02 双读库存批次全量核对：51 条批次下修改�
 
     // JSON 侧
     const jPo = jsonPlaceSupplyOrder(jsonState, 'longxu', poBody, clock);
-    jsonSupplyApproval(jsonState, jPo.id, { action: 'approve' }, clock, undefined, 'hq-demo');
+    jsonSupplyApproval(jsonState, jPo.id, { action: 'approve' }, clock, undefined, 'fixture-hq-actor');
     const jIntent = jsonSupplyPayment(jsonState, 'longxu', jPo.id, { action: 'qr_intent' }, clock);
     jsonSupplyPayment(jsonState, 'longxu', jPo.id, { action: 'qr_confirm', intentId: jIntent.paymentIntentId }, clock);
-    jsonSupplyDispatch(jsonState, jPo.id, { action: 'pack' }, clock, undefined, 'hq-demo');
-    jsonSupplyDispatch(jsonState, jPo.id, { action: 'dispatch' }, clock, undefined, 'hq-demo');
-    jsonSupplyDispatch(jsonState, jPo.id, { action: 'arrive', nodeId: jPo.nodes[1].id }, clock, undefined, 'logistics-demo');
-    jsonSupplyDispatch(jsonState, jPo.id, { action: 'deliver' }, clock, undefined, 'logistics-demo');
-    const jRec = jsonSupplyReceipt(jsonState, 'longxu', jPo.id, { items: [{ productId: 'broth-base', acceptedQty: 1 }] }, clock, undefined, 'store-longxu-demo');
+    jsonSupplyDispatch(jsonState, jPo.id, { action: 'pack' }, clock, undefined, 'fixture-hq-actor');
+    jsonSupplyDispatch(jsonState, jPo.id, { action: 'dispatch' }, clock, undefined, 'fixture-hq-actor');
+    jsonSupplyDispatch(jsonState, jPo.id, { action: 'arrive', nodeId: jPo.nodes[1].id }, clock, undefined, 'fixture-logistics-actor');
+    jsonSupplyDispatch(jsonState, jPo.id, { action: 'deliver' }, clock, undefined, 'fixture-logistics-actor');
+    const jRec = jsonSupplyReceipt(jsonState, 'longxu', jPo.id, { items: [{ productId: 'broth-base', acceptedQty: 1 }] }, clock, undefined, 'fixture-longxu-actor');
     jsonAcceptProcurementStock(jsonState, jRec.order, jRec.accepted, clock, undefined, {
       receiptKey: jRec.receiptKey,
       receiptStage: 'initial',
@@ -1557,7 +1558,7 @@ test('PR17 二轮 P1-03 超时订单重放：超 15 分钟重放（无键/同键
     auditLogPath: null,
     seed: false,
     now: () => currentTime,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const db = sq.server.sqliteService.db;
 
@@ -1659,7 +1660,7 @@ test('PR17 二轮 P1-03 超时订单重放：超 15 分钟重放（无键/同键
     storageBackend: 'json',
     auditLogPath: null,
     now: () => jsonTime,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const jsStore = await js.login('store', 'longxu');
   const jsPayload = {
@@ -1726,7 +1727,7 @@ test('PR17 三轮 P1 独立超时入口（expireTimedOutOrders）：单批次真
       auditLogPath: null,
       seed: false,
       now: () => clock,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     const r1 = await ctx1.call('/api/orders', {
       storeId: 'longxu',
@@ -1773,7 +1774,7 @@ test('PR17 三轮 P1 独立超时入口（expireTimedOutOrders）：单批次真
       auditLogPath: null,
       seed: false,
       now: () => tExpire,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     const expired = ctx2.server.sqliteService.expireTimedOutOrders(tExpire);
     assert.equal(expired.length, 2);
@@ -1818,7 +1819,7 @@ test('PR17 三轮 P1 独立超时入口（expireTimedOutOrders）：单批次真
       auditLogPath: null,
       seed: false,
       now: () => tExpire,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_STATE_REGRESSION'
   );
@@ -1839,7 +1840,7 @@ test('PR17 三轮 P1 独立超时入口（expireTimedOutOrders）：单批次真
     auditLogPath: null,
     seed: false,
     now: () => tExpire,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   assert.equal(recovered.server.sqliteService.getRollbackGateStatus().businessWriteCount, 3);
   assert.equal(recovered.server.sqliteService.getRollbackGateStatus().lastBusinessWriteId, afterGate.lastBusinessWriteId);
@@ -1878,7 +1879,7 @@ test('PR17 三轮 P1 支付前与重放前超时入口同步 manifest、旧库�
         auditLogPath: null,
         seed: false,
         now: () => t0,
-        env: { DEMO_MODE: '1' },
+        env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
       });
       const created = await ctx1.call('/api/orders', {
         storeId: 'longxu',
@@ -1904,7 +1905,7 @@ test('PR17 三轮 P1 支付前与重放前超时入口同步 manifest、旧库�
         auditLogPath: null,
         seed: false,
         now: () => clock,
-        env: { DEMO_MODE: '1' },
+        env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
       });
 
       const latePay = await ctx2.call(`/api/orders/${orderId}/pay`, { clientId: 'r3-pay-client' });
@@ -1951,7 +1952,7 @@ test('PR17 三轮 P1 支付前与重放前超时入口同步 manifest、旧库�
         auditLogPath: null,
         seed: false,
         now: () => tAfter,
-        env: { DEMO_MODE: '1' },
+        env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
       }),
       err => err instanceof StorageConfigError && err.code === 'ERR_SQLITE_STATE_REGRESSION'
     );
@@ -1981,7 +1982,7 @@ test('PR17 三轮 P1 支付前与重放前超时入口同步 manifest、旧库�
       auditLogPath: null,
       seed: false,
       now: () => clock,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     const storeHeaders = await ctx.login('store', 'longxu');
 
@@ -2071,7 +2072,7 @@ test('PR17 三轮 P1 无效重复清理不虚增计数与孤立超时预占释�
     auditLogPath: null,
     seed: false,
     now: () => clock,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   const svc = ctx.server.sqliteService;
 

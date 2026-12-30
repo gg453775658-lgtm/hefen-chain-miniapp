@@ -1,7 +1,8 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 import { emptyState, createOrder, payOrder, refundOrder, settle, hqView, bizDate } from '../server/model.mjs';
 import { once } from 'node:events';
 
@@ -178,7 +179,7 @@ test('跨日退款抵扣（结算前冲销与结算后负额结转抵扣）下�
 });
 test('走真实 HTTP 入口完成点单、POS、后厨、采购、首页配置、次日模拟批次和退款', async () => {
   let now = t1;
-  const server = createDemoServer({ db: null, now: () => now, env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: null, now: () => now, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const base = 'http://127.0.0.1:' + server.address().port;
   const api = async (path, body, headers = {}) => {

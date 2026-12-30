@@ -24,6 +24,7 @@ import {
 import { buildReportsView, exportReportCsv } from './reports.mjs';
 import {
   createAuth,
+  extractToken,
   resolveTrustedClientIp,
   requiredPermissionForRoleGovernance,
   requiredPermissionForTargetUserGovernance,
@@ -933,7 +934,8 @@ export function createDemoServer({
         return res.end(req.method === 'HEAD' ? undefined : content);
       }
 
-      const clock = now(), day = bizDate(clock), method = req.method;
+      let clock = now(), day = bizDate(clock);
+      const method = req.method;
       const trustedClientIp = resolveTrustedClientIp(req, env);
 
       if (pathname === '/api/health' && method === 'GET') {
@@ -1011,7 +1013,7 @@ export function createDemoServer({
           });
           // SQLite 模式下 wechatAuth.loginCustomer 已在签发会话同事务内写入 audit_logs
           recordSecurityAudit({
-            session: { role: 'customer', userId: response.userId },
+            session: { role: response.role, userId: response.userId },
             action: 'auth.wechat.login.success',
             target: `user:${response.userId}`,
             outcome: 'success',
@@ -1045,7 +1047,7 @@ export function createDemoServer({
         }
       }
       if (method === 'POST' && ['/api/auth/login', '/api/auth/store/login', '/api/auth/hq/login', '/api/auth/logistics/login'].includes(pathname)) {
-        const existingSession = auth.resolveSession(req);
+        let existingSession = null;
         const pathRole = pathname === '/api/auth/store/login'
           ? 'store'
           : pathname === '/api/auth/hq/login'
@@ -1058,6 +1060,8 @@ export function createDemoServer({
         let attemptedStoreId = null;
         try {
           const body = await requestBody(req);
+          clock = now();
+          existingSession = auth.resolveSession(req);
           role = pathRole ?? (typeof body.role === 'string' && body.role.trim() ? body.role.trim() : null);
           attemptedUsername = typeof body.username === 'string' && body.username.trim() ? body.username.trim() : null;
           attemptedStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
@@ -1127,8 +1131,20 @@ export function createDemoServer({
         }
       }
 
-      const session = auth.resolveSession(req);
-      const who = auth.actor(req);
+      let session = method === 'POST' ? null : auth.resolveSession(req);
+      let who = auth.actor(req, session);
+      function requireCurrentCredential() {
+        const presented = req.headers.authorization !== undefined || req.headers['x-auth-token'] !== undefined;
+        if (!presented || (extractToken(req) && session)) return;
+        const binding = pathname === '/api/auth/wechat/bind-staff';
+        const err = new Fault('登录会话失效，请重新登录', binding ? 401 : 403);
+        err.code = binding ? 'SESSION_REVOKED' : 'PERMISSION_DENIED';
+        recordSecurityAudit({
+          session: null, action: 'rbac.permission.denied', targetType: 'route', target: pathname, outcome: 'denied',
+          detail: { method, path: pathname, code: err.code, reason: '会话失效', outcome: 'denied' },
+        }, clock);
+        throw err;
+      }
 
       // ===== 批次E RBAC 用户 / 角色 / 会话 / 审计 / 微信员工绑定接口 =====
       if (pathname === '/api/hq/users' && method === 'GET') {
@@ -1206,6 +1222,7 @@ export function createDemoServer({
       }
 
       if (pathname === '/api/orders' && method === 'GET') {
+        requireCurrentCredential();
         const clientId = searchParams.get('clientId');
         const channel = searchParams.get('channel');
         let storeId = searchParams.get('storeId');
@@ -1373,6 +1390,12 @@ export function createDemoServer({
 
       if (method !== 'POST') throw new Fault('找不到接口', 404);
       const body = await requestBody(req);
+      // 正文读取完成后，再以当前会话和权限进入同步业务事务。
+      clock = now();
+      day = bizDate(clock);
+      session = auth.resolveSession(req);
+      who = auth.actor(req, session);
+      requireCurrentCredential();
       const idempotencyKey = extractIdempotencyKey(req, body);
 
       // ===== 批次E 治理与微信员工绑定 POST 接口 =====
@@ -1467,7 +1490,7 @@ export function createDemoServer({
         }
         authorizeRoute(who, session, 'wechat:bind_staff', { path: pathname, method, clock });
         const { response, auditMeta } = await wechatAuth.bindStaffWechat(
-          { ...body, req, clientIp: trustedClientIp },
+          { inviteToken: body.inviteToken, code: body.code, req, clientIp: trustedClientIp },
           who
         );
         recordSecurityAudit({

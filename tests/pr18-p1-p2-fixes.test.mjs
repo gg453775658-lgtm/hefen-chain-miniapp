@@ -1,3 +1,4 @@
+import { TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -182,10 +183,10 @@ function buildRichStateWithHoldsAndReceipts() {
 
   const deliverPo = (storeId, reqId, items, ts) => {
     const po = placeSupplyOrder(state, storeId, { requestId: reqId, items }, ts, catalog);
-    supplyApproval(state, po.id, { action: 'approve', reason: '同意' }, ts, catalog, 'hq/hq-demo');
+    supplyApproval(state, po.id, { action: 'approve', reason: '同意' }, ts, catalog, 'hq/fixture-hq-actor');
     supplyPayment(state, storeId, po.id, { action: 'wallet' }, ts, catalog);
-    supplyDispatch(state, po.id, { action: 'pack' }, ts, catalog, 'hq/hq-demo');
-    supplyDispatch(state, po.id, { action: 'dispatch' }, ts, catalog, 'hq/hq-demo');
+    supplyDispatch(state, po.id, { action: 'pack' }, ts, catalog, 'hq/fixture-hq-actor');
+    supplyDispatch(state, po.id, { action: 'dispatch' }, ts, catalog, 'hq/fixture-hq-actor');
     supplyDispatch(state, po.id, { action: 'arrive', nodeId: po.nodes[1].id }, ts, catalog, 'logistics/demo');
     supplyDispatch(state, po.id, { action: 'deliver' }, ts, catalog, 'logistics/demo');
     return po;
@@ -213,7 +214,7 @@ function buildRichStateWithHoldsAndReceipts() {
     note: '少1箱河粉',
   }, day1, catalog, 'store/wanxiu');
   acceptProcurementStock(state, rec2.order, rec2.accepted, day1, catalog, { receiptKey: rec2.receiptKey, receiptStage: 'initial' });
-  supplyResolveDiscrepancy(state, po2.id, { action: 'reshipped', note: '安排补发' }, day2, catalog, 'hq/hq-demo');
+  supplyResolveDiscrepancy(state, po2.id, { action: 'reshipped', note: '安排补发' }, day2, catalog, 'hq/fixture-hq-actor');
   const rec2Reship = supplyReceipt(state, 'wanxiu', po2.id, {
     receiptStage: 'reship',
     items: [{ productId: 'rice-pho', acceptedQty: 1 }],
@@ -778,7 +779,7 @@ test('PR18 P1-05 并发导入与服务写入互斥、获锁后重读目标状态
       db: ${JSON.stringify(jsonPath)},
       sqlitePath: ${JSON.stringify(raceDbPath)},
       storageBackend: 'sqlite',
-      env: { DEMO_MODE: '1' },
+      env: { ...process.env, DEMO_MODE: '1' },
       now: () => clock,
     });
     srv.listen(0, '127.0.0.1', () => {
@@ -788,6 +789,7 @@ test('PR18 P1-05 并发导入与服务写入互斥、获锁后重读目标状态
   `;
   const srvChild = spawn(process.execPath, ['--input-type=module', '-e', serverScript], {
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ...TEST_DEMO_ENV },
   });
   t.after(() => { try { srvChild.kill('SIGTERM'); } catch { /* ignore */ } });
 
@@ -937,7 +939,7 @@ test('PR18 P1-06 历史恢复与危险重导不解除切流保护 + 不同目录
     db: jsonPath,
     sqlitePath,
     storageBackend: 'sqlite',
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
@@ -1026,7 +1028,7 @@ test('PR18 P1-06 历史恢复与危险重导不解除切流保护 + 不同目录
     db: jsonPath,
     sqlitePath,
     storageBackend: 'sqlite',
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srvAfterRestore.listening) srvAfterRestore.close(() => r()); else r(); }));
@@ -1310,10 +1312,10 @@ test('PR18 深度边界加固回归：P1-01/02/03/04/05/06 绕过路径封堵与
     const customState = emptyState(customCat);
     const ts = new Date('2026-12-27T04:00:00Z');
     const cPo = placeSupplyOrder(customState, 'longxu', { requestId: 'custom-po-1', items: [{ productId: 'rice-pho', qty: 2 }] }, ts, customCat);
-    supplyApproval(customState, cPo.id, { action: 'approve', reason: 'ok' }, ts, customCat, 'hq/hq-demo');
+    supplyApproval(customState, cPo.id, { action: 'approve', reason: 'ok' }, ts, customCat, 'hq/fixture-hq-actor');
     supplyPayment(customState, 'longxu', cPo.id, { action: 'wallet' }, ts, customCat);
-    supplyDispatch(customState, cPo.id, { action: 'pack' }, ts, customCat, 'hq/hq-demo');
-    supplyDispatch(customState, cPo.id, { action: 'dispatch' }, ts, customCat, 'hq/hq-demo');
+    supplyDispatch(customState, cPo.id, { action: 'pack' }, ts, customCat, 'hq/fixture-hq-actor');
+    supplyDispatch(customState, cPo.id, { action: 'dispatch' }, ts, customCat, 'hq/fixture-hq-actor');
     supplyDispatch(customState, cPo.id, { action: 'arrive', nodeId: cPo.nodes[1].id }, ts, customCat, 'logistics/demo');
     supplyDispatch(customState, cPo.id, { action: 'deliver' }, ts, customCat, 'logistics/demo');
     const cRec = supplyReceipt(customState, 'longxu', cPo.id, { items: [{ productId: 'rice-pho', acceptedQty: 2 }], note: 'ok' }, ts, customCat, 'store/longxu');
@@ -1321,10 +1323,10 @@ test('PR18 深度边界加固回归：P1-01/02/03/04/05/06 绕过路径封堵与
 
     // Full shortage (acceptedQty = 0) PO: valid with zero batches/movements
     const zeroPo = placeSupplyOrder(customState, 'wanxiu', { requestId: 'custom-po-zero', items: [{ productId: 'rice-pho', qty: 2 }] }, ts, customCat);
-    supplyApproval(customState, zeroPo.id, { action: 'approve', reason: 'ok' }, ts, customCat, 'hq/hq-demo');
+    supplyApproval(customState, zeroPo.id, { action: 'approve', reason: 'ok' }, ts, customCat, 'hq/fixture-hq-actor');
     supplyPayment(customState, 'wanxiu', zeroPo.id, { action: 'wallet' }, ts, customCat);
-    supplyDispatch(customState, zeroPo.id, { action: 'pack' }, ts, customCat, 'hq/hq-demo');
-    supplyDispatch(customState, zeroPo.id, { action: 'dispatch' }, ts, customCat, 'hq/hq-demo');
+    supplyDispatch(customState, zeroPo.id, { action: 'pack' }, ts, customCat, 'hq/fixture-hq-actor');
+    supplyDispatch(customState, zeroPo.id, { action: 'dispatch' }, ts, customCat, 'hq/fixture-hq-actor');
     supplyDispatch(customState, zeroPo.id, { action: 'arrive', nodeId: zeroPo.nodes[1].id }, ts, customCat, 'logistics/demo');
     supplyDispatch(customState, zeroPo.id, { action: 'deliver' }, ts, customCat, 'logistics/demo');
     const zeroRec = supplyReceipt(customState, 'wanxiu', zeroPo.id, { items: [{ productId: 'rice-pho', acceptedQty: 0 }], issueType: 'shortage', note: '全额未到' }, ts, customCat, 'store/wanxiu');
@@ -1431,7 +1433,7 @@ test('PR18 深度边界加固回归：P1-01/02/03/04/05/06 绕过路径封堵与
     assert.equal(importJsonToSqlite({ source: drJson, dbPath: drSql, now: clock }).ok, true);
 
     // Start SQLite server and do write #1
-    const srv1 = createDemoServer({ db: drJson, sqlitePath: drSql, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => clock });
+    const srv1 = createDemoServer({ db: drJson, sqlitePath: drSql, storageBackend: 'sqlite', env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, now: () => clock });
     t.after(() => new Promise(r => { if (srv1.listening) srv1.close(() => r()); else r(); }));
     await new Promise(resolveListen => srv1.listen(0, '127.0.0.1', resolveListen));
     const r1 = await fetch(`http://127.0.0.1:${srv1.address().port}/api/orders`, {
@@ -1452,7 +1454,7 @@ test('PR18 深度边界加固回归：P1-01/02/03/04/05/06 绕过路径封堵与
     assert.equal(bakAt1.businessWriteCount, 1);
 
     // Do write #2 -> businessWriteCount = 2
-    const srv2 = createDemoServer({ db: drJson, sqlitePath: drSql, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 2000) });
+    const srv2 = createDemoServer({ db: drJson, sqlitePath: drSql, storageBackend: 'sqlite', env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 2000) });
     t.after(() => new Promise(r => { if (srv2.listening) srv2.close(() => r()); else r(); }));
     await new Promise(resolveListen => srv2.listen(0, '127.0.0.1', resolveListen));
     const r2 = await fetch(`http://127.0.0.1:${srv2.address().port}/api/orders`, {
@@ -1930,7 +1932,7 @@ test('PR18 P1-06-R2 持久化恢复世代（recoveryEpoch）持续校验：跨�
 
   // 2) 启动 SQLite 服务并连续写入 3 笔订单（businessWriteCount=3，同属 E0）
   {
-    const srv = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => clock });
+    const srv = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, now: () => clock });
     t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
     await new Promise(r => srv.listen(0, '127.0.0.1', r));
     await postOrder(srv, 'epoch-e0-req-1');
@@ -2017,7 +2019,7 @@ test('PR18 P1-06-R2 持久化恢复世代（recoveryEpoch）持续校验：跨�
   rmSync(`${sqlitePath}-shm`, { force: true });
   copyFileSync(legitEpoch1At0, sqlitePath);
   {
-    const srvE1 = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 6000) });
+    const srvE1 = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 6000) });
     t.after(() => new Promise(r => { if (srvE1.listening) srvE1.close(() => r()); else r(); }));
     await new Promise(r => srvE1.listen(0, '127.0.0.1', r));
     await postOrder(srvE1, 'epoch-e1-req-1');
@@ -2152,7 +2154,7 @@ test('PR18 P1-06-R2 持久化恢复世代（recoveryEpoch）持续校验：跨�
   assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, recoveredRes.recoveryEpoch);
 
   {
-    const srvFinal = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 21000) });
+    const srvFinal = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 21000) });
     t.after(() => new Promise(r => { if (srvFinal.listening) srvFinal.close(() => r()); else r(); }));
     await new Promise(r => srvFinal.listen(0, '127.0.0.1', r));
     await postOrder(srvFinal, 'epoch-e4-req-1');

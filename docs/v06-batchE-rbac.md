@@ -44,7 +44,7 @@
    - 单独 `hq_admin` 无法创建财务或高权账号、无法授予或撤销 `hq_finance`/`auditor`/`hq_admin`/`hq_security`，也无法独立重置密码或停用 `hq_finance` 与 `auditor` 等高权账号；须具备独立治理权限的 `hq_security` 方可执行。
 2. **禁止自授资金权限**：任何管理员（包括同时持有 `auth:manage_finance_roles` 的账号）尝试为本人授予任何含资金权限的角色（`hq_finance`、`store_manager`、`store_cashier`），一律被路由层与服务层双重拒绝，返回 `403 SELF_FINANCIAL_GRANT_FORBIDDEN` 并写入审计。
 3. **采购申请人不得自审**：采购单落申请人标识（JSON：`createdByUserId`/`createdByUsername`；SQLite：`purchase_orders.created_by_user_id` + `snapshot_json`）。审批（`approve`/`reject`）在服务层强制核验审批人 ≠ 申请人，否则返回 `403 SELF_APPROVAL_FORBIDDEN` 并写入 `supply.approval.self_blocked`。
-4. **旧总部综合账号仅为兼容身份**：旧环境变量 `HQ_USER`/`HQ_PASS` 与 `DEMO_MODE` 下的 `hq-demo` 显式标记 `compatOnly: true`，仅用于兼容历史 v0.5 审批/结算/演示回归路径，**严禁作为正式个人账号角色模板**；正式上线必须按职责拆分为独立个人账号（`hq_admin`、`hq_security`、`hq_finance`、`hq_ops`、`hq_supply`、`auditor`）。
+4. **旧总部综合账号仅为兼容身份**：旧环境变量 `HQ_USER`/`HQ_PASS` 与 `DEMO_MODE` 下的 `显式环境演示账号` 显式标记 `compatOnly: true`，仅用于兼容历史 v0.5 审批/结算/演示回归路径，**严禁作为正式个人账号角色模板**；正式上线必须按职责拆分为独立个人账号（`hq_admin`、`hq_security`、`hq_finance`、`hq_ops`、`hq_supply`、`auditor`）。
 
 ### 1.4 完整角色 → 权限矩阵（权威真源：`server/rbac.mjs`）
 
@@ -220,3 +220,12 @@ node --input-type=module -e "import { hashPassword } from './server/auth.mjs'; c
 5. **极端双故障边界已知限制（GPT 四审裁定，不计 P1）**：
    - **会话存储故障 + 进程崩溃导致进程内待撤销守卫丢失**：`pendingCompatRevocations` / `pendingCompatSweeps` 为进程内 fail-closed 守卫；若兼容会话撤销持久化期间发生 SQLite 存储故障且紧接着进程异常崩溃重启，进程内守卫将随进程退出丢失。此为演示/单机阶段已知限制，正式营业上线须具备跨进程持久化撤销保障或故障后统一会话失效机制。
    - **审计库 + 补偿磁盘双故障叠加进程退出丢失内存补偿**：当 SQLite `audit_logs` 与本地补偿磁盘同时不可写时，补偿记录暂存于进程内存并持续告警；若此时进程退出，尚未落盘的内存补偿将丢失。接受物理双故障限制，正式营业须配套双故障停服/告警/恢复后人工核对与补录规程。
+
+
+### R2 安全收口与升级说明
+
+- 普通业务写入在异步正文完成后，以当时的会话、授权及业务时间同步进入业务事务；已提供而失效的凭据禁止降级匿名。SQLite 当前设计为单实例，加业务事务约束；PostgreSQL/多实例须补事务内授权和并发控制，不得凭此声称多实例安全。
+- 会话持久保存入口上下文版本及入口类别，同时以当前账号授权求交集。门店入口只含选定门店角色，总部入口只含总部角色；专用入口和角色码入口均不扩权；通用个人入口保持合法多角色组合。无法确定历史入口的旧会话需重新登录。
+- 微信请求的同一截止时间覆盖响应头和正文消费；员工绑定 HTTP 参数白名单及提交时实时会话复核继续生效；顾客再次登录与当前有效权限一致。
+- DEMO_MODE 仅控制模拟业务。所有演示登录均需显式、独立环境变量；旧公开账号名字退役。现有兼容账号配置关闭时永久撤销机制保持；恢复配置不能复活旧会话。测试单独动态注入凭据，不继承生产配置。
+- 验收：保持 R1 全套回归语义，增加 R2 请求提交时权限、专用入口跨重启、演示开关、微信正文超时与顾客权限一致性专项。仍不接真实支付、微信或生产部署。

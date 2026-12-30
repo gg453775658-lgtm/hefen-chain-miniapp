@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -18,7 +19,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createDemoServer } from '../server/index.mjs';
 import {
-  DEMO_CREDENTIALS,
   hashPassword,
   sha256Hex,
 } from '../server/auth.mjs';
@@ -37,7 +37,7 @@ function makeTempDir(t, prefix = 'xunwei-pr19-r3-') {
 
 async function startTestServer(t, {
   initial = '2026-12-30T04:00:00.000Z',
-  env = { DEMO_MODE: '1' },
+  env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   storageBackend = 'sqlite',
   sqlitePath = undefined,
   db = null,
@@ -108,7 +108,7 @@ test('PR19-R3 P1-03-R3 外层事务失败注入：wechat bind-staff 与通用事
     const manifestPath = deriveStorageStatePath(sqlitePath);
 
     const mutableEnv = {
-      DEMO_MODE: '1',
+      ...TEST_DEMO_ENV, DEMO_MODE: '1',
       WECHAT_APPID: 'wx_r3_test_app',
       WECHAT_APPSECRET: 'wx_r3_test_secret_never_leak',
     };
@@ -215,7 +215,7 @@ test('PR19-R3 P1-03-R3 外层事务失败注入：wechat bind-staff 与通用事
     copyFileSync(sqlitePath, liveCopy);
     copyFileSync(snapBeforeRevoke.backupPath, sqlitePath);
     assert.throws(
-      () => createDemoServer({ storageBackend: 'sqlite', sqlitePath, auditLogPath, env: { DEMO_MODE: '1' } }),
+      () => createDemoServer({ storageBackend: 'sqlite', sqlitePath, auditLogPath, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } }),
       err => err.code === 'ERR_SQLITE_STATE_REGRESSION',
       '兼容会话独立撤销登记指纹后，旧副本静默替换必须被 ERR_SQLITE_STATE_REGRESSION 拦截'
     );
@@ -226,7 +226,7 @@ test('PR19-R3 P1-03-R3 外层事务失败注入：wechat bind-staff 与通用事
       storageBackend: 'sqlite',
       sqlitePath,
       auditLogPath,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     });
     assert.equal((await srv3.call('/api/auth/me', undefined, bearer(oldToken))).status, 401, '恢复 DEMO_MODE 并重启后旧会话不得复活');
     await srv3.close();
@@ -341,7 +341,7 @@ test('PR19-R3 P1-03-R3 撤销存储异常注入：日志/审计/健康状态明�
   const sqlitePath = join(dir, 'revoke-fault.sqlite');
   const auditLogPath = join(dir, 'revoke-fault-audit.log');
   const manifestPath = deriveStorageStatePath(sqlitePath);
-  const mutableEnv = { DEMO_MODE: '1' };
+  const mutableEnv = { ...TEST_DEMO_ENV, DEMO_MODE: '1' };
 
   const srv = await startTestServer(t, {
     storageBackend: 'sqlite',
@@ -456,7 +456,7 @@ test('PR19-R3 P1-03-R3 撤销存储异常注入：日志/审计/健康状态明�
     storageBackend: 'sqlite',
     sqlitePath,
     auditLogPath,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   assert.equal((await srvRestart.call('/api/auth/me', undefined, bearer(oldToken))).status, 401);
   await srvRestart.close();
@@ -478,7 +478,7 @@ test('PR19-R3 P1-09-R3 审计补偿健康状态与 fsync 闭环：未持久化�
     { id: 'usr-r3-s2', username: 'r3-staff-2', passwordHash: hashPassword('R3Staff2#2026'), roleScopes: [{ role: 'store_cashier', storeId: 'longxu' }] },
     { id: 'usr-r3-s3', username: 'r3-staff-3', passwordHash: hashPassword('R3Staff3#2026'), roleScopes: [{ role: 'store_kitchen', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
   // 可控 fsync 故障注入器：同时追踪文件 fd 与目录 fd 的真实 fsyncSync 调用次数
   const fdKinds = new Map();
@@ -681,7 +681,7 @@ test('PR19-R3 P1-09-R3 审计库持续故障下补偿盘恢复：人工 flush �
   const personalUsers = [
     { id: 'usr-r3-r1', username: 'r3-restart-1', passwordHash: hashPassword('R3Restart1#2026'), roleScopes: [{ role: 'store_manager', storeId: 'longxu' }] },
   ];
-  const env = { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
+  const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify(personalUsers) };
 
   let failDisk = true;
   const compensationFsOps = {

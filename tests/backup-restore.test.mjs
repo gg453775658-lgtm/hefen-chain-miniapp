@@ -1,3 +1,4 @@
+import { TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -274,7 +275,7 @@ test('P1-02 在线恢复锁保护：运行中服务/存活 PID 锁拒绝恢复�
   const server = createDemoServer({
     db: dbPath,
     now: () => new Date('2026-12-28T02:00:00Z'),
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     auditLogPath: null,
   });
   server.listen(0, '127.0.0.1');
@@ -442,7 +443,7 @@ function spawnProcess(args, env) {
 function startServerChild(dbPath) {
   return new Promise((resolveReady, rejectErr) => {
     const child = spawn(process.execPath, [resolve(root, 'server/index.mjs')], {
-      env: { ...process.env, DEMO_DB_PATH: dbPath, PORT: '0', DEMO_MODE: '1' },
+      env: { ...process.env, DEMO_DB_PATH: dbPath, PORT: '0', ...TEST_DEMO_ENV, DEMO_MODE: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -618,7 +619,7 @@ test('P1-01 二轮深层结构校验：orders=[null] 且 SHA 正确拒绝、金�
   // 4) 服务端启动加载复用同一校验：损坏数据在启动阶段直接报错，且不残留 server.lock
   writeFileSync(dbPath, nullOrdersFile.raw, 'utf8');
   assert.throws(
-    () => createDemoServer({ db: dbPath, env: { DEMO_MODE: '1' }, auditLogPath: null }),
+    () => createDemoServer({ db: dbPath, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, auditLogPath: null }),
     /orders\[0\].*非空对象/
   );
   assert.equal(existsSync(lockPath), false, '启动因数据损坏失败时应立即释放锁不残留');
@@ -647,7 +648,7 @@ test('P1-02 服务锁完整互斥：双实例同库拒绝、B 启停不破坏 A 
   const serverA = createDemoServer({
     db: dbPath,
     now: () => new Date('2026-12-28T04:00:00Z'),
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     auditLogPath: null,
   });
   assert.equal(existsSync(lockPath), true, 'createDemoServer 应在加载数据与监听前就已独占获取 server.lock');
@@ -657,7 +658,7 @@ test('P1-02 服务锁完整互斥：双实例同库拒绝、B 启停不破坏 A 
     () => createDemoServer({
       db: dbPath,
       now: () => new Date('2026-12-28T04:00:01Z'),
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
       auditLogPath: null,
     }),
     /已有存活服务实例在运行/
@@ -678,7 +679,7 @@ test('P1-02 服务锁完整互斥：双实例同库拒绝、B 启停不破坏 A 
     /SERVER_LOCK_PATH/
   );
   assert.throws(
-    () => createDemoServer({ db: dbPath, env: { DEMO_MODE: '1' }, auditLogPath: null, lockPath: '' }),
+    () => createDemoServer({ db: dbPath, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, auditLogPath: null, lockPath: '' }),
     /禁止自定义服务锁路径/
   );
   const cliBypass = await spawnProcess(
@@ -704,7 +705,7 @@ test('P1-02 服务锁完整互斥：双实例同库拒绝、B 启停不破坏 A 
 
   const childBResult = await spawnProcess(
     [resolve(root, 'server/index.mjs')],
-    { ...process.env, DEMO_DB_PATH: dbPath, PORT: '0', DEMO_MODE: '1' }
+    { ...process.env, DEMO_DB_PATH: dbPath, PORT: '0', ...TEST_DEMO_ENV, DEMO_MODE: '1' }
   );
   assert.notEqual(childBResult.code, 0, '同库第二子进程实例 B 必须启动失败并非零退出');
   assert.match(childBResult.stderr, /已有存活服务实例在运行/);
@@ -743,13 +744,13 @@ test('P1-02 服务锁完整互斥：双实例同库拒绝、B 启停不破坏 A 
 
       // 同进程服务启动必须被拒绝
       assert.throws(
-        () => createDemoServer({ db: dbPath, env: { DEMO_MODE: '1' }, auditLogPath: null }),
+        () => createDemoServer({ db: dbPath, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, auditLogPath: null }),
         /数据恢复任务正在执行/
       );
       // 跨进程真实服务启动也必须失败退出
       assert.throws(
         () => execFileSync(process.execPath, [resolve(root, 'server/index.mjs')], {
-          env: { ...process.env, DEMO_DB_PATH: dbPath, PORT: '0', DEMO_MODE: '1' },
+          env: { ...process.env, DEMO_DB_PATH: dbPath, PORT: '0', ...TEST_DEMO_ENV, DEMO_MODE: '1' },
           encoding: 'utf8',
           stdio: 'pipe',
         }),
@@ -771,7 +772,7 @@ test('P1-02 服务锁完整互斥：双实例同库拒绝、B 启停不破坏 A 
   const serverAfterRestore = createDemoServer({
     db: dbPath,
     now: () => new Date('2026-12-28T04:10:00Z'),
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     auditLogPath: null,
   });
   const takenOver = JSON.parse(readFileSync(lockPath, 'utf8'));
@@ -994,7 +995,7 @@ test('P1-01 三轮跨集合关联校验：账本串店（SHA 正确）与不存�
   // 3) 服务端启动加载同样复用共享校验，拒绝串店账本且不残留 server.lock
   writeFileSync(dbPath, crossStoreFile.raw, 'utf8');
   assert.throws(
-    () => createDemoServer({ db: dbPath, env: { DEMO_MODE: '1' }, auditLogPath: null }),
+    () => createDemoServer({ db: dbPath, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, auditLogPath: null }),
     /账本流水.*storeId.*与关联订单.*所属门店.*不一致/
   );
   assert.equal(existsSync(lockPath), false, '启动因跨集合校验失败退出时不得残留 server.lock');
