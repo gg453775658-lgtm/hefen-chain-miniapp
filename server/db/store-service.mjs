@@ -43,7 +43,8 @@ import { isInTransaction, withTransaction } from './transaction.mjs';
 import { runMigrations } from './migrate.mjs';
 import { createOrdersRepository } from './repositories/orders.mjs';
 import { createLedgerRepository, listSettlementReversals, SETTLEMENT_REVERSAL_REASONS } from './repositories/ledger.mjs';
-import { createIdempotencyRepository } from './repositories/idempotency.mjs';
+import { posReceipt } from '../pos-intent.mjs';
+import { buildIdempotencyNamespace, createIdempotencyRepository } from './repositories/idempotency.mjs';
 import { createCatalogRepository, DEFAULT_ORG_ID } from './repositories/catalog.mjs';
 import {
   createInventoryRepository,
@@ -1067,6 +1068,66 @@ export function createSqliteStoreService({
         banner: proj.banner,
         ...computeVisibleCatalog(proj, store.id, catalog.products, clock, catalog),
       };
+    },
+
+    readPosIntent(scope, clock) {
+      const {organizationId,storeId,userId,clientId,requestId} = scope;
+      const namespace = buildIdempotencyNamespace({scope:'order.create',organizationId,actorUserId:userId});
+      // The receipt and its ownership evidence are sampled in ONE SQLite statement.
+      // Keep two candidate IDs: duplicate legacy requests must never choose an arbitrary order.
+      const rows = db.all(`WITH candidates AS (
+        SELECT * FROM orders WHERE organization_id=? AND store_id=? AND created_by_user_id=?
+          AND channel='pos' AND json_extract(ext_json,'$.clientId')=? AND json_extract(ext_json,'$.requestId')=?
+        LIMIT 2
+      ), proof AS (
+        SELECT id,status,response_status,response_body_json,business_type FROM idempotency_keys
+        WHERE namespace=? AND idempotency_key=? AND scope='order.create' AND organization_id=?
+          AND store_id IS NULL AND actor_user_id=?
+      )
+      SELECT o.*, k.id AS key_id,k.status AS key_status,k.response_status AS key_http,
+        k.response_body_json AS key_body,k.business_type AS key_type,
+        (SELECT json_group_array(json_object('productId',product_id,'name',product_name_snapshot,
+          'sizeName',variant_name_snapshot,'options',options_snapshot_json,'unitFen',unit_price_fen,
+          'totalFen',line_total_fen,'qty',qty) ORDER BY line_no)
+         FROM order_items WHERE order_id=o.id AND store_id=o.store_id) AS receipt_items
+      FROM (SELECT 1) LEFT JOIN candidates o ON 1 LEFT JOIN proof k ON 1`,
+      [organizationId,storeId,userId,clientId,requestId,namespace,clientId+':'+requestId,organizationId,userId]);
+      const unknown = {status:'unconfirmed'};
+      if (rows.length !== 1) return unknown;
+      const r = rows[0];
+      const cached = parseJsonSafe(r.key_body,null);
+      if (!r.id) {
+        if (!r.key_id || (typeof cached?.storeId === 'string' && cached.storeId !== storeId)) return {status:'absent'};
+        return unknown;
+      }
+      const ext=JSON.parse(r.ext_json);
+      if (!ext || r.is_simulated !== 1 || r.customer_user_id !== null || ext.customerUserId != null || ext.demoAnonymous ||
+          r.key_status !== 'completed' || r.key_http !== 200 || r.key_type !== 'order' ||
+          cached?.id !== r.id || cached.storeId !== storeId || cached.clientId !== clientId ||
+          cached.requestId !== requestId || cached.channel !== 'pos' || cached.customerUserId != null ||
+          cached.demoAnonymous || (cached.createdByUserId != null && cached.createdByUserId !== userId)) return unknown;
+      if (cached.number !== r.order_no || cached.totalFen !== r.total_fen || cached.note !== ext.note ||
+          cached.diningType !== ext.diningType || (cached.tableNo ?? null) !== (ext.tableNo ?? null)) return unknown;
+      const paid = ['paid','preparing','ready','completed','refunded'].includes(r.status);
+      const refunded = r.status === 'refunded';
+      if (r.payment_status !== (refunded?'refunded':paid?'paid':'unpaid') ||
+          r.paid_fen !== (paid?r.total_fen:0) || r.refunded_fen !== (refunded?r.total_fen:0)) return unknown;
+      const items = JSON.parse(r.receipt_items).map(({options,...i}) => {
+        const opts=JSON.parse(options);
+        return {...i,sizeId:opts?.sizeId,toppingIds:opts?.toppingIds,toppingNames:opts?.toppingNames};
+      });
+      if (!Array.isArray(cached.items) || cached.items.length !== items.length ||
+          items.some((it,i) => {
+            const old=cached.items[i];
+            return !old || ['productId','name','sizeId','sizeName','qty','unitFen','totalFen'].some(k=>old[k]!==it[k]) ||
+              ['toppingIds','toppingNames'].some(k=>!Array.isArray(it[k]) || !Array.isArray(old[k]) ||
+                it[k].length!==old[k].length || it[k].some((v,n)=>v!==old[k][n]));
+          })) return unknown;
+      return posReceipt({id:r.id,number:r.order_no,storeId,clientId,requestId,channel:'pos',
+        createdByUserId:r.created_by_user_id, status:r.status,totalFen:r.total_fen,items,
+        businessDate:r.business_date,createdAt:r.created_at,updatedAt:r.updated_at,paidAt:r.paid_at,
+        cancelledAt:r.cancelled_at,completedAt:r.completed_at,refundedAt:ext.refundedAt,
+        pickupNo:r.pickup_no,diningType:ext.diningType,tableNo:ext.tableNo,note:ext.note},scope,clock);
     },
 
     listOrders({ who, storeId = null, clientId = null, channel = null }, clock = now()) {
