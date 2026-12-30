@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -6,12 +7,12 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { createDemoServer } from '../server/index.mjs';
-import { createAuth, DEMO_CREDENTIALS, DEFAULT_SESSION_TTL_SECONDS } from '../server/auth.mjs';
+import { createAuth, DEFAULT_SESSION_TTL_SECONDS, hashPassword } from '../server/auth.mjs';
 import { bizDate } from '../server/model.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-async function startServer(t, { initial = '2026-12-16T04:00:00Z', env = { DEMO_MODE: '1' }, storeAccounts } = {}) {
+async function startServer(t, { initial = '2026-12-16T04:00:00Z', env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, storeAccounts } = {}) {
   let time = new Date(initial);
   const server = createDemoServer({ db: null, now: () => time, env, ...(storeAccounts ? { storeAccounts } : {}) });
   server.listen(0, '127.0.0.1');
@@ -157,6 +158,13 @@ test('环境变量自定义账号密码、错密码401、登出后令牌失效40
     STORE_WANXIU_PASS: 'custom-wanxiu-secret',
     HQ_USER: 'custom-hq-user',
     HQ_PASS: 'custom-hq-secret',
+    AUTH_USERS_JSON: JSON.stringify([
+      {
+        username: 'custom-customer-e2e',
+        passwordHash: hashPassword('custom-cust-secret-01'),
+        roles: ['customer'],
+      },
+    ]),
   };
   const { setTime, call } = await startServer(t, { initial: '2026-12-16T04:00:00Z', env: customEnv });
 
@@ -187,16 +195,23 @@ test('环境变量自定义账号密码、错密码401、登出后令牌失效40
   let hqAuth = { authorization: 'Bearer ' + hLogin.data.token };
 
   // 正常三端流程：
-  // 1) 顾客下单并模拟付款
+  // 1) 非演示模式下顾客先登录顾客会话，再下单并模拟付款
+  const cLogin = await call('/api/auth/login', {
+    role: 'customer',
+    username: 'custom-customer-e2e',
+    password: 'custom-cust-secret-01',
+  });
+  assert.equal(cLogin.status, 200);
+  const custAuth = { authorization: 'Bearer ' + cLogin.data.token };
   const { data: order } = await call('/api/orders', {
     storeId: 'longxu',
     clientId: 'client-e2e-001',
     requestId: 'e2e-order-001',
     items: [{ productId: 'beef-pho', sizeId: 'large', toppingIds: ['egg'], qty: 1 }],
-  });
+  }, custAuth);
   assert.equal(order.totalFen, 2300);
-  assert.equal((await call('/api/orders/' + order.id + '/pay', { clientId: 'client-e2e-001' })).data.status, 'paid');
-  assert.equal((await call('/api/orders?clientId=client-e2e-001')).data.orders[0].status, 'paid');
+  assert.equal((await call('/api/orders/' + order.id + '/pay', { clientId: 'client-e2e-001' }, custAuth)).data.status, 'paid');
+  assert.equal((await call('/api/orders?clientId=client-e2e-001', undefined, custAuth)).data.orders[0].status, 'paid');
 
   // 2) 门店工作台接单推进并提交采购单与模拟余额付款
   for (const st of ['preparing', 'ready', 'completed']) {
@@ -341,7 +356,7 @@ test('P0-01 门店账号绑定：按店独立配置与映射、龙圩登万秀40
 
 test('P0-02 付款越权与渠道绕过：按角色判权、门店以mini渠道跨店下单403、拒绝后订单/库存/流水不变', async t => {
   const env = {
-    DEMO_MODE: '1',
+    ...TEST_DEMO_ENV, DEMO_MODE: '1',
   };
   const { call } = await startServer(t, { initial: '2026-12-16T04:00:00Z', env });
 
@@ -463,7 +478,7 @@ test('P0-03 总部明确为全门店管理员（已移除HQ_STORES），保留�
   // 即便环境仍残留 HQ_STORES=longxu，也不再生效；总部统一为全门店管理员（区域分级授权留待 v0.6 RBAC）
   const { call } = await startServer(t, {
     initial: '2026-12-16T04:00:00Z',
-    env: { DEMO_MODE: '1', HQ_STORES: 'longxu' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', HQ_STORES: 'longxu' },
   });
 
   const loginLx = await call('/api/auth/store/login', {
@@ -547,7 +562,7 @@ test('P0-03 总部明确为全门店管理员（已移除HQ_STORES），保留�
 });
 
 test('P1-01 顾客查单仅返回mini渠道且禁止查POS，仅验证不同clientId过滤匹配（不代表真实身份隔离），README注明v0.6', async t => {
-  const { call } = await startServer(t, { initial: '2026-12-16T04:00:00Z', env: { DEMO_MODE: '1' } });
+  const { call } = await startServer(t, { initial: '2026-12-16T04:00:00Z', env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   const lxLogin = await call('/api/auth/store/login', {
     storeId: 'longxu',
     username: DEMO_CREDENTIALS.stores.longxu.user,
@@ -670,7 +685,7 @@ test('P1-02 非演示模式拒绝默认密码、自定义后默认失效、禁�
   // 3) 即使开启 DEMO_MODE=1，自定义覆盖后原默认密码立即失效（401），不完整配置也不回退默认密码（503）
   const customWithDemo = await startServer(t, {
     env: {
-      DEMO_MODE: '1',
+      ...TEST_DEMO_ENV, DEMO_MODE: '1',
       STORE_LONGXU_USER: 'lx-prod-1',
       STORE_LONGXU_PASS: 'lx-prod-pass-1',
       HQ_USER: 'hq-prod-1',
@@ -705,7 +720,7 @@ test('P1-02 非演示模式拒绝默认密码、自定义后默认失效、禁�
   // 4) 试点不用配送登录：DISABLE_LOGISTICS_LOGIN=1 禁用配送登录入口（403）
   const noLogistics = await startServer(t, {
     env: {
-      DEMO_MODE: '1',
+      ...TEST_DEMO_ENV, DEMO_MODE: '1',
       DISABLE_LOGISTICS_LOGIN: '1',
       LOGISTICS_USER: 'log-custom',
       LOGISTICS_PASS: 'log-custom-pass',
@@ -754,7 +769,7 @@ test('P1-03 后端会话：令牌有效期默认<=24h且可配置，过期后/au
   assert.ok(DEFAULT_SESSION_TTL_SECONDS > 0 && DEFAULT_SESSION_TTL_SECONDS <= 24 * 60 * 60);
 
   // 默认 TTL（<=24h）测试
-  const defSrv = await startServer(t, { env: { DEMO_MODE: '1' } });
+  const defSrv = await startServer(t, { env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   const defLogin = await defSrv.call('/api/auth/hq/login', {
     username: DEMO_CREDENTIALS.hq.user,
     password: DEMO_CREDENTIALS.hq.pass,
@@ -768,7 +783,7 @@ test('P1-03 后端会话：令牌有效期默认<=24h且可配置，过期后/au
   assert.equal((await defSrv.call('/api/hq', undefined, defAuth)).status, 403);
 
   // 自定义较短 TTL（60s）测试
-  const shortSrv = await startServer(t, { env: { DEMO_MODE: '1', SESSION_TTL_SECONDS: '60' } });
+  const shortSrv = await startServer(t, { env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', SESSION_TTL_SECONDS: '60' } });
   const shortLogin = await shortSrv.call('/api/auth/store/login', {
     storeId: 'longxu',
     username: DEMO_CREDENTIALS.stores.longxu.user,
@@ -833,7 +848,7 @@ test('P1-03 前端会话：登出失败提示未确认并清敏感数据；403�
 
   const srv = await startServer(t, {
     initial: '2026-12-16T04:00:00Z',
-    env: { DEMO_MODE: '1', SESSION_TTL_SECONDS: '60' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', SESSION_TTL_SECONDS: '60' },
   });
   const [commonJs, storeJs, hqJs] = await Promise.all([
     fetch(srv.origin + '/common.js').then(r => r.text()),

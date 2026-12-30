@@ -205,7 +205,9 @@ export function auditJsonSourceState(
       seenPickupNos.add(pkKey);
     }
     if (isNonEmptyStr(o.clientId) && isNonEmptyStr(o.requestId)) {
-      const reqKey = `${o.clientId}:${o.requestId}`;
+      const reqKey = isNonEmptyStr(o.customerUserId)
+        ? `cust:${o.customerUserId}:${o.clientId}:${o.requestId}`
+        : `${o.clientId}:${o.requestId}`;
       if (seenOrderReqKeys.has(reqKey)) {
         addAnomaly(ANOMALY_CATEGORIES.DUPLICATE_ID, 'DUPLICATE_ORDER_REQUEST_KEY', `${p}.requestId`, `订单幂等键 (clientId:requestId) 重复: ${reqKey}`, { key: reqKey });
       }

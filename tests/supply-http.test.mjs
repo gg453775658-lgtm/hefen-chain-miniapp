@@ -1,12 +1,13 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 
 async function demo(t, initial) {
   let time = new Date(initial);
-  const server = createDemoServer({ db: null, now: () => time, env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: null, now: () => time, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = 'http://127.0.0.1:' + server.address().port;
@@ -76,6 +77,11 @@ test('真实 HTTP：付款锁配送窗口、跨店隔离、采购签收入库联
   assert.equal((await call(path + '/dispatch', { action: 'deliver' }, courier))[0], 409);
   assert.equal((await call(path + '/dispatch', { action: 'arrive', nodeId: 'wanxiu-hub' }, courier))[0], 409);
   at('2026-12-18T04:30:00Z');
+  // 跨越 2.5h 超过员工 30min 闲置超时，重新登录后继续配送与签收流程
+  hq = await login('hq');
+  courier = await login('logistics');
+  store = await login('store', 'longxu');
+  other = await login('store', 'wanxiu');
   assert.equal((await call(path + '/dispatch', { action: 'arrive', nodeId: 'longxu-hub' }, courier))[0], 200);
   assert.equal((await call(path + '/dispatch', { action: 'deliver' }, courier))[0], 200);
   const shipped = (await po()).orders.find(x => x.id === supply.id);

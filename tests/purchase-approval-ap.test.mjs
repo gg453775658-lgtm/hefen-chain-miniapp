@@ -1,9 +1,10 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import vm from 'node:vm';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 import { emptyState } from '../server/model.mjs';
 import {
   placeSupplyOrder,
@@ -20,7 +21,7 @@ import {
 
 async function startDemo(t, initial = '2026-12-16T04:00:00Z') {
   let time = new Date(initial);
-  const server = createDemoServer({ db: null, now: () => time, env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: null, now: () => time, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -278,7 +279,7 @@ test('v0.5 应付账款汇总口径：按门店统计采购总额/已付/待付/
 
   // B: 已驳回 16800分（不计入应付）
   const lxRej = placeSupplyOrder(s, 'longxu', { requestId: 'ap-lx-rejected', items: [{ productId: 'broth-base', qty: 1 }] }, n);
-  supplyApproval(s, lxRej.id, { action: 'reject', reason: '超预算驳回' }, n, undefined, 'hq-demo');
+  supplyApproval(s, lxRej.id, { action: 'reject', reason: '超预算驳回' }, n, undefined, 'fixture-hq-actor');
 
   // C: 已批准且付款后取消 4800分（已全额退回，不计入应付）
   const lxCancel = placeSupplyOrder(s, 'longxu', { requestId: 'ap-lx-cancelled', items: [{ productId: 'rice-pho', qty: 1 }] }, n);
@@ -335,8 +336,8 @@ test('v0.5 应付账款汇总口径：按门店统计采购总额/已付/待付/
   assert.equal(wxBefore.pendingDiscrepancyFen, 9600);
 
   // 总部处理：龙圩短少「已确认冲销」（退 4800分），万秀破损「已补发」（不退款）
-  supplyResolveDiscrepancy(s, lxShort.id, { action: 'offset_confirmed', note: '核实少件，确认冲销 48.00元' }, n, undefined, 'hq-demo');
-  supplyResolveDiscrepancy(s, wxDmg.id, { action: 'reshipped', note: '工厂次日随车补发 1 箱酸笋' }, n, undefined, 'hq-demo');
+  supplyResolveDiscrepancy(s, lxShort.id, { action: 'offset_confirmed', note: '核实少件，确认冲销 48.00元' }, n, undefined, 'fixture-hq-actor');
+  supplyResolveDiscrepancy(s, wxDmg.id, { action: 'reshipped', note: '工厂次日随车补发 1 箱酸笋' }, n, undefined, 'fixture-hq-actor');
 
   const after = supplyPayables(s, null, n);
   const lxAfter = after.stores.find(x => x.storeId === 'longxu');

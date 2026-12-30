@@ -75,6 +75,7 @@ export {
   createPaymentsRepository,
 } from './repositories/payments.mjs';
 export { createAuditRepository } from './repositories/audit.mjs';
+export { createAuthRepository } from './repositories/auth.mjs';
 export {
   DEFAULT_IDEMPOTENCY_TTL_MS,
   IDEMPOTENCY_BUSINESS_TYPES,

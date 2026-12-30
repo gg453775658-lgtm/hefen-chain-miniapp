@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_AUDIT_LOG_PATH = resolve(root, '.data/audit.log');
 
-const SENSITIVE_KEY_RE = /(pass(word)?|pwd|secret|app[_-]?secret|session[_-]?key|token|authorization|bearer|cookie|credential|private[_-]?key|access[_-]?key|api[_-]?key|raw[_-]?body|request[_-]?body|id[_-]?card|identity|phone|mobile)/i;
+const SENSITIVE_KEY_RE = /(pass(word)?|pwd|secret|app[_-]?secret|session[_-]?key|token|invite[_-]?token|open[_-]?id|union[_-]?id|authorization|bearer|cookie|credential|private[_-]?key|access[_-]?key|api[_-]?key|raw[_-]?body|request[_-]?body|id[_-]?card|identity|phone|mobile)/i;
 
 const SENSITIVE_VALUE_PATTERNS = [
   [/(?:session[_-]?key|app[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?key|private[_-]?key|secret|token|password|passwd|pwd)\s*[:=]\s*["']?[^\s"',;}{]+["']?/gi, '[REDACTED]'],
@@ -29,12 +29,29 @@ const MAX_ARRAY_LEN = 30;
 const MAX_OBJECT_KEYS = 20;
 
 export const AUDIT_DETAIL_WHITELIST = Object.freeze({
-  'auth.login.success': Object.freeze(['role', 'storeId', 'outcome']),
-  'auth.login.failure': Object.freeze(['role', 'usernameDigest', 'storeId', 'status', 'code', 'reason', 'outcome']),
-  'auth.logout': Object.freeze(['hadSession', 'role', 'storeId']),
+  'auth.login.success': Object.freeze(['role', 'roles', 'userId', 'storeId', 'authMethod', 'demo', 'outcome']),
+  'auth.login.failure': Object.freeze(['role', 'usernameDigest', 'storeId', 'status', 'code', 'reason', 'dimension', 'outcome']),
+  'auth.login.locked': Object.freeze(['role', 'usernameDigest', 'failedCount', 'lockedUntil', 'retryAfterSeconds', 'dimension', 'code', 'outcome']),
+  'auth.logout': Object.freeze(['hadSession', 'userId', 'role', 'storeId', 'outcome']),
+  'auth.session.revoke': Object.freeze(['targetUserId', 'revokedCount', 'reason', 'outcome']),
+  'auth.session.compat_revoke.failed': Object.freeze(['sessionId', 'userId', 'reason', 'error', 'errorCode', 'pendingCount', 'pendingSweepCount', 'scope', 'outcome']),
+  'auth.wechat.login.success': Object.freeze(['userId', 'openidDigest', 'provider', 'authMethod', 'simulated', 'isNewUser', 'outcome']),
+  'auth.wechat.login.failure': Object.freeze(['status', 'code', 'reason', 'dimension', 'retryAfterSeconds', 'outcome']),
+  'auth.audit.compensation': Object.freeze(['compensationId', 'originalAction', 'target', 'auditError', 'outcome']),
+  'auth.audit.compensation.corrupt': Object.freeze(['stage', 'reason', 'compensationId', 'byteOffset', 'byteLength', 'expectedBytes', 'fragmentSha256', 'quarantinePath', 'isolated', 'corruptCount', 'outcome']),
+  'rbac.user.create': Object.freeze(['targetUserId', 'username', 'userType', 'roles', 'storeIds', 'outcome']),
+  'rbac.user.disable': Object.freeze(['targetUserId', 'previousStatus', 'status', 'revokedSessions', 'outcome']),
+  'rbac.user.password_change': Object.freeze(['targetUserId', 'revokedSessions', 'outcome']),
+  'rbac.role.grant': Object.freeze(['targetUserId', 'role', 'storeId', 'scopeLevel', 'outcome']),
+  'rbac.role.revoke': Object.freeze(['targetUserId', 'role', 'storeId', 'scopeLevel', 'outcome']),
+  'rbac.permission.denied': Object.freeze(['permission', 'financial', 'roles', 'storeId', 'targetStoreId', 'method', 'path', 'code', 'reason', 'outcome']),
+  'wechat.invite.create': Object.freeze(['inviteId', 'targetUserId', 'expiresAt', 'outcome']),
+  'wechat.staff.bind': Object.freeze(['userId', 'inviteId', 'provider', 'openidDigest', 'simulated', 'outcome']),
+  'wechat.staff.unbind': Object.freeze(['targetUserId', 'provider', 'revokedCount', 'outcome']),
   'hq.settle': Object.freeze(['date', 'batchCount', 'batchIds', 'totalNetFen', 'simulated']),
   'supply.approval.approve': Object.freeze(['orderId', 'orderNumber', 'storeId', 'decision', 'approvalStatus', 'hasReason', 'reasonLength', 'totalFen']),
   'supply.approval.reject': Object.freeze(['orderId', 'orderNumber', 'storeId', 'decision', 'approvalStatus', 'hasReason', 'reasonLength', 'totalFen']),
+  'supply.approval.self_blocked': Object.freeze(['orderId', 'orderNumber', 'storeId', 'applicantUserId', 'approverUserId', 'decision', 'code', 'outcome']),
   'order.refund': Object.freeze(['orderId', 'orderNumber', 'storeId', 'totalFen', 'priorStatus', 'alreadyRefunded', 'inventoryRestored', 'inventoryReturnReason']),
   'store.status.change': Object.freeze(['storeId', 'previousIsOpen', 'isOpen']),
 });
@@ -83,7 +100,11 @@ export function maskIdentifier(value) {
 export function formatActor(session) {
   if (!session || typeof session !== 'object') return 'anonymous';
   const role = typeof session.role === 'string' ? session.role.trim() : '';
-  if (!role || role === 'customer') return 'anonymous';
+  if (!role) return 'anonymous';
+  if (role === 'customer') {
+    const uid = typeof session.userId === 'string' ? session.userId.trim() : '';
+    return uid ? `customer/${redactSensitiveText(uid, 64)}` : 'anonymous';
+  }
   const username = typeof session.username === 'string' ? session.username.trim() : '';
   const safeUser = username ? redactSensitiveText(username, 64) : '';
   return safeUser ? `${role}/${safeUser}` : role;
@@ -128,7 +149,8 @@ export function sanitizeDetail(detail, action = null) {
     }
     const filtered = {};
     for (const [k, v] of Object.entries(detail)) {
-      if (!whitelist.has(k)) continue;
+      const isSystemCompensationKey = k === 'compensatedFrom' && typeof v === 'string';
+      if (!whitelist.has(k) && !isSystemCompensationKey) continue;
       if (SENSITIVE_KEY_RE.test(k)) continue;
       if (v === undefined) continue;
       filtered[k] = sanitizeValue(v, 1);

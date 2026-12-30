@@ -1,9 +1,10 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import vm from 'node:vm';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 import { emptyState } from '../server/model.mjs';
 import { acceptProcurementStock, inventoryView, hqLowStockSummary } from '../server/inventory.mjs';
 import {
@@ -51,7 +52,7 @@ function parseCsv(text) {
 
 async function startDemo(t, initial = '2026-12-28T02:00:00Z') {
   let time = new Date(initial);
-  const server = createDemoServer({ db: null, now: () => time, env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: null, now: () => time, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));

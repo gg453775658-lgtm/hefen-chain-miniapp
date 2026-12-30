@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {catalog as defaultCatalog} from './catalog.mjs';
-import {createProcurement,bizDate,offsetDate,storeById,requireThat,shortText,safeAdd,safeSub,safeMul,safeSum} from './model.mjs';
+import {Fault,createProcurement,bizDate,offsetDate,storeById,requireThat,shortText,safeAdd,safeSub,safeMul,safeSum} from './model.mjs';
+import {isSelfApproval} from './rbac.mjs';
 
 export const DISCREPANCY_STATUSES=Object.freeze({
   PENDING:'pending',
@@ -343,8 +344,8 @@ export function supplyView(s,storeId=null,now=new Date(),catalog=defaultCatalog)
     discrepancies,
   };
 }
-export function placeSupplyOrder(s,storeId,input,now=new Date(),catalog=defaultCatalog){
-  const o=hydrate(createProcurement(s,storeId,input,now,catalog),now,catalog);
+export function placeSupplyOrder(s,storeId,input,now=new Date(),catalog=defaultCatalog,applicant=null){
+  const o=hydrate(createProcurement(s,storeId,input,now,catalog,applicant),now,catalog);
   if(!o.events.length) event(o,'placed',now);
   return o;
 }
@@ -353,6 +354,19 @@ export function supplyApproval(s,orderId,input,now=new Date(),catalog=defaultCat
   const action=input?.action;
   requireThat(action==='approve'||action==='reject','审批操作仅支持批准（approve）或驳回（reject）',400);
   requireThat(o.deliveryStatus!=='cancelled','已取消的采购单不能审批',409);
+  const approver=typeof operator==='object' && operator!==null
+    ? {userId:operator.userId??null,username:operator.username??null}
+    : {userId:null,username:typeof operator==='string'?operator:null};
+  if(isSelfApproval({userId:o.createdByUserId??null,username:o.createdByUsername??null},approver)){
+    const err=new Fault('采购申请人不得审批本人提交的采购单',403);
+    err.code='SELF_APPROVAL_FORBIDDEN';
+    err.orderId=o.id;
+    err.orderNumber=o.number;
+    err.storeId=o.storeId;
+    err.applicantUserId=o.createdByUserId??null;
+    throw err;
+  }
+  const approverLabel=approver.username||'hq';
   if(action==='approve'){
     if(o.approvalStatus==='approved')return o;
     requireThat(o.approvalStatus==='pending','已驳回的采购单不能再批准，请门店重新提交采购单',409);
@@ -360,7 +374,7 @@ export function supplyApproval(s,orderId,input,now=new Date(),catalog=defaultCat
     o.approvalStatus='approved';
     o.approvalReason=note||null;
     o.approvedAt=now.toISOString();
-    o.approvedBy=operator||'hq';
+    o.approvedBy=approverLabel;
     event(o,'approved',now,null,note);
     return o;
   }
@@ -375,7 +389,7 @@ export function supplyApproval(s,orderId,input,now=new Date(),catalog=defaultCat
   o.approvalStatus='rejected';
   o.approvalReason=reason;
   o.rejectedAt=now.toISOString();
-  o.rejectedBy=operator||'hq';
+  o.rejectedBy=approverLabel;
   event(o,'rejected',now,null,reason);
   return o;
 }

@@ -85,7 +85,7 @@
       + '</label>'
       + '<label>门店账号<input name="username" required autocomplete="username" placeholder="请输入门店账号"></label>'
       + '<label>登录密码<input name="password" type="password" required autocomplete="current-password" placeholder="请输入登录密码"></label>'
-      + '<div class="info-box small">每家门店须使用独立账号凭证（如 <code>STORE_LONGXU_USER</code> / <code>STORE_LONGXU_PASS</code>、<code>STORE_WANXIU_USER</code> / <code>STORE_WANXIU_PASS</code> 或 <code>STORE_ACCOUNTS</code>）；未配置时仅在开启 <code>DEMO_MODE=1</code> 的本机演示模式下启用默认账号，详见项目 README。</div>'
+      + '<div class="info-box small">每家门店须使用独立账号凭证（如 <code>STORE_LONGXU_USER</code> / <code>STORE_LONGXU_PASS</code>、<code>STORE_WANXIU_USER</code> / <code>STORE_WANXIU_PASS</code> 或 <code>STORE_ACCOUNTS</code>）；<code>DEMO_MODE=1</code> 仅开启模拟业务；演示登录仍需显式配置 <code>DEMO_STORE_&lt;门店ID&gt;_USER / DEMO_STORE_&lt;门店ID&gt;_PASS</code>，缺少凭证不启用登录。详见项目 README。</div>'
       + '<button type="submit" class="primary">登录门店工作台</button>'
       + '</form>'
       + '</div>';

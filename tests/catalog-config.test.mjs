@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -7,7 +8,7 @@ import { tmpdir } from 'node:os';
 import vm from 'node:vm';
 import { BUILTIN_CATALOG, DEFAULT_CATALOG_PATH, loadCatalog } from '../server/catalog.mjs';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 
 function makeStorage() {
   const m = new Map();
@@ -58,7 +59,7 @@ async function startServer(t, opts = {}) {
   const server = createDemoServer({
     db: null,
     now: () => new Date('2026-12-16T04:00:00Z'),
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     ...opts,
   });
   server.listen(0, '127.0.0.1');
@@ -135,7 +136,7 @@ test('XW-401 自定义 catalog.json 配置加载生效（门店/菜单/价格/�
 
   // 通过环境变量 CATALOG_CONFIG_PATH 注入并走真实 HTTP 验证
   const { call } = await startServer(t, {
-    env: { DEMO_MODE: '1', CATALOG_CONFIG_PATH: customPath },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', CATALOG_CONFIG_PATH: customPath },
   });
 
   const { data: cat } = await call('/api/catalog?storeId=longxu');

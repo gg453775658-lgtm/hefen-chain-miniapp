@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -6,7 +7,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -56,7 +57,7 @@ async function waitFor(pred) {
   }
 }
 
-async function startServer(t, { initial = '2026-12-16T04:00:00Z', env = { DEMO_MODE: '1' } } = {}) {
+async function startServer(t, { initial = '2026-12-16T04:00:00Z', env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' } } = {}) {
   let time = new Date(initial);
   const server = createDemoServer({ db: null, now: () => time, env });
   server.listen(0, '127.0.0.1');

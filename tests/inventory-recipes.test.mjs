@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -19,7 +20,7 @@ import {
   acceptProcurementStock, inventoryView, visibleCatalog,
 } from '../server/inventory.mjs';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -69,7 +70,7 @@ async function waitFor(pred) {
   }
 }
 
-async function startServer(t, { initial = '2026-12-16T04:00:00Z', env = { DEMO_MODE: '1' }, catalogPath, catalog } = {}) {
+async function startServer(t, { initial = '2026-12-16T04:00:00Z', env = { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, catalogPath, catalog } = {}) {
   let time = new Date(initial);
   const server = createDemoServer({ db: null, now: () => time, env, catalogPath, catalog });
   server.listen(0, '127.0.0.1');
@@ -874,7 +875,7 @@ test('PR14 P1-2 回归：旧版未付款订单占用无配方字段，升级后�
   };
   writeFileSync(dbPath, JSON.stringify(legacyState, null, 2));
 
-  const server = createDemoServer({ db: dbPath, now: () => now, env: { DEMO_MODE: '1' } });
+  const server = createDemoServer({ db: dbPath, now: () => now, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' } });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolveClose => server.close(resolveClose)));
@@ -1089,7 +1090,7 @@ test('PR14 P1-4 回归：金额/配方数量/汇总运算安全整数与上限�
 
   // 直接注入极端 catalog：若种子商品非法则在启动阶段即拒绝；若其他商品非法则在下单接口返回 400 不生成超安全整数
   assert.throws(
-    () => createDemoServer({ db: null, now: () => now, env: { DEMO_MODE: '1' }, catalog: extremePriceCatalog }),
+    () => createDemoServer({ db: null, now: () => now, env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' }, catalog: extremePriceCatalog }),
     err => err.status === 400
   );
   const partialExtremeCatalog = makeCustomConfig(c => {

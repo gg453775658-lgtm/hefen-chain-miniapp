@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -5,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDemoServer } from '../server/index.mjs';
-import { DEMO_CREDENTIALS } from '../server/auth.mjs';
+
 import { bizDate, emptyState, createOrder as jsonCreateOrder, payOrder as jsonPayOrder } from '../server/model.mjs';
 import { reserveRetail as jsonReserveRetail, consumeRetail as jsonConsumeRetail } from '../server/inventory.mjs';
 import {
@@ -43,7 +44,7 @@ async function startSqliteServer(t, {
     auditLogPath,
     seed,
     now: () => time,
-    env: { DEMO_MODE: '1', STORAGE_BACKEND: 'sqlite', ...env },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', STORAGE_BACKEND: 'sqlite', ...env },
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -129,7 +130,7 @@ test('批次C 全链路兼容：SQLite 后端下三端 API（点单/POS/后厨/�
   assert.equal(statusRes.data.pragmas.foreignKeys, true);
   assert.equal(statusRes.data.pragmas.recursiveTriggers, true);
   assert.equal(statusRes.data.pragmas.synchronous, 'FULL');
-  assert.equal(statusRes.data.migrationVersion, 8);
+  assert.equal(statusRes.data.migrationVersion, 9);
   assert.equal(statusRes.data.rollbackGate.locked, false);
   // 非总部不可查存储诊断接口
   assert.equal((await call('/api/hq/storage/status', undefined, lx)).status, 403);
@@ -704,7 +705,7 @@ test('批次C 回滚闸门与双读校验接口（compareJsonAndSqlite / /api/hq
     auditLogPath: null,
     seed: false,
     now: () => fixedNow,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   srvSqlite.listen(0, '127.0.0.1');
   await once(srvSqlite, 'listening');
@@ -743,7 +744,7 @@ test('批次C 回滚闸门与双读校验接口（compareJsonAndSqlite / /api/hq
     auditLogPath: null,
     seed: false,
     now: () => fixedNow,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   srvSqlite2.listen(0, '127.0.0.1');
   await once(srvSqlite2, 'listening');
@@ -792,7 +793,7 @@ test('批次C 回滚闸门与双读校验接口（compareJsonAndSqlite / /api/hq
       storageBackend: 'json',
       auditLogPath: null,
       now: () => fixedNow,
-      env: { DEMO_MODE: '1' },
+      env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     }),
     err => err instanceof RollbackGateError && err.code === 'ERR_JSON_ROLLBACK_FORBIDDEN'
   );
@@ -804,7 +805,7 @@ test('批次C 回滚闸门与双读校验接口（compareJsonAndSqlite / /api/hq
     storageBackend: 'json',
     auditLogPath: null,
     now: () => fixedNow,
-    env: { DEMO_MODE: '1', ALLOW_UNSAFE_JSON_ROLLBACK: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1', ALLOW_UNSAFE_JSON_ROLLBACK: '1' },
   });
   assert.equal(srvEmergency.storageBackend, 'json');
   srvEmergency.close();
@@ -944,7 +945,7 @@ test('批次C 边界加固：已退款/已取消禁重放 auto 键、同店跨�
     storageBackend: 'json',
     auditLogPath: null,
     now: () => fixedNow,
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
   });
   jsonSrv.listen(0, '127.0.0.1');
   await once(jsonSrv, 'listening');

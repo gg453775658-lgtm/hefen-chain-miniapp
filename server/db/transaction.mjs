@@ -36,10 +36,40 @@ const FORBIDDEN_ROLLBACK_CONFLICT_PATTERNS = [
 function getTxState(rootDb) {
   let state = txStateByDb.get(rootDb);
   if (!state) {
-    state = { depth: 0, seq: 0, abortedExternally: false, poisonedError: null };
+    state = { depth: 0, seq: 0, abortedExternally: false, poisonedError: null, afterSettledCallbacks: [] };
     txStateByDb.set(rootDb, state);
   }
   return state;
+}
+
+function runAfterSettledCallbacks(state, info) {
+  if (!state || !Array.isArray(state.afterSettledCallbacks) || state.afterSettledCallbacks.length === 0) {
+    return;
+  }
+  const callbacks = state.afterSettledCallbacks.splice(0, state.afterSettledCallbacks.length);
+  for (const cb of callbacks) {
+    try {
+      cb(info);
+    } catch (cbErr) {
+      console.error('[tx] 事务结算后回调执行异常:', cbErr?.message || cbErr);
+    }
+  }
+}
+
+/**
+ * 在当前根事务结算（提交或回滚、写锁释放）后同步执行回调。
+ * 适用于必须在普通业务事务外独立保障的安全状态持久化（如 P1-03-R3 兼容会话永久撤销）。
+ */
+export function onTransactionSettled(dbOrTx, callback) {
+  if (typeof callback !== 'function') {
+    throw new TypeError('onTransactionSettled 回调必须为函数');
+  }
+  const rootDb = resolveRootDb(dbOrTx);
+  const state = getTxState(rootDb);
+  if (state.depth <= 0) {
+    throw new TransactionExpiredError('当前不在活跃事务中，无法注册事务结算回调');
+  }
+  state.afterSettledCallbacks.push(callback);
 }
 
 function readNativeTransactionState(rootDb) {
@@ -483,6 +513,7 @@ export function withTransaction(dbOrTx, fn, options = {}) {
   } else {
     state.abortedExternally = false;
     state.poisonedError = null;
+    state.afterSettledCallbacks = [];
   }
 
   const savepointName = isNested ? `xw_sp_${++state.seq}` : null;
@@ -564,16 +595,26 @@ export function withTransaction(dbOrTx, fn, options = {}) {
   } catch (err) {
     active = false;
     const rollbackErr = rollbackCurrentLevel();
+    const wasRoot = !isNested;
     decrementDepth();
     if (rollbackErr) {
+      if (wasRoot && state.depth === 0) {
+        runAfterSettledCallbacks(state, { outcome: 'rollback_failed', error: err, rollbackError: rollbackErr });
+      }
       throw new TransactionRollbackError(
         `事务执行失败（${err.message}）且回滚失败（${rollbackErr.message}），数据库可能处于部分提交或不一致状态`,
         { originalError: err, rollbackError: rollbackErr }
       );
     }
+    if (wasRoot && state.depth === 0) {
+      runAfterSettledCallbacks(state, { outcome: 'rolled_back', error: err });
+    }
     throw err;
   }
 
+  let settledOutcome = 'committed';
+  let settledError = null;
+  let settledRollbackError = null;
   active = false;
   try {
     if (isNested) {
@@ -582,8 +623,12 @@ export function withTransaction(dbOrTx, fn, options = {}) {
       rootDb.exec('COMMIT;');
     }
   } catch (commitErr) {
+    settledOutcome = 'rolled_back';
+    settledError = commitErr;
     const rollbackErr = rollbackCurrentLevel();
     if (rollbackErr) {
+      settledOutcome = 'rollback_failed';
+      settledRollbackError = rollbackErr;
       throw new TransactionRollbackError(
         `事务提交失败（${commitErr.message}）且回滚失败（${rollbackErr.message}），数据库状态需人工核查`,
         { originalError: commitErr, rollbackError: rollbackErr }
@@ -592,7 +637,15 @@ export function withTransaction(dbOrTx, fn, options = {}) {
     throw commitErr;
   } finally {
     active = false;
+    const wasRoot = !isNested;
     decrementDepth();
+    if (wasRoot && state.depth === 0) {
+      runAfterSettledCallbacks(state, {
+        outcome: settledOutcome,
+        error: settledError,
+        rollbackError: settledRollbackError,
+      });
+    }
   }
 
   return result;

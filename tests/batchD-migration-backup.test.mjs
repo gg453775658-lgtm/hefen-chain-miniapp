@@ -1,3 +1,4 @@
+import { DEMO_CREDENTIALS, TEST_DEMO_ENV } from './demo-fixtures.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -176,15 +177,15 @@ function buildRichLegacyJsonState() {
   // Helper to drive a PO through approval -> payment -> dispatch -> deliver -> initial receipt
   const createDeliveredPo = (storeId, reqId, items, payAction, ts) => {
     const po = placeSupplyOrder(state, storeId, { requestId: reqId, items }, ts, catalog);
-    supplyApproval(state, po.id, { action: 'approve', reason: '同意采购' }, ts, catalog, 'hq/hq-demo');
+    supplyApproval(state, po.id, { action: 'approve', reason: '同意采购' }, ts, catalog, 'hq/fixture-hq-actor');
     if (payAction === 'wallet') {
       supplyPayment(state, storeId, po.id, { action: 'wallet' }, ts, catalog);
     } else {
       const intentOrder = supplyPayment(state, storeId, po.id, { action: 'qr_intent' }, ts, catalog);
       supplyPayment(state, storeId, po.id, { action: 'qr_confirm', intentId: intentOrder.paymentIntentId }, ts, catalog);
     }
-    supplyDispatch(state, po.id, { action: 'pack' }, ts, catalog, 'hq/hq-demo');
-    supplyDispatch(state, po.id, { action: 'dispatch' }, ts, catalog, 'hq/hq-demo');
+    supplyDispatch(state, po.id, { action: 'pack' }, ts, catalog, 'hq/fixture-hq-actor');
+    supplyDispatch(state, po.id, { action: 'dispatch' }, ts, catalog, 'hq/fixture-hq-actor');
     supplyDispatch(state, po.id, { action: 'arrive', nodeId: po.nodes[1].id }, ts, catalog, 'logistics/demo');
     supplyDispatch(state, po.id, { action: 'deliver' }, ts, catalog, 'logistics/demo');
     return po;
@@ -204,19 +205,19 @@ function buildRichLegacyJsonState() {
   const po3 = createDeliveredPo('longxu', 'req-po-0003', [{ productId: 'rice-pho', qty: 2 }], 'wallet', day1);
   const rec3 = supplyReceipt(state, 'longxu', po3.id, { items: [{ productId: 'rice-pho', acceptedQty: 1 }], issueType: 'shortage', note: '短少1件' }, day1, catalog, 'store/longxu');
   acceptProcurementStock(state, rec3.order, rec3.accepted, day1, catalog, { receiptKey: rec3.receiptKey, receiptStage: 'initial' });
-  supplyResolveDiscrepancy(state, po3.id, { action: 'offset_confirmed', note: '核实短少退回钱包' }, day2, catalog, 'hq/hq-demo');
+  supplyResolveDiscrepancy(state, po3.id, { action: 'offset_confirmed', note: '核实短少退回钱包' }, day2, catalog, 'hq/fixture-hq-actor');
 
   // PO-4 (wanxiu, qr): discrepancy #3 = reship_pending (damaged)
   const po4 = createDeliveredPo('wanxiu', 'req-po-0004', [{ productId: 'rice-pho', qty: 2 }], 'qr', day1);
   const rec4 = supplyReceipt(state, 'wanxiu', po4.id, { items: [{ productId: 'rice-pho', acceptedQty: 1 }], issueType: 'damaged', note: '破损1件' }, day1, catalog, 'store/wanxiu');
   acceptProcurementStock(state, rec4.order, rec4.accepted, day1, catalog, { receiptKey: rec4.receiptKey, receiptStage: 'initial' });
-  supplyResolveDiscrepancy(state, po4.id, { action: 'reshipped', note: '工厂已补发' }, day2, catalog, 'hq/hq-demo');
+  supplyResolveDiscrepancy(state, po4.id, { action: 'reshipped', note: '工厂已补发' }, day2, catalog, 'hq/fixture-hq-actor');
 
   // PO-5 (wanxiu, wallet): discrepancy #4 = reship_received (both initial + reship receipts & batches!)
   const po5 = createDeliveredPo('wanxiu', 'req-po-0005', [{ productId: 'rice-pho', qty: 2 }, { productId: 'broth-base', qty: 2 }], 'wallet', day1);
   const rec5 = supplyReceipt(state, 'wanxiu', po5.id, { items: [{ productId: 'rice-pho', acceptedQty: 1 }, { productId: 'broth-base', acceptedQty: 2 }], issueType: 'shortage', note: '少1件河粉' }, day1, catalog, 'store/wanxiu');
   acceptProcurementStock(state, rec5.order, rec5.accepted, day1, catalog, { receiptKey: rec5.receiptKey, receiptStage: 'initial' });
-  supplyResolveDiscrepancy(state, po5.id, { action: 'reshipped', note: '安排补发1件' }, day2, catalog, 'hq/hq-demo');
+  supplyResolveDiscrepancy(state, po5.id, { action: 'reshipped', note: '安排补发1件' }, day2, catalog, 'hq/fixture-hq-actor');
   const rec5Reship = supplyReceipt(state, 'wanxiu', po5.id, { receiptStage: 'reship', items: [{ productId: 'rice-pho', acceptedQty: 1 }], note: '补发签收完好' }, day2, catalog, 'store/wanxiu');
   acceptProcurementStock(state, rec5Reship.order, rec5Reship.accepted, day2, catalog, { receiptKey: rec5Reship.receiptKey, receiptStage: 'reship', movementKind: 'supply_reship_receipt' });
 
@@ -224,17 +225,17 @@ function buildRichLegacyJsonState() {
   const po6 = createDeliveredPo('wanxiu', 'req-po-0006', [{ productId: 'broth-base', qty: 2 }], 'qr', day1);
   const rec6 = supplyReceipt(state, 'wanxiu', po6.id, { items: [{ productId: 'broth-base', acceptedQty: 1 }], issueType: 'damaged', note: '轻微外箱压痕' }, day1, catalog, 'store/wanxiu');
   acceptProcurementStock(state, rec6.order, rec6.accepted, day1, catalog, { receiptKey: rec6.receiptKey, receiptStage: 'initial' });
-  supplyResolveDiscrepancy(state, po6.id, { action: 'closed_no_offset', note: '核实不影响使用不冲销' }, day2, catalog, 'hq/hq-demo');
+  supplyResolveDiscrepancy(state, po6.id, { action: 'closed_no_offset', note: '核实不影响使用不冲销' }, day2, catalog, 'hq/fixture-hq-actor');
 
   // PO-7 (longxu, wallet): paid then cancelled before pack -> full refund to wallet
   const po7 = placeSupplyOrder(state, 'longxu', { requestId: 'req-po-0007', items: [{ productId: 'broth-base', qty: 1 }] }, day2, catalog);
-  supplyApproval(state, po7.id, { action: 'approve', reason: '批准' }, day2, catalog, 'hq/hq-demo');
+  supplyApproval(state, po7.id, { action: 'approve', reason: '批准' }, day2, catalog, 'hq/fixture-hq-actor');
   supplyPayment(state, 'longxu', po7.id, { action: 'wallet' }, day2, catalog);
   supplyCancel(state, 'longxu', po7.id, { note: '门店取消' }, day2, catalog);
 
   // PO-8 (wanxiu): rejected
   const po8 = placeSupplyOrder(state, 'wanxiu', { requestId: 'req-po-0008', items: [{ productId: 'broth-base', qty: 1 }] }, day2, catalog);
-  supplyApproval(state, po8.id, { action: 'reject', reason: '库存充足暂不采购' }, day2, catalog, 'hq/hq-demo');
+  supplyApproval(state, po8.id, { action: 'reject', reason: '库存充足暂不采购' }, day2, catalog, 'hq/fixture-hq-actor');
 
   // PO-9 (longxu): pending approval
   placeSupplyOrder(state, 'longxu', { requestId: 'req-po-0009', items: [{ productId: 'rice-pho', qty: 2 }] }, day2, catalog);
@@ -270,7 +271,7 @@ test('批次D 全链路导入与10项勾稽核验：dry-run、正式单事务导
   assert.equal(impRes.ok, true);
   assert.equal(impRes.action, 'imported');
   assert.equal(impRes.imported, true);
-  assert.equal(impRes.sqliteSchemaVersion, 8);
+  assert.equal(impRes.sqliteSchemaVersion, 9);
   assert.equal(impRes.reconciliation.ok, true, impRes.reconciliation.humanSummary);
   assert.equal(impRes.reconciliation.diffCount, 0);
 
@@ -310,7 +311,7 @@ test('批次D 全链路导入与10项勾稽核验：dry-run、正式单事务导
     db: jsonPath,
     sqlitePath: dbPath,
     storageBackend: 'sqlite',
-    env: { DEMO_MODE: '1' },
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
@@ -321,7 +322,7 @@ test('批次D 全链路导入与10项勾稽核验：dry-run、正式单事务导
   const loginRes = await fetch(`${base}/api/auth/hq/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ username: 'hq-demo', password: 'hq-demo-pass' }),
+    body: JSON.stringify({ username: DEMO_CREDENTIALS.hq.user, password: DEMO_CREDENTIALS.hq.pass }),
   });
   assert.equal(loginRes.status, 200);
   const { token } = await loginRes.json();
@@ -415,6 +416,7 @@ test('批次D 重复导入幂等与业务写入覆盖防护：同源幂等跳过
     db: json2,
     sqlitePath: dbPath,
     storageBackend: 'sqlite',
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
@@ -724,6 +726,7 @@ test('批次D WAL 热备与恢复演练：未 checkpoint 的 WAL 数据完整热
     db: jsonPath,
     sqlitePath: dbPath,
     storageBackend: 'sqlite',
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
@@ -933,6 +936,7 @@ test('批次D 边界加固：非法JSON/零金额/跨店孤儿/超收签收拦�
     db: jsonPath,
     sqlitePath: pilotDbPath,
     storageBackend: 'sqlite',
+    env: { ...TEST_DEMO_ENV, DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));

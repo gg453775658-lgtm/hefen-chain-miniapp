@@ -109,7 +109,7 @@ RESTORE_FROM=backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json DEMO_
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `ts` | string | 北京时间 ISO 8601 时间戳（固定 `+08:00` 偏移，如 `2026-12-28T17:30:45.678+08:00`） |
-| `actor` | string | 从当前有效会话提取的 `角色/账号`（如 `hq/hq-demo`、`store/store-longxu-demo`）；取不到会话时记录 `anonymous` |
+| `actor` | string | 从当前有效会话提取的 `角色/账号`（如 `hq/[示例]隔离账号`、`store/[示例]隔离账号`）；取不到会话时记录 `anonymous` |
 | `action` | string | 标准操作标识（见下表） |
 | `target` | string | 作用对象标识（如 `store:longxu`、`order:<id>`、`supply_order:<id>`、`settlement:2026-12-28`；未知自由文本做脱敏处理） |
 | `detail` | object | 严格按事件白名单过滤后的结构化摘要（自由文本不原样入日志，金额保留整数分字段） |
@@ -131,8 +131,8 @@ RESTORE_FROM=backups/demo-20261228-100000-123-00-sha256-<64位摘要>.json DEMO_
 
 ```json
 {"ts":"2026-12-28T10:00:00.000+08:00","actor":"anonymous","action":"auth.login.failure","target":"role:hq","detail":{"role":"hq","usernameDigest":"hq***#a1b2c3d4","storeId":null,"status":401,"code":null,"reason":"账号或密码错误","outcome":"failure"}}
-{"ts":"2026-12-28T10:00:05.000+08:00","actor":"hq/hq-demo","action":"supply.approval.reject","target":"supply_order:9f1a...","detail":{"orderId":"9f1a...","orderNumber":"CG261228-0002","storeId":"longxu","decision":"reject","approvalStatus":"rejected","hasReason":true,"reasonLength":6,"totalFen":12000}}
-{"ts":"2026-12-28T11:00:00.000+08:00","actor":"hq/hq-demo","action":"hq.settle","target":"settlement:2026-12-28","detail":{"date":"2026-12-28","batchCount":2,"batchIds":["..."],"totalNetFen":11200,"simulated":true}}
+{"ts":"2026-12-28T10:00:05.000+08:00","actor":"hq/[示例]隔离账号","action":"supply.approval.reject","target":"supply_order:9f1a...","detail":{"orderId":"9f1a...","orderNumber":"CG261228-0002","storeId":"longxu","decision":"reject","approvalStatus":"rejected","hasReason":true,"reasonLength":6,"totalFen":12000}}
+{"ts":"2026-12-28T11:00:00.000+08:00","actor":"hq/[示例]隔离账号","action":"hq.settle","target":"settlement:2026-12-28","detail":{"date":"2026-12-28","batchCount":2,"batchIds":["..."],"totalNetFen":11200,"simulated":true}}
 ```
 
 ### 4.4 敏感信息脱敏规则
