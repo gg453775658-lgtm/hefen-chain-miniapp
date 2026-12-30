@@ -49,6 +49,7 @@ export const AUDIT_DETAIL_WHITELIST = Object.freeze({
   'wechat.staff.bind': Object.freeze(['userId', 'inviteId', 'provider', 'openidDigest', 'simulated', 'outcome']),
   'wechat.staff.unbind': Object.freeze(['targetUserId', 'provider', 'revokedCount', 'outcome']),
   'hq.settle': Object.freeze(['date', 'batchCount', 'batchIds', 'totalNetFen', 'simulated']),
+  'hq.settlement.reverse': Object.freeze(['originalBatchId', 'reversalId', 'storeId', 'deltaFen', 'businessDate', 'reasonCode', 'outcome', 'simulated']),
   'supply.approval.approve': Object.freeze(['orderId', 'orderNumber', 'storeId', 'decision', 'approvalStatus', 'hasReason', 'reasonLength', 'totalFen']),
   'supply.approval.reject': Object.freeze(['orderId', 'orderNumber', 'storeId', 'decision', 'approvalStatus', 'hasReason', 'reasonLength', 'totalFen']),
   'supply.approval.self_blocked': Object.freeze(['orderId', 'orderNumber', 'storeId', 'applicantUserId', 'approverUserId', 'decision', 'code', 'outcome']),
@@ -137,7 +138,7 @@ function sanitizeValue(value, depth = 0) {
   return redactSensitiveText(String(value), MAX_STRING_LEN);
 }
 
-export function sanitizeDetail(detail, action = null) {
+function sanitizeDetailWithReferences(detail, action = null, exactFields = new Map()) {
   if (detail === null || detail === undefined) return {};
   const whitelist = action && Object.prototype.hasOwnProperty.call(AUDIT_DETAIL_WHITELIST, action)
     ? new Set(AUDIT_DETAIL_WHITELIST[action])
@@ -153,13 +154,89 @@ export function sanitizeDetail(detail, action = null) {
       if (!whitelist.has(k) && !isSystemCompensationKey) continue;
       if (SENSITIVE_KEY_RE.test(k)) continue;
       if (v === undefined) continue;
-      filtered[k] = sanitizeValue(v, 1);
+      filtered[k] = exactFields.has(k) ? exactFields.get(k) : sanitizeValue(v, 1);
     }
     return filtered;
   }
 
   if (whitelist) return {};
   return { summary: sanitizeValue(detail, 0) };
+}
+
+export function sanitizeDetail(detail, action = null) {
+  return sanitizeDetailWithReferences(detail, action);
+}
+
+// A resource reference is an in-process capability, never an HTTP/body value.
+// Only the successful/authoritative domain call sites below may mint one from
+// the returned or actually read system resource. Full UUIDv4 format alone is
+// deliberately NOT sufficient; ordinary strings and free text stay redacted.
+const resourceReferences = new WeakMap();
+const SYSTEM_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const SYSTEM_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const RESOURCE_CONTRACTS = Object.freeze({
+  purchase_order: Object.freeze({ label: 'supply_order', actions: Object.freeze(['supply.approval.approve','supply.approval.reject','supply.approval.self_blocked']) }),
+  order: Object.freeze({ label: 'order', actions: Object.freeze(['order.refund']) }),
+  settlement_reversal: Object.freeze({ label: 'settlement-reversal', actions: Object.freeze(['hq.settlement.reverse']) }),
+  settlement: Object.freeze({ label: 'settlement', actions: Object.freeze(['hq.settle']) }),
+});
+
+function isSystemUuid(id) { return typeof id === 'string' && SYSTEM_UUID.test(id); }
+
+export function trustedSystemAuditReference(type, id, related = {}) {
+  if (!Object.hasOwn(RESOURCE_CONTRACTS, type)) return null;
+  if (type === 'settlement' ? !(typeof id === 'string' && SYSTEM_DATE.test(id)) : !isSystemUuid(id)) return null;
+  // Historic imports retain their actual primary keys, which need not be UUIDs.
+  // A verified association is not permission to print the related value.
+  if (type === 'settlement_reversal' && (typeof related.originalBatchId !== 'string' ||
+      !related.originalBatchId.trim().length || related.originalBatchId.length > 200)) return null;
+  if (type === 'settlement' && !Array.isArray(related.batchIds)) return null;
+  // Legacy non-generated batch identifiers retain the usual strict redaction;
+  // the validated resource list itself must exactly match the emitted list.
+  const ref = Object.freeze({});
+  resourceReferences.set(ref, { type, id,
+    originalBatchId: type === 'settlement_reversal' ? related.originalBatchId : null,
+    batchIds: type === 'settlement' ? [...related.batchIds] : null });
+  return ref;
+}
+
+// Same typed policy for file and SQLite audit sinks. The target must match the
+// action, resource type and exact checked identity; the only bypassed detail
+// fields are also required to equal their authoritative server reference.
+export function sanitizeResourceAudit({ action, target, targetType, targetId, detail, resourceReference, outcome } = {}) {
+  const trusted = resourceReferences.get(resourceReference);
+  const fallback = () => ({ exactTarget: null, detail: sanitizeDetail(detail, action) });
+  if (!trusted || !detail || typeof detail !== 'object' || Array.isArray(detail)) return fallback();
+  const { type, id } = trusted;
+  const contract = RESOURCE_CONTRACTS[type];
+  const fileTarget = `${contract.label}:${id}`;
+  const isFile = target !== undefined;
+  if (!contract.actions.includes(action) ||
+      (isFile ? target !== fileTarget : targetType !== type || targetId !== id)) return fallback();
+  // Denied self-approval may use only the already-read resource, explicitly
+  // supplied by that server branch; any other failure remains ordinary text.
+  if (action === 'supply.approval.self_blocked') {
+    if (detail.outcome !== 'denied' || (!isFile && outcome !== 'denied')) return fallback();
+  } else if (!isFile && outcome !== 'success') return fallback();
+
+  const fields = new Map();
+  if (type === 'purchase_order' || type === 'order') {
+    if (!Object.hasOwn(detail, 'orderId') || detail.orderId !== id) return fallback();
+    fields.set('orderId', id);
+  } else if (type === 'settlement_reversal') {
+    if (!Object.hasOwn(detail, 'originalBatchId') || detail.originalBatchId !== trusted.originalBatchId ||
+        (!isFile && !Object.hasOwn(detail, 'reversalId')) ||
+        (Object.hasOwn(detail, 'reversalId') && detail.reversalId !== id)) return fallback();
+    if (isSystemUuid(trusted.originalBatchId)) fields.set('originalBatchId', trusted.originalBatchId);
+    if (Object.hasOwn(detail, 'reversalId')) fields.set('reversalId', id);
+  } else {
+    if (detail.date !== id || !Array.isArray(detail.batchIds) ||
+        detail.batchIds.length !== trusted.batchIds.length ||
+        !detail.batchIds.every((value, i) => value === trusted.batchIds[i])) return fallback();
+    fields.set('batchIds', detail.batchIds.slice(0, MAX_ARRAY_LEN)
+      .map(value => isSystemUuid(value) ? value : sanitizeValue(value, 2)));
+  }
+  return { exactTarget: isFile ? fileTarget : id, detail: sanitizeDetailWithReferences(detail, action, fields) };
 }
 
 function tryChmod(targetPath, mode) {
@@ -209,21 +286,22 @@ export function createAuditLogger({
   const resolvedPath = resolve(filePath);
   const resolvedTmpDir = resolve(tmpdir());
 
-  function log({ actor, session, action, target = '', detail = {}, ts } = {}) {
+  function log({ actor, session, action, target = '', detail = {}, ts, resourceReference } = {}) {
     const actionName = String(action || 'unknown');
     try {
       const rawActor = typeof actor === 'string' && actor.trim()
         ? redactSensitiveText(actor.trim(), 96)
         : formatActor(session);
-      const safeTarget = target === null || target === undefined
+      const sanitized = sanitizeResourceAudit({ action: actionName, target, detail, resourceReference });
+      const safeTarget = sanitized.exactTarget ?? (target === null || target === undefined
         ? ''
-        : redactSensitiveText(String(target), 128);
+        : redactSensitiveText(String(target), 128));
       const entry = {
         ts: ts || beijingIso(now()),
         actor: rawActor,
         action: actionName,
         target: safeTarget,
-        detail: sanitizeDetail(detail, actionName),
+        detail: sanitized.detail,
       };
       const dir = dirname(resolvedPath);
       mkdirSync(dir, { recursive: true, mode: 0o700 });

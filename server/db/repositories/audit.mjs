@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { bizDate } from '../../model.mjs';
-import { redactSensitiveText, sanitizeDetail } from '../../audit.mjs';
+import { redactSensitiveText, sanitizeDetail, sanitizeResourceAudit } from '../../audit.mjs';
 
 function nowIso(now) {
   return (now instanceof Date ? now : new Date()).toISOString();
@@ -60,9 +60,11 @@ export function createAuditRepository(db) {
       const action = String(input.action || 'unknown');
       const actorLabel = redactSensitiveText(String(input.actorLabel || 'anonymous'), 96) || 'anonymous';
       const targetType = redactSensitiveText(String(input.targetType || 'system'), 64) || 'system';
-      const targetId = redactSensitiveText(String(input.targetId || 'unknown'), 128) || 'unknown';
       const outcome = ['success', 'failure', 'denied'].includes(input.outcome) ? input.outcome : 'success';
-      const sanitizedDetail = sanitizeDetail(input.detail || {}, action);
+      const sanitized = sanitizeResourceAudit({ action, targetType: input.targetType, targetId: input.targetId,
+        detail: input.detail || {}, resourceReference: input.resourceReference, outcome: input.outcome });
+      const targetId = sanitized.exactTarget ?? (redactSensitiveText(String(input.targetId || 'unknown'), 128) || 'unknown');
+      const sanitizedDetail = sanitized.detail;
       const beforeJson = input.before !== undefined && input.before !== null
         ? JSON.stringify(sanitizeDetail(input.before))
         : null;
