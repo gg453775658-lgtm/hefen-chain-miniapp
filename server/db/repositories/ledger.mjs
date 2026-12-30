@@ -91,6 +91,45 @@ function mapSettlementItem(row) {
   };
 }
 
+export const SETTLEMENT_REVERSAL_REASONS = Object.freeze([
+  'RECONCILIATION_ERROR', 'OPERATION_ERROR', 'DUPLICATE_SIMULATION',
+]);
+
+function mapSettlementReversal(row) {
+  return row ? {
+    id: row.id,
+    originalBatchId: row.original_batch_id,
+    organizationId: row.organization_id,
+    storeId: row.store_id,
+    deltaFen: row.delta_fen,
+    businessDate: row.business_date,
+    actorUserId: row.actor_user_id,
+    reasonCode: row.reason_code,
+    isSimulated: row.is_simulated === 1,
+    createdAt: row.created_at,
+  } : null;
+}
+
+// A genuine pre-010 read-only snapshot has no reversal rows. If its migration ledger
+// declares 010 or newer but the table is absent, it is not a zero-reversal snapshot.
+export function listSettlementReversals(db, { organizationId = null } = {}) {
+  const hasTable = db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='settlement_reversals'");
+  if (!hasTable) {
+    const version = db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
+      ? Number(db.get('SELECT COALESCE(MAX(version),0) AS v FROM schema_migrations')?.v ?? 0) : 0;
+    if (version >= 10) {
+      const err = new Error('已声明010冲正迁移但缺少冲正子账，拒绝静默按零冲正处理');
+      err.code = 'ERR_SETTLEMENT_REVERSAL_SCHEMA_MISSING';
+      throw err;
+    }
+    return [];
+  }
+  const rows = organizationId
+    ? db.all('SELECT * FROM settlement_reversals WHERE organization_id=? ORDER BY business_date,created_at,id', [organizationId])
+    : db.all('SELECT * FROM settlement_reversals ORDER BY business_date,created_at,id');
+  return rows.map(mapSettlementReversal);
+}
+
 export function createLedgerRepository(db) {
   if (!db || typeof db.get !== 'function' || typeof db.all !== 'function' || typeof db.run !== 'function') {
     throw new TypeError('createLedgerRepository 需要抽象数据库连接接口（get/all/run）');
@@ -349,6 +388,24 @@ export function createLedgerRepository(db) {
 
     getSettlementBatchById(batchId) {
       return fetchSettlementBatchOnHandle(db, batchId);
+    },
+
+    getSettlementReversalByBatchId(batchId) {
+      return mapSettlementReversal(db.get('SELECT * FROM settlement_reversals WHERE original_batch_id=?', [batchId]));
+    },
+
+    createSettlementReversal(input, now = new Date()) {
+      const id = randomUUID();
+      const ts = nowIso(now);
+      const deltaFen = assertSafeInt(input.deltaFen, '冲正金额');
+      if (!SETTLEMENT_REVERSAL_REASONS.includes(input.reasonCode)) throw new RangeError('无效冲正原因码');
+      db.run(
+        `INSERT INTO settlement_reversals
+          (id,organization_id,store_id,original_batch_id,delta_fen,business_date,actor_user_id,reason_code,is_simulated,created_at)
+          VALUES (?,?,?,?,?,?,?,?,1,?)`,
+        [id,input.organizationId,input.storeId,input.originalBatchId,deltaFen,input.businessDate,input.actorUserId,input.reasonCode,ts]
+      );
+      return mapSettlementReversal(db.get('SELECT * FROM settlement_reversals WHERE id=?',[id]));
     },
 
     /**

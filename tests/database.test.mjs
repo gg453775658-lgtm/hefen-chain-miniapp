@@ -90,6 +90,7 @@ const EXPECTED_CORE_TABLES = [
   'sessions',
   'settlement_batches',
   'settlement_items',
+  'settlement_reversals',
   'shipments',
   'store_products',
   'stores',
@@ -220,7 +221,7 @@ test('XW-501 连接与 PRAGMA：文件库启用 WAL/foreign_keys/FULL/有界 bus
   }
 });
 
-test('XW-501 迁移框架：001~008 全量建表、重复运行幂等、STRICT 类型校验、篡改校验值与坏 SQL 拒绝启动', () => {
+test('XW-501 迁移框架：001~010 全量建表、重复运行幂等、STRICT 类型校验、篡改校验值与坏 SQL 拒绝启动', () => {
   const dir = makeTempDir();
   const dbPath = join(dir, 'migrate.sqlite');
   const migCopyDir = join(dir, 'migrations');
@@ -232,24 +233,24 @@ test('XW-501 迁移框架：001~008 全量建表、重复运行幂等、STRICT �
 
     // 首次迁移
     const first = runMigrations(db, { migrationsDir: migCopyDir });
-    assert.equal(first.currentVersion, 9);
-    assert.equal(first.applied.length, 9);
+    assert.equal(first.currentVersion, 10);
+    assert.equal(first.applied.length, 10);
     assert.equal(first.skipped.length, 0);
-    assert.equal(first.totalApplied, 9);
+    assert.equal(first.totalApplied, 10);
 
-    // 全部 41 张业务表 + schema_migrations 共 42 张表齐全
+    // 全部 42 张业务表 + schema_migrations 共 43 张表齐全
     const tables = listDatabaseTables(db);
     assert.deepEqual(tables, EXPECTED_CORE_TABLES);
 
     // 重复执行完全幂等
     const second = runMigrations(db, { migrationsDir: migCopyDir });
-    assert.equal(second.currentVersion, 9);
+    assert.equal(second.currentVersion, 10);
     assert.equal(second.applied.length, 0);
-    assert.equal(second.skipped.length, 9);
+    assert.equal(second.skipped.length, 10);
 
     const status = getMigrationStatus(db, { migrationsDir: migCopyDir });
-    assert.equal(status.currentVersion, 9);
-    assert.equal(status.appliedCount, 9);
+    assert.equal(status.currentVersion, 10);
+    assert.equal(status.appliedCount, 10);
     assert.equal(status.pendingCount, 0);
 
     // STRICT 强类型生效：整数金额字段写入非整数小数或文本必须被拒绝
@@ -293,7 +294,7 @@ test('XW-501 迁移框架：001~008 全量建表、重复运行幂等、STRICT �
     // 恢复原内容后通过
     writeFileSync(mig001Path, orig001, 'utf8');
     const recovered = runMigrations(db, { migrationsDir: migCopyDir });
-    assert.equal(recovered.currentVersion, 9);
+    assert.equal(recovered.currentVersion, 10);
 
     // 缺失已执行迁移文件也必须拒绝启动
     unlinkSync(mig001Path);
@@ -307,10 +308,10 @@ test('XW-501 迁移框架：001~008 全量建表、重复运行幂等、STRICT �
     );
     writeFileSync(mig001Path, orig001, 'utf8');
 
-    // 新增损坏的 010 迁移：失败停启动、回滚 010 自身（不留半建表）、不回退已成功的 001~009
-    const mig010Path = join(migCopyDir, '010_broken_demo.sql');
+    // 新增损坏的 011 迁移：失败停启动、回滚 011 自身（不留半建表）、不回退已成功的 001~010
+    const mig011Path = join(migCopyDir, '011_broken_demo.sql');
     writeFileSync(
-      mig010Path,
+      mig011Path,
       'CREATE TABLE temp_should_rollback (id TEXT PRIMARY KEY) STRICT;\nTHIS IS INVALID SQL;\n',
       'utf8'
     );
@@ -324,7 +325,7 @@ test('XW-501 迁移框架：001~008 全量建表、重复运行幂等、STRICT �
       }
     );
     assert.equal(listDatabaseTables(db).includes('temp_should_rollback'), false);
-    assert.equal(getMigrationStatus(db, { migrationsDir: migCopyDir }).currentVersion, 9);
+    assert.equal(getMigrationStatus(db, { migrationsDir: migCopyDir }).currentVersion, 10);
   } finally {
     if (db) db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -1055,8 +1056,8 @@ test('XW-501 scripts/db-init.mjs CLI：初始化指定路径、输出 schema 版
     });
     const parsed1 = JSON.parse(out1);
     assert.equal(parsed1.path, dbPath);
-    assert.equal(parsed1.schemaVersion, 9);
-    assert.equal(parsed1.appliedCount, 9);
+    assert.equal(parsed1.schemaVersion, 10);
+    assert.equal(parsed1.appliedCount, 10);
     assert.equal(parsed1.skippedCount, 0);
     assert.equal(parsed1.tableCount, EXPECTED_CORE_TABLES.length);
     assert.deepEqual(parsed1.tables, EXPECTED_CORE_TABLES);
@@ -1068,8 +1069,8 @@ test('XW-501 scripts/db-init.mjs CLI：初始化指定路径、输出 schema 版
     const out2 = execFileSync(process.execPath, [scriptPath, '--db', dbPath], {
       encoding: 'utf8',
     });
-    assert.match(out2, /Schema 版本: v9（本次执行 0 个，已跳过 9 个，累计 9 个）/);
-    assert.match(out2, /数据表数量: 42/);
+    assert.match(out2, /Schema 版本: v10（本次执行 0 个，已跳过 10 个，累计 10 个）/);
+    assert.match(out2, /数据表数量: 43/);
     assert.match(out2, /schema_migrations/);
     assert.match(out2, /idempotency_keys/);
   } finally {
@@ -2125,7 +2126,7 @@ test('PR16 P1-05 迁移完整性：缺号/空目录拒绝、含 COMMIT+错误 SQ
     const txSqlDir = join(dir, 'tx-sql-migrations');
     cpSync(DEFAULT_MIGRATIONS_DIR, txSqlDir, { recursive: true });
     writeFileSync(
-      join(txSqlDir, '010_sneaky_commit.sql'),
+      join(txSqlDir, '011_sneaky_commit.sql'),
       'CREATE TABLE sneaky_half_table (id TEXT PRIMARY KEY) STRICT;\nCOMMIT;\nCREATE TABLE sneaky_after_commit (id TEXT PRIMARY KEY) STRICT;\nTHIS IS INVALID SQL;\n',
       'utf8'
     );
@@ -2227,16 +2228,16 @@ try {
 
     const results = await Promise.all([runWorker(), runWorker(), runWorker(), runWorker()]);
     const allAppliedVersions = results.flatMap(r => r.appliedVersions).sort((a, b) => a - b);
-    assert.deepEqual(allAppliedVersions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(allAppliedVersions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     for (const r of results) {
-      assert.equal(r.currentVersion, 9);
-      assert.equal(r.totalApplied, 9);
+      assert.equal(r.currentVersion, 10);
+      assert.equal(r.totalApplied, 10);
     }
 
     const verifyDb = openDatabase({ path: concurrentDbPath });
     try {
       assert.deepEqual(listDatabaseTables(verifyDb), EXPECTED_CORE_TABLES);
-      assert.equal(verifyDb.get('SELECT COUNT(*) AS cnt FROM schema_migrations').cnt, 9);
+      assert.equal(verifyDb.get('SELECT COUNT(*) AS cnt FROM schema_migrations').cnt, 10);
     } finally {
       verifyDb.close();
     }
@@ -3786,14 +3787,14 @@ try {
 
     const procResults = await Promise.all(Array.from({ length: 6 }, () => runChild()));
     const procApplied = procResults.flatMap(r => r.appliedVersions).sort((a, b) => a - b);
-    assert.deepEqual(procApplied, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(procApplied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     for (const r of procResults) {
       assert.equal(r.journalMode, 'wal');
       assert.equal(r.foreignKeys, true);
       assert.equal(r.recursiveTriggers, true);
       assert.equal(r.synchronous, 'FULL');
-      assert.equal(r.currentVersion, 9);
-      assert.equal(r.totalApplied, 9);
+      assert.equal(r.currentVersion, 10);
+      assert.equal(r.totalApplied, 10);
     }
 
     if (process.platform !== 'win32') {
@@ -3804,7 +3805,7 @@ try {
     const verifyProcDb = openDatabase({ path: multiProcDbPath });
     try {
       assert.deepEqual(listDatabaseTables(verifyProcDb), EXPECTED_CORE_TABLES);
-      assert.equal(verifyProcDb.get('SELECT COUNT(*) AS cnt FROM schema_migrations').cnt, 9);
+      assert.equal(verifyProcDb.get('SELECT COUNT(*) AS cnt FROM schema_migrations').cnt, 10);
     } finally {
       verifyProcDb.close();
     }
@@ -3854,17 +3855,17 @@ try {
 
     const threadResults = await Promise.all(Array.from({ length: 6 }, () => runThread()));
     const threadApplied = threadResults.flatMap(r => r.appliedVersions).sort((a, b) => a - b);
-    assert.deepEqual(threadApplied, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.deepEqual(threadApplied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     for (const r of threadResults) {
       assert.equal(r.journalMode, 'wal');
-      assert.equal(r.currentVersion, 9);
-      assert.equal(r.totalApplied, 9);
+      assert.equal(r.currentVersion, 10);
+      assert.equal(r.totalApplied, 10);
     }
 
     const verifyThreadDb = openDatabase({ path: multiThreadDbPath });
     try {
       assert.deepEqual(listDatabaseTables(verifyThreadDb), EXPECTED_CORE_TABLES);
-      assert.equal(verifyThreadDb.get('SELECT COUNT(*) AS cnt FROM schema_migrations').cnt, 9);
+      assert.equal(verifyThreadDb.get('SELECT COUNT(*) AS cnt FROM schema_migrations').cnt, 10);
     } finally {
       verifyThreadDb.close();
     }
@@ -4071,15 +4072,15 @@ process.once('message', () => {
       for (const w of workers) w.child.send({ type: 'go' });
       const results = await Promise.all(workers.map(w => w.done));
       const allApplied = results.flatMap(r => r.appliedVersions).sort((a, b) => a - b);
-      assert.deepEqual(allApplied, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      assert.deepEqual(allApplied, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
       for (const r of results) {
         assert.equal(r.journalMode, 'wal');
         assert.equal(r.foreignKeys, true);
         assert.equal(r.recursiveTriggers, true);
         assert.equal(r.synchronous, 'FULL');
         assert.equal(r.busyTimeoutMs, 5000);
-        assert.equal(r.currentVersion, 9);
-        assert.equal(r.totalApplied, 9);
+        assert.equal(r.currentVersion, 10);
+        assert.equal(r.totalApplied, 10);
       }
     }
 

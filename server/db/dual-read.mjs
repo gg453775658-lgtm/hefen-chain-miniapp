@@ -571,6 +571,8 @@ export function summarizeDomainState(state, { catalog = defaultCatalog, now = ne
   const orders = state.orders || [];
   const ledger = state.ledger || [];
   const batches = state.batches || [];
+  const reversals = state.reversals === undefined ? [] : state.reversals;
+  if (!Array.isArray(reversals)) throw new TypeError('冲正子账投影应为数组');
   const procurement = state.procurement || [];
 
   const ordersByStatus = {};
@@ -607,6 +609,15 @@ export function summarizeDomainState(state, { catalog = defaultCatalog, now = ne
     count: batches.length,
     totalNetFen: safeSum(batches.map(b => b.netFen), '结算批次净额汇总'),
     allocatedEntryCount: safeSum(batches.map(b => (Array.isArray(b.entries) ? b.entries.length : 0)), '已归集流水数'),
+  };
+
+  const reversalSummary = {
+    count: reversals.length,
+    signedFen: safeSum(reversals.map(r=>r.deltaFen),'冲正子账净额汇总'),
+    byStore: Object.fromEntries(stores.map(s=> {
+      const rows=reversals.filter(r=>r.storeId===s.id);
+      return [s.id,{count:rows.length,signedFen:safeSum(rows.map(r=>r.deltaFen),'门店冲正子账净额')}];
+    })),
   };
 
   const payables = supplyPayables(state, null, now, catalog);
@@ -677,6 +688,7 @@ export function summarizeDomainState(state, { catalog = defaultCatalog, now = ne
     orders: orderSummary,
     ledger: ledgerSummary,
     batches: batchSummary,
+    reversals: reversalSummary,
     procurement: procurementSummary,
     inventory: inventorySummary,
     wallets: walletSummary,
@@ -707,6 +719,8 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
   const orders = cloned.orders || [];
   const ledger = cloned.ledger || [];
   const batches = cloned.batches || [];
+  const reversals=cloned.reversals===undefined?[]:cloned.reversals;
+  if(!Array.isArray(reversals)) throw new TypeError('冲正子账投影应为数组');
 
   const orderById = new Map(orders.map(o => [o.id, o]));
   const batchById = new Map(batches.map(b => [b.id, b]));
@@ -986,6 +1000,11 @@ export function extractDomainDetails(state, { catalog = defaultCatalog, now = ne
     orders: orderDetails,
     ledger: ledgerDetails,
     batches: batchDetails,
+    reversals: reversals.map(r=>({
+      id:r.id, originalBatchId:r.originalBatchId, organizationId:r.organizationId, storeId:r.storeId,
+      deltaFen:r.deltaFen, businessDate:r.businessDate, actorUserId:r.actorUserId, reasonCode:r.reasonCode,
+      isSimulated:r.isSimulated, createdAt:r.createdAt,
+    })).sort((a,b)=>cmpStr(a.id,b.id)),
     procurement: procurementDetails,
     wallets: walletDetails,
     inventoryBatches: inventoryBatchDetails,
