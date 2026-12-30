@@ -19,6 +19,7 @@ import {
   safeMul,
   safeSum,
   hqView as computeHqView,
+  decorateSettlementBatch,
 } from '../model.mjs';
 import {
   consumeOrderUsage,
@@ -41,7 +42,7 @@ import { DEFAULT_BUSY_TIMEOUT_MS, retryOnSqliteBusy } from './connection.mjs';
 import { isInTransaction, withTransaction } from './transaction.mjs';
 import { runMigrations } from './migrate.mjs';
 import { createOrdersRepository } from './repositories/orders.mjs';
-import { createLedgerRepository } from './repositories/ledger.mjs';
+import { createLedgerRepository, listSettlementReversals, SETTLEMENT_REVERSAL_REASONS } from './repositories/ledger.mjs';
 import { createIdempotencyRepository } from './repositories/idempotency.mjs';
 import { createCatalogRepository, DEFAULT_ORG_ID } from './repositories/catalog.mjs';
 import {
@@ -227,9 +228,22 @@ function toApiOrder(dbOrder) {
   return out;
 }
 
-function toApiPurchaseOrder(po, now, catalog) {
+function toApiPurchaseOrder(po, now, catalog, { historicalStore = false } = {}) {
   if (!po) return null;
   const snap = po.snapshot || {};
+  // Retired stores need a read-only historical rendering path: prefer persisted
+  // facts, not a route inferred from the current store registration or clock.
+  const originalShipment = historicalStore
+    ? (po.shipments || []).find(sh => sh.stage === 'initial' && sh.purchase_order_id === po.id && sh.store_id === po.storeId)
+    : null;
+  const historicalText = value => typeof value === 'string' && value.trim() ? value : null;
+  const historicalTime = value => historicalText(value) && Number.isFinite(Date.parse(value)) ? value : null;
+  const historicalRoute = historicalStore ? parseJsonSafe(originalShipment?.route_snapshot_json, []) : [];
+  const recordedPoRoute = historicalStore && Array.isArray(snap.nodes) && snap.nodes.length > 0;
+  const recordedShipmentRoute = historicalStore && Array.isArray(historicalRoute) && historicalRoute.length > 0;
+  const routeSource = recordedPoRoute ? 'purchase_snapshot' : recordedShipmentRoute ? 'shipment_snapshot' : 'unknown';
+  const historyPlannedStart = historicalStore ? historicalTime(snap.plannedStart) || historicalTime(originalShipment?.planned_start_at) : null;
+  const historyPlannedEnd = historicalStore ? historicalTime(snap.plannedEnd) || historicalTime(originalShipment?.planned_end_at) : null;
   const initialReceipt = (po.receipts || []).find(r => r.stage === 'initial') || null;
   const reshipReceiptRec = (po.receipts || []).find(r => r.stage === 'reship') || null;
   const receiptRows = initialReceipt
@@ -320,12 +334,13 @@ function toApiPurchaseOrder(po, now, catalog) {
     createdAt: po.createdAt,
     businessDate: po.businessDate,
     deliveryDate: po.deliveryDate,
-    plannedStart: snap.plannedStart || `${po.deliveryDate}T09:00:00+08:00`,
-    plannedEnd: snap.plannedEnd || `${po.deliveryDate}T12:00:00+08:00`,
-    cutoff: snap.cutoff || '16:00',
-    timezone: snap.timezone || 'Asia/Shanghai',
-    nodes: snap.nodes || supplyQuote(po.storeId, now, catalog).nodes,
-    deliveryAddress: snap.deliveryAddress || storeById(po.storeId, catalog).address,
+    plannedStart: historicalStore ? historyPlannedStart : snap.plannedStart || `${po.deliveryDate}T09:00:00+08:00`,
+    plannedEnd: historicalStore ? historyPlannedEnd : snap.plannedEnd || `${po.deliveryDate}T12:00:00+08:00`,
+    cutoff: historicalStore ? historicalText(snap.cutoff) : snap.cutoff || '16:00',
+    timezone: historicalStore ? historicalText(snap.timezone) : snap.timezone || 'Asia/Shanghai',
+    nodes: historicalStore ? (recordedPoRoute ? snap.nodes : recordedShipmentRoute ? historicalRoute : []) : snap.nodes || supplyQuote(po.storeId, now, catalog).nodes,
+    deliveryAddress: historicalStore ? historicalText(snap.deliveryAddress) : snap.deliveryAddress || storeById(po.storeId, catalog).address,
+    ...(historicalStore ? { routeSource, deliveryAddressSource: historicalText(snap.deliveryAddress) ? 'purchase_snapshot' : 'unknown' } : {}),
     deliveryStatus: po.deliveryStatus,
     paymentStatus: po.paymentStatus,
     paymentMethod: snap.paymentMethod ?? null,
@@ -362,7 +377,10 @@ function toApiPurchaseOrder(po, now, catalog) {
   const actual = Date.parse(out.deliveredAt);
   const isFinal = Number.isFinite(actual);
   const reference = isFinal ? actual : now.getTime();
-  const slaStatus = out.deliveryStatus === 'cancelled'
+  const slaStatus = historicalStore && (!Number.isFinite(deadline) ||
+      (!isFinal && ['delivered','received','received_with_issue','reship_pending'].includes(out.deliveryStatus)))
+    ? 'unknown'
+    : out.deliveryStatus === 'cancelled'
     ? 'cancelled'
     : out.approvalStatus === 'rejected'
       ? 'rejected'
@@ -376,7 +394,7 @@ function toApiPurchaseOrder(po, now, catalog) {
   const transitMinutes = isFinal && out.dispatchedAt
     ? Math.max(0, Math.round((actual - Date.parse(out.dispatchedAt)) / 60000))
     : null;
-  const lateMinutes = ['late', 'overdue'].includes(slaStatus)
+  const lateMinutes = slaStatus === 'unknown' ? null : ['late', 'overdue'].includes(slaStatus)
     ? Math.max(1, Math.ceil((reference - deadline) / 60000))
     : 0;
   out.sla = { status: slaStatus, transitMinutes, lateMinutes };
@@ -397,7 +415,7 @@ function publicLogistics(order) {
 
 export function exportSqliteStateProjection(
   db,
-  { catalog = defaultCatalog, now = new Date(), orgId = DEFAULT_ORG_ID } = {}
+  { catalog = defaultCatalog, now = new Date(), orgId = DEFAULT_ORG_ID, organizationOnly = false } = {}
 ) {
   const clock = now instanceof Date ? now : new Date(now);
   const catRepo = createCatalogRepository(db);
@@ -422,7 +440,13 @@ export function exportSqliteStateProjection(
   }
 
   // Orders
-  const orderRows = db.all('SELECT id FROM orders ORDER BY created_at ASC, rowid ASC');
+  // Only the authorized HQ projection opts into an organization filter.
+  // Storage reconciliation/backup callers retain the full storage projection by default.
+  const scopeParams = organizationOnly ? [orgId] : [];
+  const orderRows = db.all(
+    `SELECT id FROM orders ${organizationOnly ? 'WHERE organization_id = ?' : ''} ORDER BY created_at ASC, rowid ASC`,
+    scopeParams
+  );
   const orders = orderRows.map(r => toApiOrder(ordersRepo.getOrderById(r.id)));
 
   // Retail ledger + allocated batch ids
@@ -431,7 +455,9 @@ export function exportSqliteStateProjection(
        FROM ledger_entries le
        LEFT JOIN settlement_items si ON si.ledger_entry_id = le.id
       WHERE le.account_type IN ('retail_revenue', 'retail_refund')
-      ORDER BY le.created_at ASC, le.rowid ASC`
+        ${organizationOnly ? 'AND le.organization_id = ?' : ''}
+      ORDER BY le.created_at ASC, le.rowid ASC`,
+    scopeParams
   );
   const ledger = retailLedgerRows.map(r => {
     const snap = parseJsonSafe(r.snapshot_json, {});
@@ -453,7 +479,9 @@ export function exportSqliteStateProjection(
   const batchRows = db.all(
     `SELECT * FROM settlement_batches
       WHERE status IN ('pending_payout', 'transferred', 'settled', 'carry_forward')
-      ORDER BY settlement_date ASC, created_at ASC, rowid ASC`
+        ${organizationOnly ? 'AND organization_id = ?' : ''}
+      ORDER BY settlement_date ASC, created_at ASC, rowid ASC`,
+    scopeParams
   );
   const batches = batchRows.map(b => {
     const items = db.all(
@@ -476,7 +504,25 @@ export function exportSqliteStateProjection(
   });
 
   // Procurement
-  const procurement = procRepo.listAll().map(po => toApiPurchaseOrder(po, clock, catalog));
+  const purchaseOrders = organizationOnly
+    ? db.all('SELECT id FROM purchase_orders WHERE organization_id = ? ORDER BY created_at ASC, rowid ASC', [orgId])
+      .map(row => procRepo.getById(row.id))
+    : procRepo.listAll();
+  // For the authorized HQ view only, check removed stores against actual DB
+  // ownership. Use persisted procurement/shipment snapshots and mark unknown
+  // evidence; a retired store cannot be a new card or a fabricated route.
+  const currentStoreIds = new Set(catalog.stores.map(store => store.id));
+  const historicalStoreIds = organizationOnly
+    ? new Set(db.all('SELECT id FROM stores WHERE organization_id = ?', [orgId])
+      .filter(row => !currentStoreIds.has(row.id)).map(row => row.id))
+    : new Set();
+  const procurement = purchaseOrders.map(po => {
+    const historicalStore = historicalStoreIds.has(po.storeId);
+    if (organizationOnly && !currentStoreIds.has(po.storeId) && !historicalStore) {
+      throw new Error('历史采购门店归属不一致');
+    }
+    return toApiPurchaseOrder(po, clock, catalog, { historicalStore });
+  });
 
   // Supply wallets & payment events
   const wallets = {};
@@ -638,6 +684,7 @@ export function exportSqliteStateProjection(
     orders,
     ledger,
     batches,
+    reversals: listSettlementReversals(db, organizationOnly ? { organizationId: orgId } : {}),
     procurement,
     storeOps,
     pickupCounters,
@@ -1096,8 +1143,12 @@ export function createSqliteStoreService({
     },
 
     getHqView(date, clock = now()) {
-      const proj = exportLegacyStateProjection(clock);
-      return computeHqView(proj, date || bizDate(clock), catalog);
+      // Catalog controls active dashboard cards only. All authoritative org facts,
+      // including the history of a store removed from the catalog, remain visible.
+      const ownedStoreIds = new Set(db.all('SELECT id FROM stores WHERE organization_id = ?', [orgId]).map(r => r.id));
+      const scopedCatalog = { ...catalog, stores: catalog.stores.filter(store => ownedStoreIds.has(store.id)) };
+      const proj = exportSqliteStateProjection(db, { catalog: scopedCatalog, now: clock, orgId, organizationOnly: true });
+      return computeHqView(proj, date || bizDate(clock), scopedCatalog);
     },
 
     getReportsView(options = {}, clock = now()) {
@@ -2945,6 +2996,74 @@ export function createSqliteStoreService({
 
     // ================= SETTLEMENT & BANNER =================
 
+    reverseSettlement(who, batchId, body = {}, { idempotencyKey = null, resolveCurrentAuthority = null } = {}) {
+      authorize(who, 'hq:settle', { organizationId: orgId, message: '无权执行模拟结算冲正' });
+      requireThat(who?.authenticated && typeof who.userId === 'string' && who.userId, '请以真实财务身份登录', 401, 'AUTH_REQUIRED');
+      requireThat(typeof batchId === 'string' && batchId.length > 0 && batchId.length <= 200, '原结算批次标识无效', 400);
+      requireThat(body && typeof body === 'object' && !Array.isArray(body) &&
+        Object.keys(body).length === 1 && Object.hasOwn(body, 'reasonCode') &&
+        SETTLEMENT_REVERSAL_REASONS.includes(body.reasonCode), '仅接受有效的冲正原因码', 400, 'SETTLEMENT_REVERSAL_REASON_INVALID');
+      const explicitKey = normalizeOptionalKey(idempotencyKey);
+      requireThat(explicitKey && explicitKey.length <= 160, '模拟冲正必须提供有效的 Idempotency-Key 请求头', 400, 'IDEMPOTENCY_KEY_REQUIRED');
+      requireThat(typeof resolveCurrentAuthority === 'function', '缺少当前会话校验', 401, 'AUTH_REQUIRED');
+
+      return runServiceTx(tx => {
+        const commitClock = now();
+        // The route constructs this trusted callback from the original HTTP request.
+        // The same transaction verifies the session/roles immediately before any write.
+        const current = resolveCurrentAuthority(tx, commitClock);
+        const live = current?.actor;
+        requireThat(current?.session && live?.authenticated && live.userId === who.userId,
+          '登录会话失效，请重新登录', 401, 'SESSION_REVOKED');
+        authorize(live, 'hq:settle', { organizationId: orgId, message: '当前账号已失去财务结算权限' });
+        requireThat(current.demoMode === true, '模拟冲正仅在显式演示模式中启用', 503, 'SETTLEMENT_REVERSAL_DEMO_REQUIRED');
+
+        const batchRow = tx.get('SELECT * FROM settlement_batches WHERE id=? AND organization_id=?', [batchId,orgId]);
+        requireThat(batchRow, '原结算批次不存在', 404, 'SETTLEMENT_BATCH_NOT_FOUND');
+        const decision = authorize(live, 'hq:settle', { organizationId: orgId, storeId: batchRow.store_id,
+          message: '无权冲正所选门店的结算批次' });
+        requireThat(decision.scopeLevel === SCOPE_LEVELS.ORGANIZATION && decision.matchedRole === 'hq_finance',
+          '仅总部财务角色可冲正模拟批次', 403, 'PERMISSION_DENIED');
+        const actualUser = tx.get("SELECT id FROM users WHERE id=? AND organization_id=? AND status='active' AND user_type='staff'", [live.userId, orgId]);
+        requireThat(actualUser, '财务账号无效', 403, 'PERMISSION_DENIED');
+        const businessDate = bizDate(commitClock);
+        requireThat(batchRow.is_simulated === 1 && ['pending_payout','transferred','settled','carry_forward'].includes(batchRow.status)
+          && batchRow.settlement_date <= businessDate, '仅可冲正已归集的正式模拟结算批次', 409, 'SETTLEMENT_REVERSAL_SOURCE_INVALID');
+        const items = tx.all(`SELECT si.amount_fen, le.is_simulated AS simulated, le.amount_fen AS ledger_amount
+          FROM settlement_items si JOIN ledger_entries le ON le.id=si.ledger_entry_id
+          WHERE si.settlement_batch_id=? AND si.organization_id=? AND si.store_id=?`,
+          [batchRow.id,orgId,batchRow.store_id]);
+        requireThat(items.length > 0 && items.every(i=>i.simulated===1&&i.amount_fen===i.ledger_amount)
+          && safeSum(items.map(i=>i.amount_fen),'原批明细净额') === batchRow.net_fen,
+          '原批结算明细未满足模拟守恒条件', 409, 'SETTLEMENT_REVERSAL_SOURCE_INVALID');
+        const deltaFen = safeSub(0,batchRow.net_fen,'模拟冲正金额');
+        const idemRepo=createIdempotencyRepository(tx);
+        const executed=idemRepo.executeInTransaction({
+          scope:'hq.settlement.reverse', businessType:'settlement', idempotencyKey:explicitKey,
+          organizationId:orgId, storeId:batchRow.store_id, actorUserId:actualUser.id,
+          payload:{ originalBatchId:batchRow.id, reasonCode:body.reasonCode },
+        }, innerTx => {
+          const ledgerRepo=createLedgerRepository(innerTx);
+          requireThat(!ledgerRepo.getSettlementReversalByBatchId(batchRow.id),
+            '原结算批次已冲正，禁止再次记逆向金额', 409, 'SETTLEMENT_ALREADY_REVERSED');
+          const reversal=ledgerRepo.createSettlementReversal({
+            organizationId:orgId, storeId:batchRow.store_id, originalBatchId:batchRow.id,
+            deltaFen, businessDate, actorUserId:actualUser.id, reasonCode:body.reasonCode,
+          }, commitClock);
+          const auditDetail={originalBatchId:batchRow.id,reversalId:reversal.id,storeId:batchRow.store_id,
+            deltaFen,businessDate,reasonCode:body.reasonCode,simulated:true,outcome:'success'};
+          createAuditRepository(innerTx).appendAuditLog({
+            organizationId:orgId,storeId:batchRow.store_id,actorUserId:actualUser.id,
+            actorLabel:actorLabelFromWho(live,current.session), permissionCode:'hq:settle',
+            action:'hq.settlement.reverse',targetType:'settlement_reversal',targetId:reversal.id,outcome:'success',detail:auditDetail,
+          }, commitClock);
+          createCatalogRepository(innerTx).recordBusinessWrite(orgId,'hq.settlement.reverse',commitClock);
+          return {responseStatus:200,responseBody:{reversal,reviewRequired:true,simulated:true}};
+        },commitClock);
+        return {result:executed.responseBody,replayed:executed.replayed};
+      });
+    },
+
     settleDay(who, body = {}, clock = now(), { session = null, idempotencyKey = null } = {}) {
       authorize(who, 'hq:settle', { message: '无权执行资金结算（需要 hq:settle 财务权限）' });
       const day = bizDate(clock);
@@ -3111,8 +3230,12 @@ export function createSqliteStoreService({
           };
         };
 
+        const decorateResult = out => {
+          const reversals=listSettlementReversals(tx,{organizationId:orgId});
+          return {...out,result:{...out.result,batches:out.result.batches.map(b=>decorateSettlementBatch(b,reversals))}};
+        };
         if (explicitKey) {
-          return idemRepo.executeInTransaction({
+          const recorded = idemRepo.executeInTransaction({
             scope: 'hq.settle',
             businessType: 'settlement',
             idempotencyKey: explicitKey,
@@ -3121,6 +3244,7 @@ export function createSqliteStoreService({
             actorUserId,
             payload: { date: settleDate },
           }, performSettle, clock).responseBody;
+          return decorateResult(recorded);
         }
 
         const out = performSettle(tx).responseBody;
@@ -3139,7 +3263,7 @@ export function createSqliteStoreService({
             idemRepo.executeInTransaction(autoOwner, () => ({ responseStatus: 200, responseBody: out.result }), clock);
           }
         }
-        return out;
+        return decorateResult(out);
       });
     },
 

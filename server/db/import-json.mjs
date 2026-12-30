@@ -329,8 +329,14 @@ export function inspectImportTarget(dbPath, { orgId = DEFAULT_ORG_ID, sourcePath
       procurement: Number(roDb.get('SELECT COUNT(*) AS c FROM purchase_orders')?.c ?? 0),
       retailLedger: Number(roDb.get("SELECT COUNT(*) AS c FROM ledger_entries WHERE account_type IN ('retail_revenue', 'retail_refund')")?.c ?? 0),
       batches: Number(roDb.get('SELECT COUNT(*) AS c FROM settlement_batches')?.c ?? 0),
+      settlementReversals: tables.has('settlement_reversals')
+        ? Number(roDb.get('SELECT COUNT(*) AS c FROM settlement_reversals')?.c ?? 0) : 0,
     };
+    if(schemaVersion>=10&&!tables.has('settlement_reversals')){
+      throw new JsonImportError('目标库声明010迁移但缺失冲正子账，禁止JSON覆盖',{code:'ERR_SETTLEMENT_REVERSAL_SCHEMA_MISSING'});
+    }
     const hasData =
+      counts.settlementReversals > 0 ||
       counts.orders > 0 ||
       counts.procurement > 0 ||
       counts.retailLedger > 0 ||
@@ -1653,6 +1659,12 @@ export function importJsonToSqlite({
       );
     }
     const jsonState = auditReport.parsed;
+    if (jsonState.reversals !== undefined && (!Array.isArray(jsonState.reversals) || jsonState.reversals.length > 0)) {
+      throw new JsonImportError('JSON导入源不能承载SQLite正式模拟冲正子账，请使用受控SQLite备份恢复',{code:'ERR_JSON_IMPORT_REVERSALS_FORBIDDEN'});
+    }
+    if ((targetInfo.counts?.settlementReversals||0)>0) {
+      throw new JsonImportError('目标SQLite已有不可变冲正子账，禁止JSON覆盖（含危险强制导入）；请使用受控SQLite备份恢复',{code:'ERR_JSON_IMPORT_REVERSALS_FORBIDDEN'});
+    }
     const sourceSha256 = auditReport.sourceSha256;
 
     let mode = 'fresh';

@@ -336,10 +336,22 @@ export function updateBanner(state,input){
   const banner={kicker:shortText(input.kicker,24),title:shortText(input.title,32,false),subtitle:shortText(input.subtitle,70),cta:shortText(input.cta,16,false),active:input.active};
   state.banner=banner; return banner;
 }
+export function decorateSettlementBatch(batch,reversals=[]){
+  const reversal=reversals.find(r=>r.originalBatchId===batch.id)||null;
+  return {...batch,reversalStatus:reversal?'reversed':'not_reversed',reversal};
+}
 export function hqView(state,date,catalog=defaultCatalog){
   checkDate(date);
   const orders=state.orders.filter(x=>x.businessDate===date || x.paidBusinessDate===date);
-  const ledger=state.ledger.filter(x=>x.businessDate===date), batches=state.batches.filter(x=>x.date===date);
+  const ledger=state.ledger.filter(x=>x.businessDate===date);
+  const reversalHistory=state.reversals||[];
+  const reversals=reversalHistory.filter(x=>x.businessDate===date);
+  const batches=state.batches.filter(x=>x.date===date).map(b=>decorateSettlementBatch(b,reversalHistory));
+  // 财务事实的归属由服务端投影确定，不由当前运营目录的门店卡片确定。
+  // 历史停营/移出目录门店的正式原批、当日逆向和累计待勾稽仍纳入总部汇总。
+  const originalSettledFen=safeSum(batches.map(b=>b.netFen),'当日原批净额汇总');
+  const totalReversalFen=safeSum(reversals.map(r=>r.deltaFen),'当日冲正净额汇总');
+  const totalReversalReviewFen=safeSum(reversalHistory.filter(r=>r.businessDate<=date).map(r=>r.deltaFen),'累计待人工勾稽冲正净额汇总');
   const salesFen=safeSum(ledger.filter(x=>x.type==='sale').map(x=>x.amountFen),'当日收款汇总');
   const refundsFen=safeSum(ledger.filter(x=>x.type==='refund').map(x=>safeSub(0,x.amountFen,'当日退款金额')),'当日退款汇总');
   const paidOrderCount=orders.filter(x=>x.paidBusinessDate===date).length;
@@ -349,6 +361,8 @@ export function hqView(state,date,catalog=defaultCatalog){
     const storeSalesFen=safeSum(storeLedger.filter(x=>x.type==='sale').map(x=>x.amountFen),'门店收款汇总');
     const storeRefundsFen=safeSum(storeLedger.filter(x=>x.type==='refund').map(x=>safeSub(0,x.amountFen,'门店退款金额')),'门店退款汇总');
     const scope=storeSettlementScope(state,store.id,date);
+    const reversalFen=safeSum(reversals.filter(r=>r.storeId===store.id).map(r=>r.deltaFen),'门店当日冲正净额');
+    const reversalReviewFen=safeSum(reversalHistory.filter(r=>r.storeId===store.id&&r.businessDate<=date).map(r=>r.deltaFen),'门店累计待人工勾稽冲正净额');
     return {
       storeId:store.id,
       paidOrderCount:storeOrders.filter(x=>x.paidBusinessDate===date).length,
@@ -358,7 +372,12 @@ export function hqView(state,date,catalog=defaultCatalog){
       netSalesFen:safeSub(storeSalesFen,storeRefundsFen,'门店有效收银'),
       pendingFen:scope.pendingFen,
       carryFen:scope.carryFen,
+      // 保留旧字段含义；新字段明确区分原批、当天逆向及净额。逆向不进入自动待结算。
       settledFen:scope.settledFen,
+      originalSettledFen:scope.settledFen,
+      reversalFen,
+      effectiveSettledFen:safeAdd(scope.settledFen,reversalFen,'门店当日有效结算金额'),
+      reversalReviewFen,
       eligibleEntryCount:scope.entries.length,
     };
   });
@@ -371,6 +390,7 @@ export function hqView(state,date,catalog=defaultCatalog){
     orders,
     ledger,
     batches,
+    reversals,
     procurement:state.procurement.filter(x=>x.businessDate===date),
     storeSummaries,
     summary:{
@@ -380,7 +400,11 @@ export function hqView(state,date,catalog=defaultCatalog){
       netSalesFen:safeSub(salesFen,refundsFen,'总部有效收银'),
       pendingFen:safeSum(storeSummaries.map(x=>x.pendingFen),'待结算汇总'),
       carryFen:safeSum(storeSummaries.map(x=>x.carryFen),'待抵扣汇总'),
-      settledFen:safeSum(batches.map(b=>b.netFen),'已结算批次汇总'),
+      settledFen:originalSettledFen,
+      originalSettledFen,
+      reversalFen:totalReversalFen,
+      effectiveSettledFen:safeAdd(originalSettledFen,totalReversalFen,'当日有效结算金额汇总'),
+      reversalReviewFen:totalReversalReviewFen,
     },
   };
 }

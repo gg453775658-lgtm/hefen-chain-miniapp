@@ -1227,6 +1227,7 @@ export function reconcileJsonAndSqlite(
       retailLedger: (jsonState.ledger || []).length,
       settlementBatches: (jsonState.batches || []).length,
       settlementItems: (jsonState.batches || []).reduce((acc, b) => acc + (Array.isArray(b.entries) ? b.entries.length : 0), 0),
+      settlementReversals: jsonDetails.reversals.length,
       procurement: (jsonState.procurement || []).length,
       purchaseItems: countItems(jsonState.procurement),
       discrepancies: jsonDetails.procurement.filter(p => Boolean(p.discrepancy)).length,
@@ -1242,6 +1243,7 @@ export function reconcileJsonAndSqlite(
       retailLedger: Number(db.get("SELECT COUNT(*) AS c FROM ledger_entries WHERE account_type IN ('retail_revenue', 'retail_refund')")?.c ?? 0),
       settlementBatches: Number(db.get("SELECT COUNT(*) AS c FROM settlement_batches WHERE status IN ('pending_payout', 'transferred', 'settled', 'carry_forward')")?.c ?? 0),
       settlementItems: Number(db.get('SELECT COUNT(*) AS c FROM settlement_items')?.c ?? 0),
+      settlementReversals: sqliteDetails.reversals.length,
       procurement: Number(db.get('SELECT COUNT(*) AS c FROM purchase_orders')?.c ?? 0),
       purchaseItems: Number(db.get('SELECT COUNT(*) AS c FROM purchase_items')?.c ?? 0),
       discrepancies: Number(db.get('SELECT COUNT(*) AS c FROM purchase_discrepancies')?.c ?? 0),
@@ -1784,7 +1786,30 @@ export function reconcileJsonAndSqlite(
         GROUP BY ledger_entry_id
         HAVING cnt > 1`
     );
-    const settlementDiffs = baseCompare.diffs.filter(d => d.path.startsWith('batches.') || d.path.startsWith('details.batches'));
+    const settlementDiffs = baseCompare.diffs.filter(d => d.path.startsWith('batches.') || d.path.startsWith('details.batches') ||
+      d.path.startsWith('reversals') || d.path.startsWith('details.reversals'));
+    // The projection rejects a missing table in a declared 010+ schema. Verify
+    // every present event against original batch, members, and actor organization.
+    const reversalIssues = db.get("SELECT name FROM sqlite_master WHERE type='table' AND name='settlement_reversals'") ? db.all(`
+      SELECT r.id,r.original_batch_id,r.store_id,r.organization_id,r.delta_fen,r.business_date
+      FROM settlement_reversals r
+      LEFT JOIN settlement_batches b ON b.id=r.original_batch_id
+      LEFT JOIN users u ON u.id=r.actor_user_id
+      WHERE b.id IS NULL OR b.organization_id!=r.organization_id OR b.store_id!=r.store_id
+        OR b.status NOT IN ('pending_payout','transferred','settled','carry_forward')
+        OR b.is_simulated!=1 OR r.is_simulated!=1 OR r.delta_fen!=-b.net_fen
+        OR b.settlement_date>r.business_date OR u.id IS NULL OR u.organization_id!=r.organization_id
+        OR r.reason_code NOT IN ('RECONCILIATION_ERROR','OPERATION_ERROR','DUPLICATE_SIMULATION')
+        OR date(r.created_at,'+8 hours') IS NULL OR date(r.created_at,'+8 hours')!=r.business_date
+        OR (SELECT COUNT(*) FROM settlement_reversals x WHERE x.original_batch_id=r.original_batch_id)!=1
+        OR NOT EXISTS (SELECT 1 FROM settlement_items i WHERE i.settlement_batch_id=b.id)
+        OR (SELECT SUM(i.amount_fen) FROM settlement_items i WHERE i.settlement_batch_id=b.id)!=b.net_fen
+        OR EXISTS (SELECT 1 FROM settlement_items i LEFT JOIN ledger_entries l ON l.id=i.ledger_entry_id
+          WHERE i.settlement_batch_id=b.id AND (l.id IS NULL OR l.is_simulated!=1 OR l.amount_fen!=i.amount_fen
+            OR l.store_id!=b.store_id OR l.organization_id!=b.organization_id))`) : [];
+    for (const issue of reversalIssues) {
+      pushCheckDiff('settlementBatchesAndItems',`settlement_reversals.${issue.id}`,'balanced immutable signed reversal',issue,'冲正子账原批、金额、归属或明细勾稽异常');
+    }
     for (const b of badSettlementBatches) {
       pushCheckDiff('settlementBatchesAndItems', `settlement_batches.${b.id}`, 'balanced', b, '结算批次与明细金额不平或明细为空');
     }
@@ -1893,7 +1918,9 @@ export function reconcileJsonAndSqlite(
         issues: receiptIssues,
       },
       settlementBatchesAndItems: {
-        ok: badSettlementBatches.length === 0 && dupSettledLedger.length === 0 && settlementDiffs.length === 0,
+        ok: badSettlementBatches.length === 0 && dupSettledLedger.length === 0 && settlementDiffs.length === 0 && reversalIssues.length === 0,
+        reversalCount: { json: jsonCollections.settlementReversals, sqlite: sqliteCollections.settlementReversals },
+        reversalIssues,
         batchCount: { json: jsonCollections.settlementBatches, sqlite: sqliteCollections.settlementBatches },
         itemCount: { json: jsonCollections.settlementItems, sqlite: sqliteCollections.settlementItems },
         badBatches: badSettlementBatches,
@@ -1959,7 +1986,7 @@ export function formatReconciliationSummary(report) {
     `  4. 采购余额与流水     [${mark(c.procurementWallet.ok)}] 差异项=${c.procurementWallet.diffCount}`,
     `  5. 五类差异状态       [${mark(c.discrepanciesFiveTypes.ok)}] pending=${c.discrepanciesFiveTypes.sqlite.pending.count}, offset_confirmed=${c.discrepanciesFiveTypes.sqlite.offset_confirmed.count}, reship_pending=${c.discrepanciesFiveTypes.sqlite.reship_pending.count}, reship_received=${c.discrepanciesFiveTypes.sqlite.reship_received.count}, closed_no_offset=${c.discrepanciesFiveTypes.sqlite.closed_no_offset.count}`,
     `  6. 签收不重复         [${mark(c.receiptUniqueness.ok)}] 初次签收=${c.receiptUniqueness.initialReceipts.sqlite}, 补发签收=${c.receiptUniqueness.reshipReceipts.sqlite}, 异常=${c.receiptUniqueness.issues.length}`,
-    `  7. 结算批次与明细     [${mark(c.settlementBatchesAndItems.ok)}] 批次=${c.settlementBatchesAndItems.batchCount.sqlite}, 明细=${c.settlementBatchesAndItems.itemCount.sqlite}, 异常批次=${c.settlementBatchesAndItems.badBatches.length}, 重复归集=${c.settlementBatchesAndItems.duplicateLedgerAllocations.length}`,
+    `  7. 结算批次与明细     [${mark(c.settlementBatchesAndItems.ok)}] 批次=${c.settlementBatchesAndItems.batchCount.sqlite}, 明细=${c.settlementBatchesAndItems.itemCount.sqlite}, 异常批次=${c.settlementBatchesAndItems.badBatches.length}, 重复归集=${c.settlementBatchesAndItems.duplicateLedgerAllocations.length}，冲正=${c.settlementBatchesAndItems.reversalCount.sqlite}，异常冲正=${c.settlementBatchesAndItems.reversalIssues.length}`,
     `  8. 外键与完整性       [${mark(c.foreignKeysAndIntegrity.ok)}] foreign_keys=${c.foreignKeysAndIntegrity.foreignKeysEnabled ? 'ON' : 'OFF'}, fk违规=${c.foreignKeysAndIntegrity.foreignKeyViolations.length}, integrity=${c.foreignKeysAndIntegrity.integrityCheck}, 多态违规=${c.foreignKeysAndIntegrity.polymorphicViolations.length}`,
     `  9. 幂等记录           [${mark(c.idempotencyRecords.ok)}] 总数=${c.idempotencyRecords.totalCount} (order.create=${c.idempotencyRecords.scopeCounts['order.create'] || 0}, purchase.create=${c.idempotencyRecords.scopeCounts['purchase.create'] || 0}), 缺失=${c.idempotencyRecords.missingOrderIdemKeys.length + c.idempotencyRecords.missingPoIdemKeys.length}, 悬挂=${c.idempotencyRecords.danglingInProgressCount}`,
     ` 10. 双读汇总+明细核对  [${mark(c.domainCompare.ok)}] 汇总差异=${c.domainCompare.summaryDiffCount}, 明细差异=${c.domainCompare.detailDiffCount}`,

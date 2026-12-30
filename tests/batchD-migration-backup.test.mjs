@@ -271,7 +271,7 @@ test('批次D 全链路导入与10项勾稽核验：dry-run、正式单事务导
   assert.equal(impRes.ok, true);
   assert.equal(impRes.action, 'imported');
   assert.equal(impRes.imported, true);
-  assert.equal(impRes.sqliteSchemaVersion, 9);
+  assert.equal(impRes.sqliteSchemaVersion, 10);
   assert.equal(impRes.reconciliation.ok, true, impRes.reconciliation.humanSummary);
   assert.equal(impRes.reconciliation.diffCount, 0);
 

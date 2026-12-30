@@ -876,9 +876,10 @@ export function createDemoServer({
     }
   }
 
-  function authorizeRoute(who, session, permission, { storeId = null, message = null, path = '', method = '', clock = now() } = {}) {
+  function authorizeRoute(who, session, permission, { storeId = null, organizationId = null, message = null, path = '', method = '', clock = now() } = {}) {
     return authorize(who, permission, {
       storeId,
+      organizationId,
       message,
       onDenied: decision => {
         const financial = isFinancialPermission(permission);
@@ -1349,7 +1350,7 @@ export function createDemoServer({
         });
       }
       if (pathname === '/api/hq' && method === 'GET') {
-        authorizeRoute(who, session, 'hq:read', { path: pathname, method, clock, message: '仅供已授权总部账号查看' });
+        authorizeRoute(who, session, 'hq:read', { path: pathname, method, clock, organizationId: isSqlite ? sqliteService.orgId : null, message: '仅供本组织已授权总部账号查看' });
         const targetDate = searchParams.get('date') || day;
         if (isSqlite) {
           return json(res, sqliteService.getHqView(targetDate, clock));
@@ -1635,6 +1636,31 @@ export function createDemoServer({
           }, clock, { skipSqlite: true });
           return json(res, out);
         }
+      }
+
+      const reverseSettlementMatch = pathname.match(/^\/api\/hq\/settlements\/([^/]+)\/reverse$/);
+      if (reverseSettlementMatch) {
+        authorizeRoute(who,session,'hq:settle',{path:pathname,method,clock,message:'无权执行总部模拟结算冲正'});
+        requireThat(isSqlite,'模拟结算冲正只支持SQLite，不允许由JSON模式切流',503,'SETTLEMENT_REVERSAL_SQLITE_REQUIRED');
+        requireThat(auth.demoMode,'模拟结算冲正仅在显式演示模式中启用',503,'SETTLEMENT_REVERSAL_DEMO_REQUIRED');
+        let originalBatchId;
+        try { originalBatchId=decodeURIComponent(reverseSettlementMatch[1]); }
+        catch { throw new Fault('原结算批次标识无效',400); }
+        const out=sqliteService.reverseSettlement(who,originalBatchId,body,{
+          idempotencyKey:req.headers['idempotency-key'],
+          resolveCurrentAuthority:(tx,commitClock)=>{
+            const verified=auth.verifyActiveSession(req,commitClock,tx);
+            return {session:verified,actor:auth.actor(req,verified),demoMode:auth.demoMode};
+          },
+        });
+        if(!out.replayed){
+          const r=out.result.reversal;
+          audit.log({session,action:'hq.settlement.reverse',target:`settlement-reversal:${r.id}`,detail:{
+            originalBatchId:r.originalBatchId,storeId:r.storeId,deltaFen:r.deltaFen,businessDate:r.businessDate,
+            reasonCode:r.reasonCode,outcome:'success',simulated:true,
+          }});
+        }
+        return json(res,out.result);
       }
 
       if (isSqlite) {

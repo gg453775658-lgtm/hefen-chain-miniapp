@@ -130,7 +130,7 @@ test('批次C 全链路兼容：SQLite 后端下三端 API（点单/POS/后厨/�
   assert.equal(statusRes.data.pragmas.foreignKeys, true);
   assert.equal(statusRes.data.pragmas.recursiveTriggers, true);
   assert.equal(statusRes.data.pragmas.synchronous, 'FULL');
-  assert.equal(statusRes.data.migrationVersion, 9);
+  assert.equal(statusRes.data.migrationVersion, 10);
   assert.equal(statusRes.data.rollbackGate.locked, false);
   // 非总部不可查存储诊断接口
   assert.equal((await call('/api/hq/storage/status', undefined, lx)).status, 403);
