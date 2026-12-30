@@ -36,7 +36,7 @@ import {
   supplyView as computeSupplyView,
 } from '../supply.mjs';
 import { buildReportsView, exportReportCsv } from '../reports.mjs';
-import { formatActor } from '../audit.mjs';
+import { formatActor, trustedSystemAuditReference } from '../audit.mjs';
 import { SCOPE_LEVELS, authorize, hasPermission, isSelfApproval } from '../rbac.mjs';
 import { DEFAULT_BUSY_TIMEOUT_MS, retryOnSqliteBusy } from './connection.mjs';
 import { isInTransaction, withTransaction } from './transaction.mjs';
@@ -1692,6 +1692,7 @@ export function createSqliteStoreService({
             action: 'order.refund',
             targetType: 'order',
             targetId: updatedApi.id,
+            resourceReference: trustedSystemAuditReference('order', updatedApi.id),
             outcome: 'success',
             detail: auditDetail,
           }, clock);
@@ -1737,6 +1738,7 @@ export function createSqliteStoreService({
             action: 'order.refund',
             targetType: 'order',
             targetId: curApi.id,
+            resourceReference: trustedSystemAuditReference('order', curApi.id),
             outcome: 'success',
             detail: auditDetail,
           }, clock);
@@ -2015,6 +2017,7 @@ export function createSqliteStoreService({
               action: 'supply.approval.self_blocked',
               targetType: 'purchase_order',
               targetId: prePo.id,
+              resourceReference: trustedSystemAuditReference('purchase_order', prePo.id),
               outcome: 'denied',
               detail: {
                 orderId: prePo.id,
@@ -2081,6 +2084,7 @@ export function createSqliteStoreService({
               action: 'supply.approval.approve',
               targetType: 'purchase_order',
               targetId: cur.id,
+              resourceReference: trustedSystemAuditReference('purchase_order', cur.id),
               outcome: 'success',
               detail: {
                 orderId: apiPo.id,
@@ -2126,6 +2130,7 @@ export function createSqliteStoreService({
             action: 'supply.approval.reject',
             targetType: 'purchase_order',
             targetId: cur.id,
+            resourceReference: trustedSystemAuditReference('purchase_order', cur.id),
             outcome: 'success',
             detail: {
               orderId: apiPo.id,
@@ -3055,7 +3060,9 @@ export function createSqliteStoreService({
           createAuditRepository(innerTx).appendAuditLog({
             organizationId:orgId,storeId:batchRow.store_id,actorUserId:actualUser.id,
             actorLabel:actorLabelFromWho(live,current.session), permissionCode:'hq:settle',
-            action:'hq.settlement.reverse',targetType:'settlement_reversal',targetId:reversal.id,outcome:'success',detail:auditDetail,
+            action:'hq.settlement.reverse',targetType:'settlement_reversal',targetId:reversal.id,
+            resourceReference:trustedSystemAuditReference('settlement_reversal',reversal.id,{originalBatchId:batchRow.id}),
+            outcome:'success',detail:auditDetail,
           }, commitClock);
           createCatalogRepository(innerTx).recordBusinessWrite(orgId,'hq.settlement.reverse',commitClock);
           return {responseStatus:200,responseBody:{reversal,reviewRequired:true,simulated:true}};
@@ -3217,6 +3224,7 @@ export function createSqliteStoreService({
             action: 'hq.settle',
             targetType: 'settlement',
             targetId: settleDate,
+            resourceReference: trustedSystemAuditReference('settlement', settleDate, { batchIds: resultBatches.map(b => b.id) }),
             outcome: 'success',
             detail: auditDetail,
           }, clock);

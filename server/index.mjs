@@ -39,7 +39,7 @@ import {
   roleHasFinancialPermission,
 } from './rbac.mjs';
 import { createWechatAuth } from './wechat-auth.mjs';
-import { createAuditLogger, maskIdentifier } from './audit.mjs';
+import { createAuditLogger, maskIdentifier, trustedSystemAuditReference } from './audit.mjs';
 import {
   openDatabase,
   resolveDatabasePath,
@@ -1655,7 +1655,8 @@ export function createDemoServer({
         });
         if(!out.replayed){
           const r=out.result.reversal;
-          audit.log({session,action:'hq.settlement.reverse',target:`settlement-reversal:${r.id}`,detail:{
+          audit.log({session,action:'hq.settlement.reverse',target:`settlement-reversal:${r.id}`,
+            resourceReference:trustedSystemAuditReference('settlement_reversal',r.id,{originalBatchId:r.originalBatchId}),detail:{
             originalBatchId:r.originalBatchId,storeId:r.storeId,deltaFen:r.deltaFen,businessDate:r.businessDate,
             reasonCode:r.reasonCode,outcome:'success',simulated:true,
           }});
@@ -1720,6 +1721,7 @@ export function createDemoServer({
                   session,
                   action: 'supply.approval.self_blocked',
                   target: `supply_order:${err.orderId || orderId}`,
+                  resourceReference: trustedSystemAuditReference('purchase_order', err.orderId),
                   detail: {
                     orderId: err.orderId || orderId,
                     orderNumber: err.orderNumber || null,
@@ -1738,6 +1740,7 @@ export function createDemoServer({
               session,
               action: body.action === 'approve' ? 'supply.approval.approve' : 'supply.approval.reject',
               target: `supply_order:${result.id}`,
+              resourceReference: trustedSystemAuditReference('purchase_order', result.id),
               detail: {
                 orderId: result.id,
                 orderNumber: result.number,
@@ -1784,6 +1787,7 @@ export function createDemoServer({
             session,
             action: 'hq.settle',
             target: `settlement:${body.date ?? day}`,
+            resourceReference: trustedSystemAuditReference('settlement', out.auditDetail.date, { batchIds: result.batches.map(b => b.id) }),
             detail: out.auditDetail,
           };
         } else if (pathname === '/api/hq/banner') {
@@ -1814,6 +1818,7 @@ export function createDemoServer({
               session,
               action: 'order.refund',
               target: `order:${result.id}`,
+              resourceReference: trustedSystemAuditReference('order', result.id),
               detail: out.auditDetail,
             };
           } else {
@@ -1925,6 +1930,7 @@ export function createDemoServer({
                 session,
                 action: 'supply.approval.self_blocked',
                 target: `supply_order:${err.orderId || orderId}`,
+                resourceReference: trustedSystemAuditReference('purchase_order', err.orderId),
                 detail: {
                   orderId: err.orderId || orderId,
                   orderNumber: err.orderNumber || null,
@@ -1943,6 +1949,7 @@ export function createDemoServer({
             session,
             action: body.action === 'approve' ? 'supply.approval.approve' : 'supply.approval.reject',
             target: `supply_order:${result.id}`,
+            resourceReference: trustedSystemAuditReference('purchase_order', result.id),
             detail: {
               orderId: result.id,
               orderNumber: result.number,
@@ -2012,6 +2019,7 @@ export function createDemoServer({
           session,
           action: 'hq.settle',
           target: `settlement:${settleDate}`,
+          resourceReference: trustedSystemAuditReference('settlement', settleDate, { batchIds: result.batches.map(b => b.id) }),
           detail: {
             date: settleDate,
             batchCount: result.batches.length,
@@ -2079,6 +2087,7 @@ export function createDemoServer({
             session,
             action: 'order.refund',
             target: `order:${result.id}`,
+            resourceReference: trustedSystemAuditReference('order', result.id),
             detail: {
               orderId: result.id,
               orderNumber: result.number,
