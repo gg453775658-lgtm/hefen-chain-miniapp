@@ -1,5 +1,6 @@
 // Narrow receipt projection shared by the JSON demo and SQLite. Never serialize source rows.
 import { pendingExpired } from './inventory.mjs';
+import { bizDate } from './model.mjs';
 
 const nonempty = x => typeof x === 'string' && x.trim().length > 0;
 const strings = x => Array.isArray(x) && x.every(nonempty);
@@ -12,7 +13,7 @@ export function posReceipt(o, {storeId, clientId, requestId, userId}, clock) {
   if (!o || o.storeId !== storeId || o.clientId !== clientId || o.requestId !== requestId ||
       o.channel !== 'pos' || o.createdByUserId !== userId || o.customerUserId != null ||
       o.demoAnonymous || !nonempty(o.id) || !nonempty(o.number) || !instant(o.createdAt) ||
-      !nonempty(o.businessDate) || !nonempty(o.pickupNo) || !positive(o.totalFen) ||
+      o.businessDate !== bizDate(new Date(o.createdAt)) || !nonempty(o.pickupNo) || !positive(o.totalFen) ||
       !['pending_payment','cancelled','expired',...paid].includes(o.status) ||
       (paid.includes(o.status) ? !instant(o.paidAt) : o.paidAt != null) ||
       (o.status === 'refunded' ? !instant(o.refundedAt) : o.refundedAt != null) ||

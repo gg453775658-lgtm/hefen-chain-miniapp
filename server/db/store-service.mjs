@@ -1106,7 +1106,8 @@ export function createSqliteStoreService({
           cached?.id !== r.id || cached.storeId !== storeId || cached.clientId !== clientId ||
           cached.requestId !== requestId || cached.channel !== 'pos' || cached.customerUserId != null ||
           cached.demoAnonymous || (cached.createdByUserId != null && cached.createdByUserId !== userId)) return unknown;
-      if (cached.number !== r.order_no || cached.totalFen !== r.total_fen || cached.note !== ext.note ||
+      if (cached.number !== r.order_no || cached.pickupNo !== r.pickup_no || cached.createdAt !== r.created_at ||
+          cached.businessDate !== r.business_date || cached.totalFen !== r.total_fen || cached.note !== ext.note ||
           cached.diningType !== ext.diningType || (cached.tableNo ?? null) !== (ext.tableNo ?? null)) return unknown;
       const paid = ['paid','preparing','ready','completed','refunded'].includes(r.status);
       const refunded = r.status === 'refunded';

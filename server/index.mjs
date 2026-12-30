@@ -1149,19 +1149,30 @@ export function createDemoServer({
           const before = epoch();
           const current = auth.verifyStorePortal(req,clock);
           const actor = auth.actor(req,current);
-          const denied = () => { throw new Fault('未找到可访问的门店查询入口',404); };
+          const notFound = () => { throw new Fault('未找到可访问的门店查询入口',404); };
+          const denied = code => {
+            // An anonymous non-financial read is not audited by existing policy. Never log
+            // the presented credential, user-supplied store/query, client or request identifier.
+            if (current || req.headers.authorization !== undefined || req.headers['x-auth-token'] !== undefined) {
+              recordSecurityAudit({ session:current, action:'rbac.permission.denied', targetType:'route',
+                target:pathname, outcome:'denied', permissionCode:'orders:read',
+                storeId:current && activeCatalog.stores.some(s=>s.id===actor.storeId) ? actor.storeId : null,
+                detail:{method,path:pathname,code,outcome:'denied'} },clock);
+            }
+            notFound();
+          };
           if (!current || !actor.userId || !actor.organizationId || !actor.storeId ||
-              !activeCatalog.stores.some(s => s.id === actor.storeId)) denied();
+              !activeCatalog.stores.some(s => s.id === actor.storeId)) denied('STORE_PORTAL_REQUIRED');
           const context = { storeId:actor.storeId, organizationId:actor.organizationId, path:pathname,method,clock };
           for (const cap of ['orders:read','orders:create']) {
             try { authorizeRoute(actor,current,cap,context); }
-            catch (err) { if (err instanceof Fault && err.status === 403) denied(); throw err; }
+            catch (err) { if (err instanceof Fault && err.status === 403) notFound(); throw err; }
           }
           const fields=['storeId','clientId','requestId'];
           requireThat(fields.every(k=>searchParams.getAll(k).length === 1) &&
             [...searchParams.keys()].every(k=>fields.includes(k)), '查询参数缺失、重复或不支持',400);
           const [storeId,clientId,requestId]=fields.map(k=>searchParams.get(k));
-          if (storeId !== actor.storeId) denied();
+          if (storeId !== actor.storeId) denied('STORE_SCOPE_MISMATCH');
           requireThat([clientId,requestId].every(x=>/^[\w-]{8,90}$/.test(x)),'客户端或请求编号无效',400);
           const scope={storeId,clientId,requestId,userId:actor.userId,organizationId:actor.organizationId};
           const result=isSqlite ? sqliteService.readPosIntent(scope,clock) : readJsonPosIntent(state,scope,clock);

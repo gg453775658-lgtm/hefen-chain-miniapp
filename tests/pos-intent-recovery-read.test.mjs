@@ -41,7 +41,12 @@ async function start(t,backend) {
   };
   const snapshot=()=>db?JSON.stringify(db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()
     .map(({name})=>[name,db.prepare('SELECT * FROM "'+name+'" ORDER BY rowid').all()])):readFileSync(file,'utf8');
-  return {server,db,snapshot,call,login,advance:ms=>{now+=ms;}};
+  const routeDenials=()=>({
+    mirror:readFileSync(join(dir,'audit.log'),'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
+      .filter(row=>row.action==='rbac.permission.denied' && row.target==='/api/store/pos-intent'),
+    database:db?.prepare("SELECT * FROM audit_logs WHERE action='rbac.permission.denied' AND target_id='/api/store/pos-intent' ORDER BY rowid").all()
+  });
+  return {server,db,snapshot,call,login,routeDenials,advance:ms=>{now+=ms;}};
 }
 
 for(const backend of ['json','sqlite']) {
@@ -78,6 +83,36 @@ for(const backend of ['json','sqlite']) {
     assert.equal((await c.call(url,other)).data.order.id,b.data.id);
     assert.equal((await c.call(url,h)).data.order.id,r.order.id);
   });
+  test(backend+' [示例] 读成功不写审计；需审计的每次门店拒绝恰一条且不记原始输入',async t=>{
+    const c=await start(t,backend), h=await c.login('first'), kitchen=await c.login('kitchen'),
+      personal=await c.login('first','personal');
+    let expected=0;
+    const secret='untrusted-test-only-free-text';
+    function check() {
+      const {mirror,database}=c.routeDenials();
+      for (const records of [mirror,...(database?[database]:[])]) {
+        assert.equal(records.length,expected);
+        const text=JSON.stringify(records);
+        for (const forbidden of [secret,payload.clientId,payload.requestId,...[h,kitchen,personal].map(x=>x.authorization.slice(7))])
+          assert.ok(!text.includes(forbidden),'raw input must not reach security audit');
+      }
+    }
+    async function reject(path,headers,increment) {
+      const no=await c.call(path,headers);
+      assert.equal(no.status,404); assert.deepEqual(Object.keys(no.data),['error']);
+      expected+=increment;check();
+    }
+    assert.equal((await c.call(url,h)).data.status,'absent');check();
+    assert.equal((await c.call('/api/orders',h,payload)).status,200);
+    assert.equal((await c.call(url,h)).data.status,'found');check();
+    await reject(url,{},0); // original policy: anonymous, no submitted credential, non-financial.
+    await reject(url.replace('longxu',secret),h,1); // authenticated scope mismatch; never echo target.
+    await reject(url,kitchen,1); // authorizeRoute already audited: no double count.
+    await reject(url,personal,1); // wrong portal is indistinguishable to the caller.
+    c.advance(31*60000);
+    await reject(url,h,1); // previously valid, now expired.
+    await reject(url,{authorization:'Bearer '+secret},1); // invalid presented credential.
+  });
   test(backend+' [示例] 当前入口/授权与参数；过期只读不占用不续期',async t=>{
     const c=await start(t,backend), h=await c.login('first');
     const made=await c.call('/api/orders',h,payload);assert.equal(made.status,200);
@@ -107,6 +142,17 @@ for(const backend of ['json','sqlite']) {
 test('sqlite [示例] 原单证明缺失/冲突、恢复故障、真实WAL并发变更不出具回执',async t=>{
   const c=await start(t,'sqlite'), h=await c.login('first');
   const o=await c.call('/api/orders',h,payload);assert.equal(o.status,200);
+  const editTime=c.db.prepare('UPDATE orders SET created_at=?, business_date=? WHERE id=?');
+  for (const [ts,day] of [['2026-12-16T02:35:00.000Z',o.data.businessDate],
+    [o.data.createdAt,'2026-12-15']]) {
+    editTime.run(ts,day,o.data.id);
+    const before=c.snapshot();
+    const disputed=await c.call(url,h);
+    assert.equal(disputed.status,200);assert.deepEqual(disputed.data,{status:'unconfirmed'});
+    assert.equal(c.snapshot(),before); // no DTO, no write or implicit expiry.
+  }
+  editTime.run(o.data.createdAt,o.data.businessDate,o.data.id);
+  assert.equal((await c.call(url,h)).data.status,'found');
   const alternate={...payload,requestId:'intent-pos-two'};
   const o2=await c.call('/api/orders',h,alternate);assert.equal(o2.status,200);
   const rename=c.db.prepare("UPDATE orders SET ext_json=json_set(ext_json,'$.requestId',?) WHERE id=?");
