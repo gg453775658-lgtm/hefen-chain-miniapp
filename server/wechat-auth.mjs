@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Fault, requireThat } from './model.mjs';
 import { SCOPE_LEVELS, hasPermission } from './rbac.mjs';
-import { isDemoMode, sha256Hex } from './auth.mjs';
+import { sha256Hex } from './auth.mjs';
 import { createAuthRepository } from './db/repositories/auth.mjs';
 import { createAuditRepository } from './db/repositories/audit.mjs';
 import { createCatalogRepository, DEFAULT_ORG_ID } from './db/repositories/catalog.mjs';
@@ -32,11 +32,6 @@ function trimmed(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function isTruthy(value) {
-  const v = trimmed(value).toLowerCase();
-  return v === '1' || v === 'true' || v === 'yes';
-}
-
 function resolvePositiveIntEnv(env, key, fallback, min = 1, max = 86400 * 30) {
   const raw = trimmed(env?.[key]);
   if (raw === '') return fallback;
@@ -54,16 +49,22 @@ export function createWechatAuth({
   sqliteDb = null,
   organizationId = DEFAULT_ORG_ID,
   fetchImpl = null,
-  allowWechatMockForTest = false,
   onSecurityWrite = null,
 } = {}) {
   if (!auth) throw new TypeError('createWechatAuth 需要 auth 实例');
   const isSqlite = Boolean(sqliteDb);
-  const demoMode = isDemoMode(env);
-  const appId = trimmed(env?.WECHAT_APPID);
-  const appSecret = trimmed(env?.WECHAT_APPSECRET);
-  const mockRequested = isTruthy(env?.WECHAT_MOCK);
-  const apiBase = (trimmed(env?.WECHAT_API_BASE) || DEFAULT_WECHAT_API_BASE).replace(/\/+$/, '');
+  // 微信模式与签发授权使用同一份当前配置。凭证快照仅在内部弱引用，不能出现在响应。
+  const resultConfigs = new WeakMap();
+  const configIsCurrent = snapshot => {
+    const live = auth.getWechatSecurityConfig();
+    return Boolean(snapshot && Object.keys(snapshot).every(k => snapshot[k] === live[k]));
+  };
+  function rememberWxResult(result, snapshot) { resultConfigs.set(result, snapshot); return result; }
+  function requireCurrentWechatConfig(result) {
+    if (!configIsCurrent(resultConfigs.get(result))) {
+      throw fault('微信认证配置已变更，请重新发起登录或绑定', 503, 'WECHAT_CONFIG_CHANGED');
+    }
+  }
   const httpFetch = fetchImpl || globalThis.fetch;
 
   const wechatSourceMax = resolvePositiveIntEnv(env, 'WECHAT_SOURCE_MAX_REQUESTS', DEFAULT_WECHAT_SOURCE_MAX_REQUESTS, 1, 10000);
@@ -143,12 +144,10 @@ export function createWechatAuth({
   const memIdentities = new Map(); // key: `${provider}|${appId}|${subject}`
   const memInvitesByDigest = new Map();
 
-  function assertWechatModeAllowed() {
-    if (mockRequested) {
+  function assertWechatModeAllowed(snapshot) {
+    if (snapshot.mockRequested) {
       // 生产配置下严禁启用微信登录 mock：仅 DEMO_MODE=1 或显式测试配置允许
-      const nodeEnv = trimmed(env?.NODE_ENV).toLowerCase();
-      const allowed = (demoMode && nodeEnv !== 'production') || allowWechatMockForTest === true;
-      if (!allowed) {
+      if (!snapshot.mockAllowed) {
         throw fault(
           '非演示/生产环境下禁止启用 WECHAT_MOCK 模拟微信登录',
           503,
@@ -157,10 +156,10 @@ export function createWechatAuth({
       }
       return {
         mode: 'mock',
-        appId: appId || 'wx_mock_demo_app',
+        appId: snapshot.appId || 'wx_mock_demo_app',
       };
     }
-    if (!appId || !appSecret) {
+    if (!snapshot.appId || !snapshot.appSecret) {
       throw fault(
         '未配置微信小程序凭证（WECHAT_APPID / WECHAT_APPSECRET），微信登录未启用',
         503,
@@ -169,7 +168,7 @@ export function createWechatAuth({
     }
     return {
       mode: 'real',
-      appId,
+      appId: snapshot.appId,
     };
   }
 
@@ -181,24 +180,26 @@ export function createWechatAuth({
     const cleanCode = trimmed(code);
     requireThat(cleanCode.length >= 2 && cleanCode.length <= 128, '缺少有效的微信登录 code', 400);
 
-    const cfg = assertWechatModeAllowed();
+    const snapshot = auth.getWechatSecurityConfig();
+    const cfg = assertWechatModeAllowed(snapshot);
     if (cfg.mode === 'mock') {
       const openid = `mock_openid_${sha256Hex(`xunwei-wechat-mock:${cfg.appId}:${cleanCode}`).slice(0, 24)}`;
-      return {
+      return rememberWxResult({
         openid,
         unionid: null,
         appId: cfg.appId,
         simulated: true,
         authMethod: 'wechat_mock',
-      };
+      }, snapshot);
     }
 
     requireThat(typeof httpFetch === 'function', '当前运行时缺少 fetch 实现，无法调用微信 code2Session', 503);
     enforceUpstreamCallBudget({ clientIp, currentNow: now() });
 
+    const apiBase = (snapshot.apiBase || DEFAULT_WECHAT_API_BASE).replace(/\/+$/, '');
     const url = new URL(`${apiBase}/sns/jscode2session`);
     url.searchParams.set('appid', cfg.appId);
-    url.searchParams.set('secret', appSecret);
+    url.searchParams.set('secret', snapshot.appSecret);
     url.searchParams.set('js_code', cleanCode);
     url.searchParams.set('grant_type', 'authorization_code');
 
@@ -245,13 +246,13 @@ export function createWechatAuth({
 
     // session_key 仅消费于服务端内存，绝不回传、不记录日志、不写入审计
     const unionid = trimmed(data?.unionid) || null;
-    return {
+    return rememberWxResult({
       openid,
       unionid,
       appId: cfg.appId,
       simulated: false,
       authMethod: 'wechat_miniapp',
-    };
+    }, snapshot);
   }
 
   /**
@@ -262,6 +263,7 @@ export function createWechatAuth({
   async function loginCustomer({ code, clientIp = null } = {}) {
     enforceWechatRateLimits({ clientIp, entry: 'wechat:login', currentNow: now() });
     const wx = await code2Session(code, { clientIp });
+    requireCurrentWechatConfig(wx);
     const currentNow = now();
     const openidDigest = maskIdentifier(wx.openid);
     const identKey = `${WECHAT_CUSTOMER_PROVIDER}|${wx.appId}|${wx.openid}`;
@@ -271,6 +273,7 @@ export function createWechatAuth({
       let out;
       try {
         out = withTransaction(sqliteDb, tx => {
+          requireCurrentWechatConfig(wx);
           const repo = createAuthRepository(tx);
           let user;
           let isNewUser = false;
@@ -375,6 +378,7 @@ export function createWechatAuth({
       return out;
     }
 
+    requireCurrentWechatConfig(wx);
     let user;
     let isNewUser = false;
     const existingIdent = memIdentities.get(identKey);
@@ -568,6 +572,11 @@ export function createWechatAuth({
 
     // 2) 调用 code2Session（异步，期间时间可能推进、会话/用户/权限/邀请状态可能变化）
     const wx = await code2Session(code, { clientIp });
+    const policyCurrentAfterUpstream = configIsCurrent(resultConfigs.get(wx));
+    const assertCommitConfig = () => {
+      if (!policyCurrentAfterUpstream) throw fault('微信认证配置已变更，请重新发起绑定', 503, 'WECHAT_CONFIG_CHANGED');
+      requireCurrentWechatConfig(wx);
+    };
 
     // 3) 最终提交时刻（commitNow）原子核验 + 单次消费 + 绑定
     const commitNow = now();
@@ -626,6 +635,7 @@ export function createWechatAuth({
             ? { ...dbUser, roleScopes: repo.getActiveRoleScopes(dbUser.id), deniedPermissions: actorUser.deniedPermissions || [] }
             : null;
           assertLiveStaffState(liveUser, liveSession);
+          assertCommitConfig();
 
           // 事务内以最终提交时间 commitNow 重查邀请状态与过期时间
           const liveInvite = repo.getInviteById(preInvite.id);
@@ -716,6 +726,7 @@ export function createWechatAuth({
       : null;
     const liveUser = auth.loadUserWithScopesById(actorUser.userId);
     assertLiveStaffState(liveUser, liveSession);
+    assertCommitConfig();
 
     const liveInvite = memInvitesByDigest.get(tokenDigest) || null;
     if (!liveInvite) {
@@ -834,7 +845,11 @@ export function createWechatAuth({
   }
 
   return {
-    code2Session,
+    async code2Session(code, options) {
+      const result = await code2Session(code, options);
+      requireCurrentWechatConfig(result);
+      return result;
+    },
     loginCustomer,
     createStaffInvite,
     bindStaffWechat,

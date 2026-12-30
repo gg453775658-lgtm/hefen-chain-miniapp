@@ -1133,12 +1133,12 @@ export function createDemoServer({
 
       let session = method === 'POST' ? null : auth.resolveSession(req);
       let who = auth.actor(req, session);
-      function requireCurrentCredential() {
+      function requireCurrentCredential({ customerFlow = false } = {}) {
         const presented = req.headers.authorization !== undefined || req.headers['x-auth-token'] !== undefined;
         if (!presented || (extractToken(req) && session)) return;
         const binding = pathname === '/api/auth/wechat/bind-staff';
-        const err = new Fault('登录会话失效，请重新登录', binding ? 401 : 403);
-        err.code = binding ? 'SESSION_REVOKED' : 'PERMISSION_DENIED';
+        const err = new Fault('登录会话失效，请重新登录', binding || customerFlow ? 401 : 403);
+        err.code = binding ? 'SESSION_REVOKED' : (customerFlow ? 'CUSTOMER_AUTH_REQUIRED' : 'PERMISSION_DENIED');
         recordSecurityAudit({
           session: null, action: 'rbac.permission.denied', targetType: 'route', target: pathname, outcome: 'denied',
           detail: { method, path: pathname, code: err.code, reason: '会话失效', outcome: 'denied' },
@@ -1222,7 +1222,7 @@ export function createDemoServer({
       }
 
       if (pathname === '/api/orders' && method === 'GET') {
-        requireCurrentCredential();
+        requireCurrentCredential({ customerFlow: !searchParams.get('storeId') && searchParams.get('channel') !== 'pos' });
         const clientId = searchParams.get('clientId');
         const channel = searchParams.get('channel');
         let storeId = searchParams.get('storeId');
@@ -1395,7 +1395,7 @@ export function createDemoServer({
       day = bizDate(clock);
       session = auth.resolveSession(req);
       who = auth.actor(req, session);
-      requireCurrentCredential();
+      requireCurrentCredential({ customerFlow: pathname === '/api/orders' && (body.channel === undefined || body.channel === 'mini') });
       const idempotencyKey = extractIdempotencyKey(req, body);
 
       // ===== 批次E 治理与微信员工绑定 POST 接口 =====

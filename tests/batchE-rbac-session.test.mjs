@@ -996,8 +996,94 @@ test('XW-502-R2 重复微信顾客登录与 me 均遵守实时撤权，旧凭据
     await srv.call('/api/auth/logout', {}, bearer(again.data.token));
     const item = { storeId: 'longxu', clientId: 'fixture-order-client', requestId: 'fixture-order-id', items: [{ productId: 'beef-pho', sizeId: 'regular', toppingIds: [], qty: 1 }] };
     const rejected = await srv.call('/api/orders', item, bearer(again.data.token));
-    assert.equal(rejected.status, 403);
-    assert.equal((await srv.call('/api/orders?clientId=fixture-order-client', undefined, bearer(again.data.token))).status, 403);
+    assert.equal(rejected.status, 401);
+    assert.equal(rejected.data.code, 'CUSTOMER_AUTH_REQUIRED');
+    assert.equal((await srv.call('/api/orders?clientId=fixture-order-client', undefined, bearer(again.data.token))).status, 401);
     assert.equal((await srv.call('/api/orders?clientId=fixture-order-client')).data.orders.length, 0);
+  }
+});
+
+test('XW-502-R3 mock关闭、恢复与在途结果配置代际隔离，旧身份与邀请不被新增或消费', async t => {
+  for (const backend of ['json', 'sqlite']) {
+    const dir = makeTempDir(t, 'xunwei-r3-mock-policy-');
+    const env = { ...TEST_DEMO_ENV, DEMO_MODE: '1', WECHAT_MOCK: '1' };
+    const srv = await startTestServer(t, { storageBackend: backend, sqlitePath: backend === 'sqlite' ? join(dir, 'state.sqlite') : undefined, env });
+    const auth = srv.server.auth;
+    const wx = srv.server.wechatAuth;
+    const old = await srv.call('/api/auth/wechat/login', { code: 'fixture-original-customer' });
+    assert.equal(old.status, 200);
+    const countCustomers = () => auth.listUsers().filter(u => u.userType === 'customer').length;
+    const before = countCustomers();
+    const db = srv.server.sqliteService?.db;
+    const count = sql => db?.get(sql).n;
+    const customerIdentityRows = () => count("SELECT COUNT(*) AS n FROM user_identities WHERE provider = 'wechat_miniapp'");
+    const customerSessionRows = () => count("SELECT COUNT(*) AS n FROM sessions WHERE session_type = 'customer'");
+    const customerSuccessAudits = () => count("SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'auth.wechat.login.success'");
+    const beforeRows = [customerIdentityRows(), customerSessionRows(), customerSuccessAudits()];
+    const pending = wx.loginCustomer({ code: 'fixture-pending-customer' });
+    const rejectedPending = assert.rejects(pending, err => err.code === 'WECHAT_CONFIG_CHANGED' && err.status === 503);
+    auth.reloadCompatConfig({ ...env, WECHAT_MOCK: '0' });
+    assert.equal((await srv.call('/api/auth/me', undefined, bearer(old.data.token))).status, 401);
+    // No real credentials are configured: disabling mock refuses new logins without any external call.
+    assert.equal((await srv.call('/api/auth/wechat/login', { code: 'fixture-disabled-customer' })).status, 503);
+    auth.reloadCompatConfig(env);
+    await rejectedPending;
+    assert.equal(countCustomers(), before);
+    assert.deepEqual([customerIdentityRows(), customerSessionRows(), customerSuccessAudits()], beforeRows);
+    assert.equal((await srv.call('/api/auth/me', undefined, bearer(old.data.token))).status, 401);
+    const fresh = await srv.call('/api/auth/wechat/login', { code: 'fixture-pending-customer' });
+    assert.equal(fresh.status, 200);
+    assert.equal(countCustomers(), before + 1);
+
+    const hq = await srv.call('/api/auth/hq/login', { username: DEMO_CREDENTIALS.hq.user, password: DEMO_CREDENTIALS.hq.pass });
+    assert.equal(hq.status, 200);
+    const invite = await srv.call('/api/hq/wechat/invites', { targetUserId: hq.data.userId, expiresInSeconds: 300 }, bearer(hq.data.token));
+    assert.equal(invite.status, 201);
+    const request = { headers: bearer(hq.data.token) };
+    const actor = auth.actor(request);
+    const pendingBind = wx.bindStaffWechat({ inviteToken: invite.data.inviteToken, code: 'fixture-staff-policy', req: request }, actor);
+    auth.reloadCompatConfig({ ...env, WECHAT_MOCK: '0' });
+    auth.reloadCompatConfig(env);
+    await assert.rejects(pendingBind, err => err.code === 'WECHAT_CONFIG_CHANGED' && err.status === 503);
+    assert.equal(wx.inspectInviteDigests().find(i => (i.token_digest ?? i.tokenDigest) === sha256Hex(invite.data.inviteToken)).status, 'active');
+    if (backend === 'sqlite') {
+      assert.equal(srv.server.sqliteService.db.get("SELECT COUNT(*) AS n FROM user_identities WHERE provider = 'invite_bind'").n, 0);
+      assert.equal(count("SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'wechat.staff.bind' AND outcome = 'success'"), 0);
+    }
+    // Reusing the same invitation for a new, current request is permitted; the rejected attempt did not consume it.
+    assert.equal((await srv.call('/api/auth/wechat/bind-staff', { inviteToken: invite.data.inviteToken, code: 'fixture-staff-policy' }, bearer(hq.data.token))).status, 200);
+  }
+});
+
+test('XW-502-R3 仅注入替身的在途微信响应遇正式配置切换再恢复不签发旧代会话', async t => {
+  const env = { WECHAT_APPID: 'fixture-current-app', WECHAT_APPSECRET: DEMO_CREDENTIALS.hq.pass };
+  let upstreamReady;
+  const begun = new Promise(resolve => { upstreamReady = resolve; });
+  let finish;
+  const srv = await startTestServer(t, {
+    env,
+    wechatFetch: () => new Promise(resolve => {
+      finish = () => resolve({ ok: true, async json() { return { openid: 'fixture-policy-customer' }; } });
+      upstreamReady();
+    }),
+  });
+  const auth = srv.server.auth;
+  const wx = srv.server.wechatAuth;
+  const pending = wx.loginCustomer({ code: 'fixture-old-generation' });
+  await begun;
+  auth.reloadCompatConfig({ ...env, WECHAT_APPID: 'fixture-next-app' });
+  auth.reloadCompatConfig(env);
+  finish();
+  await assert.rejects(pending, err => err.code === 'WECHAT_CONFIG_CHANGED' && err.status === 503);
+  assert.equal(auth.listUsers().filter(u => u.userType === 'customer').length, 0);
+
+  // Explicit direct environment mutation is read at request time, not from constructor caches.
+  env.WECHAT_MOCK = '1';
+  env.DEMO_MODE = '0';
+  assert.equal((await srv.call('/api/auth/wechat/login', { code: 'fixture-disabled-mode' })).status, 503);
+  for (const file of ['hq.js', 'store.js']) {
+    const source = readFileSync(new URL('../web/' + file, import.meta.url), 'utf8');
+    assert.match(source, /演示登录仍需显式配置/);
+    assert.doesNotMatch(source, /启用默认账号/);
   }
 });

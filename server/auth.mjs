@@ -580,6 +580,21 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
   };
   const allowWechatMockForTest = Boolean(options.allowWechatMockForTest);
   let activeEnv = env || {};
+  let wechatConfigEpoch = 0;
+
+  function getWechatSecurityConfig() {
+    // 服务端内部快照，绝不进入日志、审计或HTTP响应。每次调用从当前配置读取。
+    const nodeEnv = trimmed(activeEnv?.NODE_ENV).toLowerCase() || compat.nodeEnv;
+    const demoMode = compat.demoMode && isDemoMode(activeEnv);
+    const mockRequested = isTruthy(activeEnv?.WECHAT_MOCK);
+    return Object.freeze({
+      epoch: wechatConfigEpoch, demoMode, nodeEnv, mockRequested,
+      mockAllowed: mockRequested && ((demoMode && nodeEnv !== 'production') || allowWechatMockForTest),
+      appId: trimmed(activeEnv?.WECHAT_APPID),
+      appSecret: trimmed(activeEnv?.WECHAT_APPSECRET),
+      apiBase: trimmed(activeEnv?.WECHAT_API_BASE),
+    });
+  }
   const ttlMs = resolveSessionTtlMs(activeEnv);
   const ttlSeconds = Math.floor(ttlMs / 1000);
   const idleTtlMs = resolveIdleTtlMs(activeEnv, ttlMs);
@@ -2751,7 +2766,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     }
     // 2) 非演示/生产环境禁用模拟微信 -> 历史模拟微信会话永久撤销（P1-07 + P1-03-R2）
     if (meta?.simulated === true || meta?.authMethod === 'wechat_mock') {
-      const mockAllowed = (currentDemoMode && currentNodeEnv !== 'production') || allowWechatMockForTest;
+      const mockAllowed = isTruthy(targetEnv?.WECHAT_MOCK) && ((currentDemoMode && currentNodeEnv !== 'production') || allowWechatMockForTest);
       if (!mockAllowed) {
         return { state: COMPAT_SESSION_STATES.PERMANENT_REVOKE, reason: 'compat_wechat_mock_disabled' };
       }
@@ -3168,6 +3183,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
   }
 
   function reloadCompatConfig(nextEnv = activeEnv, currentNow = now()) {
+    wechatConfigEpoch += 1;
     activeEnv = nextEnv || {};
     compat = buildCompatConfig(activeEnv);
     // 先执行统一永久撤销守卫与批量清扫，确保即使同步启动账号遇到存储写故障，待撤销安全守卫与健康告警也已生效（P1-03-R4）
@@ -4705,6 +4721,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     revokeUserSessions,
     consumeRateLimitBucket,
     reloadCompatConfig,
+    getWechatSecurityConfig,
     getPendingAuditCompensations: () => {
       syncCompensationsFromDisk(now());
       return [...pendingCompensationMap.values()].map(item => ({ ...item }));

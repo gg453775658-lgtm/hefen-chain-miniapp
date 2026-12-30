@@ -167,7 +167,7 @@
       + '</div>'
       + '<label>总部账号<input name="username" required autocomplete="username" placeholder="请输入总部账号"></label>'
       + '<label>登录密码<input name="password" type="password" required autocomplete="current-password" placeholder="请输入登录密码"></label>'
-      + '<div class="info-box small">总部账号通过环境变量 <code>HQ_USER</code> / <code>HQ_PASS</code> 独立配置（不得与门店、配送共用密码）；未配置时仅在开启 <code>DEMO_MODE=1</code> 的本机演示模式下启用默认账号，详见项目 README。</div>'
+      + '<div class="info-box small">总部账号通过环境变量 <code>HQ_USER</code> / <code>HQ_PASS</code> 独立配置（不得与门店、配送共用密码）；<code>DEMO_MODE=1</code> 仅开启模拟业务；演示登录仍需显式配置 <code>DEMO_HQ_USER / DEMO_HQ_PASS</code>，缺少凭证不启用登录。详见项目 README。</div>'
       + '<button type="submit" class="primary">登录总部运营端</button>'
       + '</form>'
       + '</div>';
