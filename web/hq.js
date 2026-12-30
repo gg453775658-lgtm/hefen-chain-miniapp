@@ -5,7 +5,7 @@
 (function initHq(root) {
   const {
     fmt, E, O, rowsOf, cDate, cnTime, state, approvalState, discrepancyType, discrepancyState,
-    createApi, diagnoseAuthError, safeStorage, section, blank,
+    createApi, diagnoseAuthError, hasPermission, portalIdentity, scopedPortalApi, supplyActionAllowed, safeStorage, section, blank,
     diningLabel, orderCards, formatStockQty, inventoryView, supplyOrders
   } = root.HF;
 
@@ -34,6 +34,13 @@
   const MODULE_BY_ID = Object.fromEntries(MODULES.map(m => [m.id, m]));
   const SUPPLY_MODULES = new Set(['overview', 'stores', 'inventory', 'purchase', 'finance']);
   const ORDER_MODULES = new Set(['orders']);
+  const modulePermission = {
+    overview: 'hq:read', stores: 'hq:read', products: 'hq:read',
+    inventory: 'supply:read', purchase: 'supply:read', orders: 'orders:read',
+    finance: 'hq:read', members: 'hq:read', staff: 'auth:manage_users',
+    reports: 'hq:reports', settings: 'hq:read', audit: 'audit:read'
+  };
+  const visibleModules = () => MODULES.filter(m => can(modulePermission[m.id]));
   const REPORT_MODULES = new Set(['reports']);
   const TERMINAL_SUPPLY = ['received', 'completed', 'cancelled', 'canceled', 'partial', 'partially_received', 'received_with_issue'];
 
@@ -43,7 +50,12 @@
     if (raw) session = JSON.parse(raw);
   } catch { session = null; }
 
-  const api = createApi(() => session?.token || null);
+  let verified = false;
+  let generation = 0;
+  const can = permission => verified && hasPermission(session, permission);
+  const demand = (...permissions) => {
+    if (!permissions.every(can)) throw Object.assign(Error('当前操作权限不足'), { status: 403 });
+  };
 
   let stores = [];
   let date = '';
@@ -79,7 +91,9 @@
     return parts.length ? '?' + parts.join('&') : '';
   }
 
-  async function downloadReportCsv(type) {
+  async function downloadReportCsv(type, check) {
+    check();
+    demand('hq:reports');
     if (!session?.token) throw Object.assign(Error('仅供已登录总部账号导出报表'), { status: 403 });
     const res = await fetch('/api/hq/reports/export' + reportQueryParams({ type }), {
       method: 'GET',
@@ -94,6 +108,7 @@
       throw err;
     }
     const csvText = await res.text();
+    check();
     const cd = res.headers?.get?.('content-disposition') || '';
     const m = cd.match(/filename="([^"]+)"/i);
     const filename = m ? m[1] : ('xunwei-sim-' + type + '.csv');
@@ -134,6 +149,11 @@
 
   function clearSensitiveData() {
     saveSession(null);
+    verified = false;
+    resetWorkspace();
+  }
+
+  function resetWorkspace() {
     stores = [];
     date = '';
     selectedStoreId = null;
@@ -153,9 +173,21 @@
       sessionBar.innerHTML = '<span class="small">请先登录总部账号</span>';
       return;
     }
-    sessionBar.innerHTML = '<span class="pill pill-ink">总部管理员</span>'
+    if (!verified) {
+      sessionBar.innerHTML = '<span class="small" role="status">正在核验权限</span>'
+        + '<button type="button" class="ghost" id="logout-btn">退出登录</button>';
+      return;
+    }
+    sessionBar.innerHTML = '<span class="pill pill-ink">总部账号</span>'
       + '<span class="small">账号：' + E(session.username) + '</span>'
       + '<button type="button" class="ghost" id="logout-btn">退出登录</button>';
+  }
+
+  function showVerification() {
+    if (session?.token && !verified) {
+      renderSessionBar();
+      screen.innerHTML = '<div class="auth-wrap"><div class="card auth-card stack" role="status">正在核验权限，请稍候。</div></div>';
+    }
   }
 
   function loginView() {
@@ -163,7 +195,7 @@
       + '<form id="hq-login" class="card auth-card stack field-full">'
       + '<div>'
       + '<h1>总部运营登录</h1>'
-      + '<p class="soft">登录后进入总部电脑版：查看全部门店账本、执行 T+1 模拟结算与工厂供货调度。</p>'
+      + '<p class="soft">登录后按照服务端授予的权限进入总部电脑版。</p>'
       + '</div>'
       + '<label>总部账号<input name="username" required autocomplete="username" placeholder="请输入总部账号"></label>'
       + '<label>登录密码<input name="password" type="password" required autocomplete="current-password" placeholder="请输入登录密码"></label>'
@@ -211,7 +243,7 @@
   function navView() {
     return '<nav class="hq-nav" aria-label="总部十二模块导航">'
       + '<div class="hq-nav-title"><b>总部电脑版</b><span class="small">v0.5 框架 · 本地模拟</span></div>'
-      + MODULES.map(m => {
+      + visibleModules().map(m => {
         const on = m.id === activeModule;
         return '<button type="button" class="hq-nav-item' + (on ? ' is-active' : '') + '" data-nav="' + m.id + '"' + (on ? ' aria-current="page"' : '') + '>'
           + '<span class="nav-no">' + m.no + '</span>'
@@ -326,7 +358,7 @@
           + '<span class="price push">' + fmt(x.amountFen) + '</span>'
           + '</div>').join('') + '</div>'
         : blank('该门店所选账期暂无收银流水。'), '<span class="pill">' + E(stat.store.name) + ' · 人民币 RMB</span>')
-      + section('该店订单明细', orderCards(stat.orders, 'hq', names), '<span class="pill">' + E(stat.store.name) + ' · 人民币 RMB</span>');
+      + (can('orders:read') ? section('该店订单明细', orderCards(stat.orders, 'hq', names, can), '<span class="pill">' + E(stat.store.name) + ' · 人民币 RMB</span>') : '');
   }
 
   function t1Section(h) {
@@ -337,7 +369,7 @@
       + (h.summary?.pendingFen > 0 ? ' 当前所选日期可模拟结算合计：<b>' + fmt(h.summary.pendingFen) + '</b>。' : '')
       + (h.summary?.carryFen > 0 ? ' 待下期抵扣退款负额合计：<b>' + fmt(h.summary.carryFen) + '</b>。' : '')
       + '</div>'
-      + '<button type="button" class="primary" id="settle">运行今日模拟结算</button>'
+      + (can('hq:settle') ? '<button type="button" class="primary" id="settle">运行今日模拟结算</button>' : '')
       + '<div class="stack pad">'
       + (batches.length
         ? batches.map(x => '<div class="card row">'
@@ -395,17 +427,18 @@
         : blank('暂无门店汇总数据。'), '<span class="pill">共 ' + E(storeStats.length) + ' 家门店 · 点击查看流水与订单 · 人民币 RMB</span>')
       + section('经营待办',
         '<div class="grid-4 todo-grid">'
-        + '<button type="button" class="card todo-card" data-nav="purchase" data-purchase-filter="todo"><span class="small">待总部处理采购单</span><b class="kpi-value">' + E(b.todo.length) + '</b><span class="small">进入采购管理 →</span></button>'
+         + (can('supply:read') ? '<button type="button" class="card todo-card" data-nav="purchase" data-purchase-filter="todo"><span class="small">待总部处理采购单</span><b class="kpi-value">' + E(b.todo.length) + '</b><span class="small">进入采购管理 →</span></button>'
         + '<button type="button" class="card todo-card" data-nav="purchase" data-purchase-filter="transit"><span class="small">配送在途 / 待签收</span><b class="kpi-value">' + E(b.transit.length) + '</b><span class="small">查看配送进度 →</span></button>'
         + '<button type="button" class="card todo-card" data-nav="purchase" data-purchase-filter="issue"><span class="small">未结配送异常</span><b class="kpi-value">' + E(b.issue.length) + '</b><span class="small">处理异常 →</span></button>'
+         + '' : '')
         + '<button type="button" class="card todo-card" data-nav="finance"><span class="small">全门店待结算（人民币 RMB）</span><b class="kpi-value price">' + fmt(h.summary?.pendingFen || 0) + '</b><span class="small">进入财务结算 →</span></button>'
         + '</div>', liveBadge('实时读取本地接口'))
       + t1Section(h)
-      + section('工厂供货与配送',
+      + (can('supply:read') ? section('工厂供货与配送',
         '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>原材料采购（模拟余额/模拟扫码付款，非真实收款；人民币 RMB）与顾客收银对账独立。计划时间为模拟时效，完成情况以门店签收为准。总览仅列待总部处理的采购单，全部采购单见「采购管理」。</span></div>'
         + inventoryView(supply?.inventory, names)
-        + '<div class="pad">' + (b.todo.length ? supplyOrders(b.todo, 'hq', names, intents) : blank('暂无待总部处理的原料采购单。')) + '</div>'
-        + '<div class="pad"><button type="button" class="ghost" data-nav="purchase">查看全部采购单 →</button></div>', '<span class="pill">人民币 RMB</span>');
+        + '<div class="pad">' + (b.todo.length ? supplyOrders(b.todo, 'hq', names, intents, can) : blank('暂无待总部处理的原料采购单。')) + '</div>'
+        + '<div class="pad"><button type="button" class="ghost" data-nav="purchase">查看全部采购单 →</button></div>', '<span class="pill">人民币 RMB</span>') : '');
   }
 
   // ---------- 02 门店管理 ----------
@@ -605,8 +638,8 @@
             E(cnTime(o.createdAt)),
             '<span class="pill pill-warn">' + approvalState(o.approvalStatus || 'pending') + '</span>',
             '<div class="row">'
-              + '<button type="button" class="primary" data-supply="approve" data-id="' + O(o, 'id') + '">批准采购</button>'
-              + '<button type="button" class="danger" data-supply="reject" data-id="' + O(o, 'id') + '">驳回采购</button>'
+              + (can('procurement:approve') ? '<button type="button" class="primary" data-supply="approve" data-id="' + O(o, 'id') + '">批准采购</button>'
+              + '<button type="button" class="danger" data-supply="reject" data-id="' + O(o, 'id') + '">驳回采购</button>' : '')
               + '</div>'
           ]),
           '当前无待总部审批的门店采购单。',
@@ -664,10 +697,10 @@
               + (d.reshipReceivedAt ? '<div class="small">补发签收：' + E(cnTime(d.reshipReceivedAt)) + (d.reshipReceiptNote ? ' · ' + E(d.reshipReceiptNote) : '') + '</div>' : ''),
             d.status === 'pending'
               ? '<div class="row">'
-                + (d.paymentStatus === 'paid'
+                + (d.paymentStatus === 'paid' && supplyActionAllowed(can, 'offset_confirmed')
                   ? '<button type="button" class="danger" data-supply="offset_confirmed" data-id="' + O(d, 'orderId') + '">确认冲销</button>'
                   : '')
-                + '<button type="button" class="primary" data-supply="reshipped" data-id="' + O(d, 'orderId') + '">已补发</button>'
+                + (supplyActionAllowed(can, 'reshipped') ? '<button type="button" class="primary" data-supply="reshipped" data-id="' + O(d, 'orderId') + '">已补发</button>' : '')
                 + '</div>'
               : (d.status === 'reship_pending'
                 ? '<span class="small">已补发 · 待门店签收入库后闭环</span>'
@@ -682,7 +715,7 @@
         + '<div class="row filter-bar" role="tablist" aria-label="采购单筛选">'
         + PURCHASE_FILTERS.map(([id, label]) => '<button type="button" class="' + (id === filter ? 'on' : 'ghost') + '" data-purchase-filter="' + id + '"' + (id === filter ? ' aria-pressed="true"' : '') + '>' + label + '（' + E(b[id].length) + '）</button>').join('')
         + '</div>'
-        + '<div class="pad">' + supplyOrders(list, 'hq', names, intents) + '</div>', liveBadge('/api/supply/overview · 人民币 RMB'));
+        + '<div class="pad">' + supplyOrders(list, 'hq', names, intents, can) + '</div>', liveBadge('/api/supply/overview · 人民币 RMB'));
   }
 
   // ---------- 06 订单管理 ----------
@@ -723,7 +756,7 @@
             E(cnTime(o.createdAt)),
             E(o.paidBusinessDate || '—'),
             '<span class="num price">' + fmt(o.totalFen) + '</span>',
-            refundable.includes(o.status) ? '<button type="button" class="danger" data-refund="' + O(o, 'id') + '">模拟退款</button>' : '<span class="small">—</span>'
+            can('orders:refund') && refundable.includes(o.status) ? '<button type="button" class="danger" data-refund="' + O(o, 'id') + '">模拟退款</button>' : '<span class="small">—</span>'
           ]), '没有符合筛选条件的订单。', ' data-table="orders"') + '</div>', liveBadge('/api/orders · 人民币 RMB'));
   }
 
@@ -771,13 +804,13 @@
           E(x.businessDate || ''), x.allocatedBatchId ? '已入模拟批次' : '待模拟结算',
           '<span class="num price">' + fmt(x.amountFen) + '</span>'
         ]), '所选账期暂无收银流水。', ' data-table="ledger"'), '<span class="pill">人民币 RMB</span>')
-      + section('原料采购资金（B2B，与顾客收银独立）',
+      + (can('supply:read') ? section('原料采购资金（B2B，与顾客收银独立）',
         '<div class="sim-banner"><span class="sim-tag">模拟/演示</span><span>门店向工厂的原料采购款为模拟余额/模拟扫码付款，非真实收款；以下为按采购单只读汇总，不参与顾客收银 T+1 结算。</span></div>'
         + '<div class="grid-3">'
         + kpi('已模拟付款采购单', E(supPaid.length) + ' 单')
         + kpi('采购付款合计', fmt(supPaidFen))
         + kpi('短少/取消模拟冲销合计', fmt(supRefundFen))
-        + '</div>', liveBadge('/api/supply/overview'));
+        + '</div>', liveBadge('/api/supply/overview')) : '');
   }
 
   // ---------- 原型模块（示例数据，未接真实数据） ----------
@@ -806,12 +839,12 @@
     const b = h.banner || {};
     return headerCard('会员营销', h, '顾客端首页宣传（已接本地接口）与会员体系、优惠券活动（界面原型）', { withDate: false })
       + section('首页宣传管理',
-        '<form class="card banner-editor stack" id="banner">'
+        '<form class="card banner-editor stack" id="banner">' + (can('hq:banner') ? '' : '<fieldset disabled><legend>只读 · 无宣传编辑权限</legend>')
         + [['kicker', '眉题'], ['title', '主标题'], ['subtitle', '副标题'], ['cta', '按钮文字']].map(([k, t]) =>
           '<label>' + t + '<input required name="' + k + '" maxlength="80" value="' + O(b, k) + '"></label>').join('')
         + '<label class="check-line"><input type="checkbox" name="active" ' + (b.active ? 'checked' : '') + '> <span>展示顾客端首页品牌横幅</span></label>'
         + '<div><button type="submit" class="primary">保存宣传设置</button></div>'
-        + '</form>', liveBadge('已接本地接口 /api/hq/banner'))
+        + (can('hq:banner') ? '' : '</fieldset>') + '</form>', liveBadge('已接本地接口 /api/hq/banner'))
       + protoBanner('会员等级、积分与优惠券为界面原型；真实微信用户身份认证规划于 v0.6，当前顾客端无会员账户。')
       + protoSection('会员等级', table(
         ['等级', '升级条件（示例）', '权益（示例）', '会员数（示例）'],
@@ -832,7 +865,7 @@
       ['配送员', '配送路线', '—', '—', '—', '配送节点']
     ];
     return headerCard('员工权限', h, '员工账号、角色与数据范围矩阵（v0.5 界面原型）', { withDate: false })
-      + protoBanner('员工权限模块为界面原型。当前真实权限仍由服务端校验：总部账号为全门店管理员、门店账号仅限本店、配送账号仅限配送节点；区域分级与真实 RBAC 规划于 v0.6。')
+      + protoBanner('员工权限模块为界面原型。当前真实权限由服务端已授权角色与数据范围决定；总部管理员不默认拥有资金权限。本模块示例不是授权依据，不修改真实角色。')
       + protoSection('角色权限矩阵（示例）', table(
         ['角色', '数据范围', '订单', '财务', '采购调度', '配送'],
         roles.map(r => r.map(E))
@@ -1192,16 +1225,22 @@
       + '</div>';
   }
 
-  async function render() {
+  async function render(api, check) {
+    if (session && !session.token) clearSensitiveData();
+    showVerification();
     if (session?.token) {
       try {
         const me = await api('/auth/me');
-        if (me.role !== 'hq') clearSensitiveData();
+        check();
+        if (me.authenticated !== true || me.role !== 'hq' || !Array.isArray(me.permissions)) clearSensitiveData();
         else {
-          session = { ...session, ...me };
+          if (portalIdentity(session) !== portalIdentity(me)) resetWorkspace();
+          session = { ...session, ...me, token: session.token };
+          verified = true;
           storage.setItem(SESSION_KEY, JSON.stringify(session));
         }
       } catch {
+        check();
         clearSensitiveData();
       }
     }
@@ -1211,62 +1250,94 @@
       return;
     }
 
-    if (!MODULE_BY_ID[activeModule]) activeModule = 'overview';
+    const modules = visibleModules();
+    if (!modules.length) {
+      screen.innerHTML = blank('当前账号暂无可用总部模块，请联系管理员。');
+      return;
+    }
+    if (!modules.some(m => m.id === activeModule)) {
+      activeModule = modules[0].id;
+      selectedStoreId = null;
+      writeHashModule(activeModule);
+    }
     const [h, s, o, rep] = await Promise.all([
-      api('/hq?date=' + encodeURIComponent(date || cDate())),
-      SUPPLY_MODULES.has(activeModule) ? api('/supply/overview') : null,
-      ORDER_MODULES.has(activeModule) ? api('/orders') : null,
-      REPORT_MODULES.has(activeModule) ? api('/hq/reports' + reportQueryParams()) : null
+      can('hq:read') ? api('/hq?date=' + encodeURIComponent(date || cDate())) : {},
+      can('supply:read') && SUPPLY_MODULES.has(activeModule) ? api('/supply/overview') : null,
+      can('orders:read') && ORDER_MODULES.has(activeModule) ? api('/orders') : null,
+      can('hq:reports') && REPORT_MODULES.has(activeModule) ? api('/hq/reports' + reportQueryParams()) : null
     ]);
+    check();
     screen.innerHTML = hqView(h, s, o, rep);
   }
 
   async function run(f) {
     if (busy) return;
     busy = true;
+    const id = ++generation;
+    const isCurrent = () => id === generation;
+    const { api, check } = scopedPortalApi(() => session?.token || null, isCurrent);
     message.textContent = '';
     try {
-      const msg = await f();
-      await render();
-      message.textContent = msg || '';
+      const msg = await f(api, check);
+      check();
+      const verifying = Boolean(session && !verified);
+      await render(api, check);
+      check();
+      message.textContent = verifying && !verified ? '权限核验失败，请重新登录。' : msg || '';
     } catch (e) {
+      if (!isCurrent()) return;
       if (e.status === 401 || e.status === 403) {
         const diag = await diagnoseAuthError(api, e, { hasSession: Boolean(session?.token), expectedRole: 'hq' });
+        if (!isCurrent()) return;
         if (diag.kind === 'expired') {
           clearSensitiveData();
-          try { await render(); } catch {}
+          try { await render(api, check); } catch {}
+        } else if (diag.kind === 'forbidden') {
+          // A live session may have had its permissions narrowed; replace the view
+          // from the current server authority rather than retaining stale controls.
+          try { await render(api, check); } catch {}
+        } else if (diag.kind === 'unknown') {
+          // A denied action followed by an unverified /me must not leave private
+          // controls and data of a possibly revoked account on screen.
+          clearSensitiveData();
+          screen.innerHTML = loginView();
         }
-        message.textContent = diag.message;
+        if (isCurrent()) message.textContent = diag.message;
       } else {
         message.textContent = e.message;
       }
     } finally {
-      busy = false;
+      if (isCurrent()) busy = false;
     }
   }
+
+  async function logout() {
+    // Logout is never queued behind slow reads or an already submitted mutation.
+    // Revoke exactly the old token and clear the local screen immediately.
+    const oldToken = session?.token;
+    const id = ++generation;
+    busy = false;
+    clearSensitiveData();
+    screen.innerHTML = loginView();
+    let logoutErr = null;
+    try {
+      if (oldToken) await createApi(() => oldToken)('/auth/logout', {});
+    } catch (err) { logoutErr = err; }
+    if (id !== generation) return;
+    message.textContent = logoutErr
+      ? '服务端退出未确认（' + (logoutErr.message || '网络异常') + '），已清除本机登录凭证与敏感数据；请在网络恢复后核查或重新登录再退出。'
+      : '已退出总部登录。';
+  }
+
 
   document.addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b || (b.type === 'submit' && b.form) || b.disabled) return;
-    if (b.id === 'logout-btn') {
-      return run(async () => {
-        let logoutErr = null;
-        try {
-          await api('/auth/logout', {});
-        } catch (err) {
-          logoutErr = err;
-        }
-        clearSensitiveData();
-        if (logoutErr) {
-          return '服务端退出未确认（' + (logoutErr.message || '网络异常') + '），已清除本机登录凭证与敏感数据；请在网络恢复后核查或重新登录再退出。';
-        }
-        return '已退出总部登录。';
-      });
-    }
+    if (b.id === 'logout-btn') return logout();
     const d = b.dataset || {};
-    if (!session) return;
+    if (!verified) return;
     if (d.nav) {
-      if (!MODULE_BY_ID[d.nav]) return;
+      if (!visibleModules().some(m => m.id === d.nav)) return;
       return run(() => {
         activeModule = d.nav;
         selectedStoreId = null;
@@ -1293,8 +1364,8 @@
       });
     }
     if (d.exportCsv) {
-      return run(async () => {
-        const out = await downloadReportCsv(d.exportCsv);
+      return run(async (api, check) => {
+        const out = await downloadReportCsv(d.exportCsv, check);
         return '已导出 CSV 报表（模拟/演示 · 人民币元）：' + out.filename;
       });
     }
@@ -1307,27 +1378,30 @@
     if (b.id === 'back-hq' || d.backHq) {
       return run(() => { selectedStoreId = null; });
     }
-    if (d.refund && confirm('确认执行模拟退款？本操作不产生真实资金变动。')) return run(async () => {
+    if (d.refund && confirm('确认执行模拟退款？本操作不产生真实资金变动。')) return run(async (api, check) => {
+      demand('orders:refund');
       const refunded = await api('/orders/' + encodeURIComponent(d.refund) + '/refund', {});
       return refunded.inventoryRestored
         ? '已完成模拟退款（未制作订单，原料库存已自动回补）。'
         : '已完成模拟退款（已制作/已完成订单仅记财务退款，原料库存不自动回补）。';
     });
-    if (b.id === 'settle') return run(async () => {
+    if (b.id === 'settle') return run(async (api, check) => {
+      demand('hq:settle');
       const r = await api('/hq/settle', { date: cDate() });
       return '模拟结算已完成，生成 ' + (r.batches?.length || 0) + ' 条模拟批次。';
     });
   });
 
   document.addEventListener('click', e => {
-    if (!session) return;
+    if (!verified) return;
     const b = e.target.closest('[data-supply]');
     if (!b) return;
     const [action, nodeId] = b.dataset.supply.split(':');
+    if (!supplyActionAllowed(can, action)) return;
     const id = b.dataset.id;
     const rootPath = '/supply/orders/' + encodeURIComponent(id);
     if (action === 'approve') {
-      return run(async () => {
+      return run(async (api, check) => {
         await api(rootPath + '/approval', { action: 'approve' });
         return '采购单已批准，门店现可执行模拟付款。';
       });
@@ -1335,7 +1409,7 @@
     if (action === 'reject') {
       const reason = prompt('请填写驳回原因（必填，门店可见）');
       if (!reason || !String(reason).trim()) return;
-      return run(async () => {
+      return run(async (api, check) => {
         await api(rootPath + '/approval', { action: 'reject', reason: String(reason).trim() });
         return '采购单已驳回，门店可查看驳回原因。';
       });
@@ -1348,7 +1422,7 @@
       );
       if (!note || !String(note).trim()) return;
       if (action === 'offset_confirmed' && !confirm('确认按实收差额执行模拟冲销退款（非真实资金）？')) return;
-      return run(async () => {
+      return run(async (api, check) => {
         await api(rootPath + '/discrepancy', { action, note: String(note).trim() });
         return action === 'offset_confirmed'
           ? '差异单已确认冲销（模拟退款已登记）。'
@@ -1365,7 +1439,7 @@
       if (!note) return;
     }
     if (action === 'refund_shortage' && !confirm('确认按实收差额执行模拟退款？')) return;
-    return run(async () => {
+    return run(async (api, check) => {
       await api(rootPath + '/dispatch', {
         action: action === 'refund_shortage' ? 'resolve_issue' : action,
         nodeId,
@@ -1377,7 +1451,7 @@
   }, true);
 
   document.addEventListener('change', e => {
-    if (!session) return;
+    if (!verified) return;
     const t = e.target;
     if (t?.id === 'date' && t.value) return run(() => { date = t.value; });
     const key = { 'order-store-filter': 'storeId', 'order-status-filter': 'status', 'order-channel-filter': 'channel' }[t?.id];
@@ -1391,19 +1465,23 @@
     const f = e.target;
     const fd = new FormData(f);
     if (f.id === 'hq-login') {
-      return run(async () => {
+      return run(async (api, check) => {
         const res = await api('/auth/hq/login', {
           username: String(fd.get('username') || ''),
           password: String(fd.get('password') || '')
         });
+        verified = false;
+        resetWorkspace();
         saveSession(res);
+        showVerification();
         return '已登录总部运营端。';
       });
     }
     if (f.id === 'banner') {
-      if (!session) return;
-      return run(async () => {
+      if (!verified) return;
+      return run(async (api, check) => {
         const payload = Object.fromEntries([...fd.entries()].filter(([k]) => k !== 'active').concat([['active', fd.has('active')]]));
+        demand('hq:banner');
         await api('/hq/banner', payload);
         return '首页宣传横幅已保存。';
       });

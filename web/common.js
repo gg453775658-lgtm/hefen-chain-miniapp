@@ -124,6 +124,40 @@
     };
   }
 
+  // UI capability checks are driven only by the server's current /auth/me.
+  // Never infer a permission from a portal name or cache.
+  const hasPermission = (me, permission) => Array.isArray(me?.permissions)
+    && me.permissions.includes(permission);
+  const portalIdentity = me => JSON.stringify([
+    me?.userId, me?.role, me?.storeId, ...(Array.isArray(me?.permissions) ? [...me.permissions].sort() : [])
+  ]);
+
+  // A run's async work cannot use or write into a subsequent login/session.
+  function scopedPortalApi(getToken, isCurrent) {
+    const raw = createApi(getToken);
+    const check = () => {
+      if (!isCurrent()) throw Object.assign(Error('会话已切换'), { code: 'PORTAL_SCOPE_CHANGED' });
+    };
+    const api = async (...args) => {
+      check();
+      const result = await raw(...args);
+      check();
+      return result;
+    };
+    return { api, check };
+  }
+
+  function supplyActionAllowed(can, action) {
+    const verb = action.split(':')[0];
+    if (['wallet', 'qr_intent', 'qr_confirm'].includes(verb)) return can('procurement:pay');
+    if (verb === 'cancel') return can('procurement:cancel');
+    if (['approve', 'reject'].includes(verb)) return can('procurement:approve');
+    if (verb === 'offset_confirmed' || verb === 'refund_shortage') return can('procurement:discrepancy') && can('procurement:discrepancy_offset');
+    if (verb === 'reshipped') return can('procurement:discrepancy');
+    return ['pack', 'dispatch', 'arrive', 'deliver', 'exception', 'resolve_issue'].includes(verb)
+      && can('procurement:dispatch');
+  }
+
   async function diagnoseAuthError(api, err, { hasSession, expectedRole }) {
     if (!hasSession) {
       return { kind: 'unauthenticated', message: err?.message || '请求失败' };
@@ -438,7 +472,7 @@
     return '自提';
   }
 
-  function orderCards(xs, role, names) {
+  function orderCards(xs, role, names, can = () => true) {
     const next = {
       paid: ['preparing', '开始制作'],
       preparing: ['ready', '通知取餐'],
@@ -469,10 +503,10 @@
         + (o.note ? '<p class="small">备注：' + O(o, 'note') + '</p>' : '')
         + (o.createdAt ? '<p class="small">下单时间：' + E(cnTime(o.createdAt)) + '</p>' : '')
         + '<div class="row">'
-        + (role === 'store' && next[o.status]
+        + (role === 'store' && can('orders:status') && next[o.status]
           ? '<button type="button" class="primary" data-status="' + next[o.status][0] + '" data-id="' + O(o, 'id') + '">' + next[o.status][1] + '</button>'
           : '')
-        + (role && ['paid', 'preparing', 'ready', 'completed'].includes(o.status)
+        + (role && can('orders:refund') && ['paid', 'preparing', 'ready', 'completed'].includes(o.status)
           ? '<button type="button" class="danger" data-refund="' + O(o, 'id') + '">模拟退款</button>'
           : '')
         + (!role && o.status === 'pending_payment'
@@ -597,7 +631,8 @@
     return { html, doneCount };
   }
 
-  function supplyOrders(xs, actor, names, intents) {
+  function supplyOrders(xs, actor, names, intents, can = () => true) {
+    const actionButton = (action, ...args) => supplyActionAllowed(can, action) ? supplyButton(action, ...args) : '';
     if (!xs?.length) return blank('暂无原料采购单。');
     return '<div class="stack">' + xs.map(o => {
       if (o.paymentIntentId) intents[o.id] = o.paymentIntentId;
@@ -618,14 +653,14 @@
       let actions = '';
       if (actor === 'store') {
         if (approval === 'approved' && pay === 'unpaid' && !terminal) {
-          actions = supplyButton('wallet', o.id, '余额模拟付款', 'primary')
-            + supplyButton('qr_intent', o.id, '生成扫码付款单')
-            + ((intents[o.id] || o.paymentIntentId) ? supplyButton('qr_confirm', o.id, '确认模拟扫码已付款', 'primary') : '')
-            + supplyButton('cancel', o.id, '取消采购', 'ghost');
+          actions = actionButton('wallet', o.id, '余额模拟付款', 'primary')
+            + actionButton('qr_intent', o.id, '生成扫码付款单')
+            + ((intents[o.id] || o.paymentIntentId) ? actionButton('qr_confirm', o.id, '确认模拟扫码已付款', 'primary') : '')
+            + actionButton('cancel', o.id, '取消采购', 'ghost');
         } else if (approval === 'pending' && pay === 'unpaid' && !cancelled) {
-          actions = supplyButton('cancel', o.id, '取消采购', 'ghost');
+          actions = actionButton('cancel', o.id, '取消采购', 'ghost');
         }
-        if (ds === 'delivered') {
+        if (ds === 'delivered' && can('procurement:receipt')) {
           actions += '<form class="receipt stack card" style="width:100%;margin-top:8px" data-id="' + O(o, 'id') + '">'
             + '<b>门店到货实收确认</b>'
             + '<div class="grid">'
@@ -644,7 +679,7 @@
             + '<button type="submit" class="primary">确认签收并入库</button>'
             + '</form>';
         }
-        if (o.discrepancy && o.discrepancy.status === 'reship_pending') {
+        if (o.discrepancy && o.discrepancy.status === 'reship_pending' && can('procurement:receipt')) {
           actions += '<form class="receipt reship-receipt stack card" style="width:100%;margin-top:8px" data-id="' + O(o, 'id') + '" data-reship="1">'
             + '<b>补发到货验收与入库（待门店签收）</b>'
             + '<div class="grid">'
@@ -657,33 +692,33 @@
             + '</form>';
         }
         if (pay === 'paid' && ds === 'await_dispatch') {
-          actions += supplyButton('cancel', o.id, '取消并模拟退款', 'danger');
+          actions += actionButton('cancel', o.id, '取消并模拟退款', 'danger');
         }
       } else if (actor === 'hq') {
         if (approval === 'pending' && !cancelled) {
-          actions += supplyButton('approve', o.id, '批准采购', 'primary')
-            + supplyButton('reject', o.id, '驳回采购', 'danger');
+          actions += actionButton('approve', o.id, '批准采购', 'primary')
+            + actionButton('reject', o.id, '驳回采购', 'danger');
         }
         if (approval === 'approved' && pay === 'paid' && !terminal) {
-          if (ds === 'await_dispatch' || ds === 'pending') actions += supplyButton('pack', o.id, '确认备货', 'primary');
-          if (ds === 'packed') actions += supplyButton('dispatch', o.id, '发车配送', 'primary');
+          if (ds === 'await_dispatch' || ds === 'pending') actions += actionButton('pack', o.id, '确认备货', 'primary');
+          if (ds === 'packed') actions += actionButton('dispatch', o.id, '发车配送', 'primary');
           if (ds === 'in_transit') {
             const node = route[1];
             const passed = node && events.some(ev => ev.type === 'arrived' && ev.nodeId === node.id);
-            if (passed) actions += supplyButton('deliver', o.id, '标记送达', 'primary');
-            else if (node) actions += supplyButton('arrive:' + node.id, o.id, '抵达 ' + node.name, 'primary');
+            if (passed) actions += actionButton('deliver', o.id, '标记送达', 'primary');
+            else if (node) actions += actionButton('arrive:' + node.id, o.id, '抵达 ' + node.name, 'primary');
           }
           if (['packed', 'in_transit', 'delivered'].includes(ds) && (!o.issue || o.issueResolution)) {
-            actions += supplyButton('exception', o.id, '登记配送异常', 'danger');
+            actions += actionButton('exception', o.id, '登记配送异常', 'danger');
           }
         }
         if (o.discrepancy && o.discrepancy.status === 'pending') {
           if (pay === 'paid') {
-            actions += supplyButton('offset_confirmed', o.id, '确认冲销（模拟退款）', 'danger');
+            actions += actionButton('offset_confirmed', o.id, '确认冲销（模拟退款）', 'danger');
           }
-          actions += supplyButton('reshipped', o.id, '标记已补发', 'primary');
+          actions += actionButton('reshipped', o.id, '标记已补发', 'primary');
         } else if (o.issue && !o.discrepancy && !o.issueResolution) {
-          actions += supplyButton('resolve_issue', o.id, '记录异常结论');
+          actions += actionButton('resolve_issue', o.id, '记录异常结论');
         }
       }
 
@@ -803,7 +838,8 @@
   root.HF = {
     fmt, E, O, rowsOf, uuid, cDate, cnTime, state, eventState, supplyState,
     approvalState, discrepancyType, discrepancyState,
-    createApi, diagnoseAuthError, safeStorage, section, blank, heroArt, dishArt,
+    createApi, diagnoseAuthError, hasPermission, portalIdentity, scopedPortalApi, supplyActionAllowed,
+    safeStorage, section, blank, heroArt, dishArt,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,
     diningLabel, orderCards, formatStockQty, inventoryView, supplyOrders
   };

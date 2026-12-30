@@ -1,7 +1,7 @@
 'use strict';
 (function initStore(root) {
   const {
-    fmt, E, O, rowsOf, uuid, cnTime, createApi, diagnoseAuthError, safeStorage, section,
+    fmt, E, O, rowsOf, uuid, cnTime, createApi, diagnoseAuthError, hasPermission, portalIdentity, scopedPortalApi, supplyActionAllowed, safeStorage, section,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,
     orderCards, formatStockQty, inventoryView, supplyOrders
   } = root.HF;
@@ -25,7 +25,12 @@
     if (raw) session = JSON.parse(raw);
   } catch { session = null; }
 
-  const api = createApi(() => session?.token || null);
+  let verified = false;
+  let generation = 0;
+  const can = permission => verified && hasPermission(session, permission);
+  const demand = (...permissions) => {
+    if (!permissions.every(can)) throw Object.assign(Error('当前操作权限不足'), { status: 403 });
+  };
 
   let stores = [];
   let catalog = null;
@@ -48,6 +53,11 @@
 
   function clearSensitiveData() {
     saveSession(null);
+    verified = false;
+    resetWorkspace();
+  }
+
+  function resetWorkspace() {
     catalog = null;
     cart = [];
     diningType = 'pickup';
@@ -66,9 +76,21 @@
       sessionBar.innerHTML = '<span class="small">请先登录门店账号</span>';
       return;
     }
+    if (!verified) {
+      sessionBar.innerHTML = '<span class="small" role="status">正在核验权限</span>'
+        + '<button type="button" class="ghost" id="logout-btn">退出登录</button>';
+      return;
+    }
     sessionBar.innerHTML = '<span class="pill">' + E(session.storeName || names(session.storeId)) + '</span>'
       + '<span class="small">操作员：' + E(session.username) + '</span>'
       + '<button type="button" class="ghost" id="logout-btn">退出登录</button>';
+  }
+
+  function showVerification() {
+    if (session?.token && !verified) {
+      renderSessionBar();
+      screen.innerHTML = '<div class="auth-wrap"><div class="card auth-card stack" role="status">正在核验权限，请稍候。</div></div>';
+    }
   }
 
   function loginView() {
@@ -156,7 +178,7 @@
       + '<div class="grid">' + walletView(p.wallet) + quoteView(p.quote) + '</div>'
       + storePayablesCard(p.accountsPayable)
       + inventoryView(p.inventory, names)
-      + '<form id="purchase" class="stack">'
+      + (can('procurement:create') ? '<form id="purchase" class="stack">'
       + '<div class="grid">'
       + procProducts.map(x => {
         const qty = Math.max(0, Math.min(99, Math.floor(Number(proc[x.id] || 0))));
@@ -185,9 +207,9 @@
       + '</div>'
       + '<button type="submit" class="primary" data-proc-submit>提交门店采购单 · ' + fmt(totalFen) + '</button>'
       + '</div>'
-      + '</form>'
+      + '</form>' : '')
       + '<div class="section-head pad"><h3>本店采购记录</h3><span class="soft">实时展示总部审批状态、驳回原因、差异处理进度与配送 5 节点 · 人民币 RMB</span></div>'
-      + supplyOrders(p.orders, 'store', names, intents)
+      + supplyOrders(p.orders, 'store', names, intents, can)
       + '</div>';
   }
 
@@ -268,9 +290,9 @@
       + '</div>'
       + '<span class="small">打烊后顾客端显示已打烊并由服务端强制拦截下单；仅当前已登录本店账号可切换。</span>'
       + '</div>'
-      + '<button type="button" class="' + (isOpen ? 'danger' : 'primary') + '" data-store-open="' + (isOpen ? 'false' : 'true') + '">'
+      + (can('store:status') ? '<button type="button" class="' + (isOpen ? 'danger' : 'primary') + '" data-store-open="' + (isOpen ? 'false' : 'true') + '">'
       + (isOpen ? '暂停营业（打烊）' : '恢复营业')
-      + '</button>'
+      + '</button>' : '')
       + '</div>'
       + '<div class="grid">'
       + items.map(p => {
@@ -290,16 +312,18 @@
           + (soldOutToppings.length ? '<span class="small">售罄配菜：' + E(soldOutToppings.join('、')) + '</span>' : '')
           + '</div>'
           + '</div>'
-          + '<button type="button" class="' + (manual ? 'primary' : 'danger') + '" data-soldout-product="' + O(p, 'id') + '" data-soldout-next="' + (manual ? 'false' : 'true') + '">'
+          + (can('store:soldout') ? '<button type="button" class="' + (manual ? 'primary' : 'danger') + '" data-soldout-product="' + O(p, 'id') + '" data-soldout-next="' + (manual ? 'false' : 'true') + '">'
           + (manual ? '恢复售卖' : '标记售罄')
-          + '</button>'
+          + '</button>' : '')
           + '</div>';
       }).join('')
       + '</div>'
       + '</div>';
   }
 
-  async function render() {
+  async function render(api, check) {
+    if (session && !session.token) clearSensitiveData();
+    showVerification();
     if (!stores.length) {
       const s = await api('/stores');
       stores = rowsOf(s.stores);
@@ -307,13 +331,17 @@
     if (session?.token) {
       try {
         const me = await api('/auth/me');
-        if (me.role !== 'store' || !me.storeId) {
+        check();
+        if (me.authenticated !== true || me.role !== 'store' || !me.storeId || !Array.isArray(me.permissions)) {
           clearSensitiveData();
         } else {
-          session = { ...session, ...me };
+          if (portalIdentity(session) !== portalIdentity(me)) resetWorkspace();
+          session = { ...session, ...me, token: session.token };
+          verified = true;
           storage.setItem(SESSION_KEY, JSON.stringify(session));
         }
       } catch {
+        check();
         clearSensitiveData();
       }
     }
@@ -324,11 +352,18 @@
     }
 
     const storeId = session.storeId;
-    catalog = await api('/catalog?storeId=' + encodeURIComponent(storeId));
-    const [k, p] = await Promise.all([
-      api('/orders?storeId=' + encodeURIComponent(storeId)),
-      api('/procurement')
+    const [cat, k, p] = await Promise.all([
+      api('/catalog?storeId=' + encodeURIComponent(storeId)),
+      can('orders:read') ? api('/orders?storeId=' + encodeURIComponent(storeId)) : null,
+      can('procurement:read') ? api('/procurement') : null
     ]);
+    check();
+    catalog = cat;
+    if (!catalog || catalog.store?.id !== storeId) {
+      clearSensitiveData();
+      screen.innerHTML = loginView();
+      throw Error('门店信息已变化，请重新登录。');
+    }
     const storeClosed = catalog.isOpen === false;
     screen.innerHTML = '<div class="card store-bar">'
       + '<div class="store-bar-left">'
@@ -342,72 +377,111 @@
       + '<span class="sim-tag">模拟/演示 · 人民币 RMB</span>'
       + '</div>'
       + '</div>'
-      + section('本店低库存提醒', lowStockPanel(p.inventory), '<span class="pill">仅限本店 · 安全阈值联动</span>')
-      + section('入库批次记录与保质期预警（模拟）', batchPanel(p.inventory), '<span class="pill">全量批次临期3天提醒 · 入库记录</span>')
-      + section('营业状态与菜品售罄（仅本店操作）', storeOpsPanel(catalog), '<span class="pill">服务端强制拦截</span>')
-      + section('后厨订单 · 本店接单', orderCards(k.orders, 'store', names), '<span class="pill">含取餐号与堂食桌号/自提 · 人民币 RMB</span>')
-      + section('工厂采购商城', procurement(p), '<span class="sim-tag">模拟余额/模拟扫码付款（非真实收款） · 人民币 RMB</span>')
-      + '<details id="pos" class="pad" ' + (posOpen ? 'open' : '') + '>'
+      + (p ? section('本店低库存提醒', lowStockPanel(p.inventory), '<span class="pill">仅限本店 · 安全阈值联动</span>')
+        + section('入库批次记录与保质期预警（模拟）', batchPanel(p.inventory), '<span class="pill">全量批次临期3天提醒 · 入库记录</span>') : '')
+      + (can('store:ops_read') ? section('营业状态与菜品售罄（仅本店操作）', storeOpsPanel(catalog), '<span class="pill">服务端强制拦截</span>') : '')
+      + (k ? section('后厨订单 · 本店接单', orderCards(k.orders, 'store', names, can), '<span class="pill">含取餐号与堂食桌号/自提 · 人民币 RMB</span>') : '')
+      + (p ? section('工厂采购商城', procurement(p), '<span class="sim-tag">模拟余额/模拟扫码付款（非真实收款） · 人民币 RMB</span>') : '')
+      + (can('orders:create') && can('orders:pay') ? '<details id="pos" class="pad" ' + (posOpen ? 'open' : '') + '>'
       + '<summary>线下柜台开单 · 模拟收银（非真实收款 · 人民币 RMB）</summary>'
       + '<div class="pad">' + menuGrid(catalog) + cartSection(cart, { inSidebar: false, submitLabel: '线下模拟收银（非真实收款）', diningType, tableNo, storeClosed, catalog }) + '</div>'
-      + '</details>';
+      + '</details>' : '');
   }
 
   async function run(f) {
     if (busy) return;
     busy = true;
+    const id = ++generation;
+    const isCurrent = () => id === generation;
+    const { api, check } = scopedPortalApi(() => session?.token || null, isCurrent);
     message.textContent = '';
     try {
-      const msg = await f();
-      await render();
-      message.textContent = msg || '';
+      const msg = await f(api, check);
+      check();
+      const verifying = Boolean(session && !verified);
+      await render(api, check);
+      check();
+      message.textContent = verifying && !verified ? '权限核验失败，请重新登录。' : msg || '';
     } catch (e) {
+      if (!isCurrent()) return;
       if (e.status === 401 || e.status === 403) {
         const diag = await diagnoseAuthError(api, e, { hasSession: Boolean(session?.token), expectedRole: 'store' });
+        if (!isCurrent()) return;
         if (diag.kind === 'expired') {
           clearSensitiveData();
-          try { await render(); } catch {}
+          try { await render(api, check); } catch {}
+        } else if (diag.kind === 'forbidden') {
+          // A live session may have had its permissions narrowed; replace the view
+          // from the current server authority rather than retaining stale controls.
+          try { await render(api, check); } catch {}
+        } else if (diag.kind === 'unknown') {
+          // A denied action followed by an unverified /me must not leave private
+          // controls and data of a possibly revoked account on screen.
+          clearSensitiveData();
+          screen.innerHTML = loginView();
         }
-        message.textContent = diag.message;
+        if (isCurrent()) message.textContent = diag.message;
       } else if (['INSUFFICIENT_STOCK', 'STORE_CLOSED', 'PRODUCT_SOLD_OUT'].includes(e.code)) {
-        try { await render(); } catch {}
-        message.textContent = e.message;
+        // Refresh current catalog and cart availability after a business rejection.
+        // This must not revive the departed store/identity or its old error message.
+        const identity = portalIdentity(session);
+        try { await render(api, check); } catch {}
+        if (isCurrent() && verified && portalIdentity(session) === identity) {
+          message.textContent = e.message;
+        }
       } else {
         message.textContent = e.message;
       }
     } finally {
-      busy = false;
+      if (isCurrent()) busy = false;
     }
   }
+
+  async function logout() {
+    // Logout is never queued behind slow reads or an already submitted mutation.
+    // Revoke exactly the old token and clear the local screen immediately.
+    const oldToken = session?.token;
+    const id = ++generation;
+    busy = false;
+    clearSensitiveData();
+    screen.innerHTML = loginView();
+    let logoutErr = null;
+    try {
+      if (oldToken) await createApi(() => oldToken)('/auth/logout', {});
+    } catch (err) { logoutErr = err; }
+    if (id !== generation) return;
+    // On a cached-token startup the public store list may still have been in
+    // flight. Refill the logout page without letting that old run write it.
+    if (!stores.length) {
+      try {
+        const list = await createApi(() => null)('/stores');
+        if (id !== generation) return;
+        stores = rowsOf(list.stores);
+        screen.innerHTML = loginView();
+      } catch {}
+    }
+    if (id !== generation) return;
+    message.textContent = logoutErr
+      ? '服务端退出未确认（' + (logoutErr.message || '网络异常') + '），已清除本机登录凭证与敏感数据；请在网络恢复后核查或重新登录再退出。'
+      : '已退出门店登录。';
+  }
+
 
   document.addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b || (b.type === 'submit' && b.form && !b.dataset.minus && !b.dataset.plus && !b.dataset.procStep)) return;
-    if (b.id === 'logout-btn') {
-      return run(async () => {
-        let logoutErr = null;
-        try {
-          await api('/auth/logout', {});
-        } catch (err) {
-          logoutErr = err;
-        }
-        clearSensitiveData();
-        if (logoutErr) {
-          return '服务端退出未确认（' + (logoutErr.message || '网络异常') + '），已清除本机登录凭证与敏感数据；请在网络恢复后核查或重新登录再退出。';
-        }
-        return '已退出门店登录。';
-      });
-    }
+    if (b.id === 'logout-btn') return logout();
     const d = b.dataset || {};
-    if (d.minus !== undefined) return run(() => {
+    if (!verified) return;
+    if (can('orders:create') && can('orders:pay') && d.minus !== undefined) return run(() => {
       const n = Number(d.minus);
       if (cart[n] && --cart[n].qty <= 0) cart.splice(n, 1);
     });
-    if (d.plus !== undefined) return run(() => {
+    if (can('orders:create') && can('orders:pay') && d.plus !== undefined) return run(() => {
       const n = Number(d.plus);
       if (cart[n] && cart[n].qty < 20) cart[n].qty++;
     });
-    if (d.procStep !== undefined && d.procId) {
+    if (can('procurement:create') && d.procStep !== undefined && d.procId) {
       const id = d.procId;
       const nextQty = Math.max(0, Math.min(99, Math.floor(Number(proc[id] || 0)) + Number(d.procStep)));
       proc[id] = nextQty;
@@ -415,21 +489,25 @@
       syncProcurementSummary();
       return;
     }
-    if (d.storeOpen !== undefined) return run(async () => {
+    if (d.storeOpen !== undefined) return run(async (api, check) => {
+      demand('store:status');
       const isOpen = d.storeOpen === 'true';
       await api('/store/status', { storeId: session.storeId, isOpen });
       return isOpen ? '已恢复本店营业，顾客端可正常下单。' : '本店已设为打烊，顾客端已拦截下单。';
     });
-    if (d.soldoutProduct) return run(async () => {
+    if (d.soldoutProduct) return run(async (api, check) => {
+      demand('store:soldout');
       const soldOut = d.soldoutNext === 'true';
       await api('/store/sold-out', { storeId: session.storeId, productId: d.soldoutProduct, soldOut });
       return soldOut ? '已将该菜品标记为手动售罄，顾客端已拦截下单。' : '已恢复该菜品售卖。';
     });
-    if (d.status) return run(async () => {
+    if (d.status) return run(async (api, check) => {
+      demand('orders:status');
       await api('/orders/' + encodeURIComponent(d.id) + '/status', { status: d.status });
       return '订单状态已更新。';
     });
-    if (d.refund && confirm('确认执行模拟退款？本操作不产生真实资金变动。')) return run(async () => {
+    if (d.refund && confirm('确认执行模拟退款？本操作不产生真实资金变动。')) return run(async (api, check) => {
+      demand('orders:refund');
       const refunded = await api('/orders/' + encodeURIComponent(d.refund) + '/refund', {});
       return refunded.inventoryRestored
         ? '已完成模拟退款（未制作订单，原料库存已自动回补）。'
@@ -438,6 +516,7 @@
   });
 
   document.addEventListener('click', e => {
+    if (!verified) return;
     const b = e.target.closest('[data-supply]');
     if (!b) return;
     const [action] = b.dataset.supply.split(':');
@@ -445,7 +524,8 @@
     if (!['wallet', 'qr_intent', 'qr_confirm', 'cancel'].includes(action)) return;
     if (action === 'cancel' && !confirm('确认取消该采购单？')) return;
     const rootPath = '/supply/orders/' + encodeURIComponent(id);
-    return run(async () => {
+    return run(async (api, check) => {
+      if (!supplyActionAllowed(can, action)) throw Object.assign(Error('当前操作权限不足'), { status: 403 });
       const r = await api(
         rootPath + (action === 'cancel' ? '/cancel' : '/pay'),
         action === 'cancel' ? {} : { action, ...(action === 'qr_confirm' ? { intentId: intents[id] } : {}) }
@@ -464,6 +544,7 @@
   }, true);
 
   document.addEventListener('input', e => {
+    if (!verified) return;
     const t = e.target;
     if (t?.name === 'tableNo') {
       tableNo = String(t.value || '').slice(0, 20);
@@ -477,12 +558,13 @@
   });
 
   document.addEventListener('change', e => {
+    if (!verified) return;
     const t = e.target;
     if (!t) return;
-    if (t.name === 'diningType' && (t.value === 'dine_in' || t.value === 'pickup')) {
+    if (can('orders:create') && can('orders:pay') && t.name === 'diningType' && (t.value === 'dine_in' || t.value === 'pickup')) {
       return run(() => { diningType = t.value; });
     }
-    if (t.dataset?.proc) {
+    if (can('procurement:create') && t.dataset?.proc) {
       const val = Math.max(0, Math.min(99, Math.floor(Number(t.value || 0))));
       proc[t.dataset.proc] = Number.isFinite(val) ? val : 0;
       t.value = String(proc[t.dataset.proc]);
@@ -498,23 +580,26 @@
     const f = e.target;
     const fd = new FormData(f);
     if (f.id === 'store-login') {
-      return run(async () => {
+      return run(async (api, check) => {
         const res = await api('/auth/store/login', {
           storeId: String(fd.get('storeId') || ''),
           username: String(fd.get('username') || ''),
           password: String(fd.get('password') || '')
         });
+        verified = false;
+        resetWorkspace();
         saveSession(res);
-        cart = [];
-        proc = {};
+        showVerification();
         return '已登录门店工作台：' + (res.storeName || res.storeId);
       });
     }
+    if (!verified) return;
     if (f.matches('.add')) {
-      return run(() => addCartItem(cart, catalog, f, fd));
+      return run(() => { demand('orders:create', 'orders:pay'); return addCartItem(cart, catalog, f, fd); });
     }
     if (f.id === 'checkout') {
-      return run(async () => {
+      return run(async (api, check) => {
+        demand('orders:create', 'orders:pay');
         const chosenDiningType = String(fd.get('diningType') || diningType || 'pickup');
         const chosenTableNo = chosenDiningType === 'dine_in'
           ? String(fd.get('tableNo') ?? tableNo ?? '').trim()
@@ -542,7 +627,8 @@
       });
     }
     if (f.id === 'purchase') {
-      return run(async () => {
+      return run(async (api, check) => {
+        demand('procurement:create');
         const items = Object.entries(proc).filter(([, qty]) => qty > 0).map(([productId, qty]) => ({ productId, qty }));
         if (!items.length) throw Error('请先填写采购数量。');
         await api('/procurement', { items, requestId: uuid() });
@@ -557,7 +643,8 @@
       const items = [...fd.entries()]
         .filter(([k]) => k !== 'note' && k !== 'issueType')
         .map(([productId, n]) => ({ productId, acceptedQty: Number(n) }));
-      return run(async () => {
+      return run(async (api, check) => {
+        demand('procurement:receipt');
         const payload = isReship
           ? { items, note, receiptStage: 'reship' }
           : { items, note, receiptStage: 'initial', ...(issueType ? { issueType } : {}) };
