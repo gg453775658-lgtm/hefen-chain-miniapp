@@ -76,9 +76,21 @@
       sessionBar.innerHTML = '<span class="small">请先登录门店账号</span>';
       return;
     }
+    if (!verified) {
+      sessionBar.innerHTML = '<span class="small" role="status">正在核验权限</span>'
+        + '<button type="button" class="ghost" id="logout-btn">退出登录</button>';
+      return;
+    }
     sessionBar.innerHTML = '<span class="pill">' + E(session.storeName || names(session.storeId)) + '</span>'
       + '<span class="small">操作员：' + E(session.username) + '</span>'
       + '<button type="button" class="ghost" id="logout-btn">退出登录</button>';
+  }
+
+  function showVerification() {
+    if (session?.token && !verified) {
+      renderSessionBar();
+      screen.innerHTML = '<div class="auth-wrap"><div class="card auth-card stack" role="status">正在核验权限，请稍候。</div></div>';
+    }
   }
 
   function loginView() {
@@ -310,6 +322,8 @@
   }
 
   async function render(api, check) {
+    if (session && !session.token) clearSensitiveData();
+    showVerification();
     if (!stores.length) {
       const s = await api('/stores');
       stores = rowsOf(s.stores);
@@ -384,9 +398,10 @@
     try {
       const msg = await f(api, check);
       check();
+      const verifying = Boolean(session && !verified);
       await render(api, check);
       check();
-      message.textContent = msg || '';
+      message.textContent = verifying && !verified ? '权限核验失败，请重新登录。' : msg || '';
     } catch (e) {
       if (!isCurrent()) return;
       if (e.status === 401 || e.status === 403) {
@@ -406,6 +421,14 @@
           screen.innerHTML = loginView();
         }
         if (isCurrent()) message.textContent = diag.message;
+      } else if (['INSUFFICIENT_STOCK', 'STORE_CLOSED', 'PRODUCT_SOLD_OUT'].includes(e.code)) {
+        // Refresh current catalog and cart availability after a business rejection.
+        // This must not revive the departed store/identity or its old error message.
+        const identity = portalIdentity(session);
+        try { await render(api, check); } catch {}
+        if (isCurrent() && verified && portalIdentity(session) === identity) {
+          message.textContent = e.message;
+        }
       } else {
         message.textContent = e.message;
       }
@@ -426,6 +449,17 @@
     try {
       if (oldToken) await createApi(() => oldToken)('/auth/logout', {});
     } catch (err) { logoutErr = err; }
+    if (id !== generation) return;
+    // On a cached-token startup the public store list may still have been in
+    // flight. Refill the logout page without letting that old run write it.
+    if (!stores.length) {
+      try {
+        const list = await createApi(() => null)('/stores');
+        if (id !== generation) return;
+        stores = rowsOf(list.stores);
+        screen.innerHTML = loginView();
+      } catch {}
+    }
     if (id !== generation) return;
     message.textContent = logoutErr
       ? '服务端退出未确认（' + (logoutErr.message || '网络异常') + '），已清除本机登录凭证与敏感数据；请在网络恢复后核查或重新登录再退出。'
@@ -552,9 +586,10 @@
           username: String(fd.get('username') || ''),
           password: String(fd.get('password') || '')
         });
-        resetWorkspace();
         verified = false;
+        resetWorkspace();
         saveSession(res);
+        showVerification();
         return '已登录门店工作台：' + (res.storeName || res.storeId);
       });
     }

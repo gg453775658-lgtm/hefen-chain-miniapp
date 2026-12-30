@@ -173,9 +173,21 @@
       sessionBar.innerHTML = '<span class="small">请先登录总部账号</span>';
       return;
     }
+    if (!verified) {
+      sessionBar.innerHTML = '<span class="small" role="status">正在核验权限</span>'
+        + '<button type="button" class="ghost" id="logout-btn">退出登录</button>';
+      return;
+    }
     sessionBar.innerHTML = '<span class="pill pill-ink">总部账号</span>'
       + '<span class="small">账号：' + E(session.username) + '</span>'
       + '<button type="button" class="ghost" id="logout-btn">退出登录</button>';
+  }
+
+  function showVerification() {
+    if (session?.token && !verified) {
+      renderSessionBar();
+      screen.innerHTML = '<div class="auth-wrap"><div class="card auth-card stack" role="status">正在核验权限，请稍候。</div></div>';
+    }
   }
 
   function loginView() {
@@ -1214,6 +1226,8 @@
   }
 
   async function render(api, check) {
+    if (session && !session.token) clearSensitiveData();
+    showVerification();
     if (session?.token) {
       try {
         const me = await api('/auth/me');
@@ -1266,9 +1280,10 @@
     try {
       const msg = await f(api, check);
       check();
+      const verifying = Boolean(session && !verified);
       await render(api, check);
       check();
-      message.textContent = msg || '';
+      message.textContent = verifying && !verified ? '权限核验失败，请重新登录。' : msg || '';
     } catch (e) {
       if (!isCurrent()) return;
       if (e.status === 401 || e.status === 403) {
@@ -1455,9 +1470,10 @@
           username: String(fd.get('username') || ''),
           password: String(fd.get('password') || '')
         });
-        resetWorkspace();
         verified = false;
+        resetWorkspace();
         saveSession(res);
+        showVerification();
         return '已登录总部运营端。';
       });
     }
