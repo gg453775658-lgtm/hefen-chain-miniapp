@@ -27,6 +27,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 function makeStorage() {
   const m = new Map();
   return {
+    get length() { return m.size; },
+    key: i => [...m.keys()][i] ?? null,
     getItem: k => (m.has(k) ? m.get(k) : null),
     setItem: (k, v) => { m.set(k, String(v)); },
     removeItem: k => { m.delete(k); },

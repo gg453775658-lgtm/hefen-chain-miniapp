@@ -2,7 +2,7 @@
 (function initCustomer(root) {
   const {
     E, O, uuid, createApi, scopedPortalApi, resultUnknown, intentStorageError, validIntentId,
-    durableLocalRead, durableLocalWrite, durableIntentJournal,
+    durableLocalRead, durableLocalKeys, durableLocalWrite, durableIntentJournal,
     section, heroArt, menuGrid, cartSection, addCartItem, syncProductCardPrice, orderCards
   } = root.HF;
   const screen = document.querySelector('#screen');
@@ -15,6 +15,7 @@
   const CLOSED = new Set(['resolved', 'rejected']);
 
   let clientId = null;
+  let identityNotice = '';
   let storeId = 'longxu';
   let cart = [];
   let cartIntentId = null;
@@ -33,9 +34,50 @@
 
   // Anonymous Web is an explicitly local demonstration identity, not a
   // substitute for the real WeChat/customer login required outside demo mode.
+  const missingAnchorError=()=>intentStorageError('本机旧请求待核对或保存记录无法可靠核验，只能浏览菜单。');
+  function closedNamespaceSnapshot() {
+    // Validate the union of indexes and independent records across ALL old
+    // customer-demo contexts. This private snapshot is never rendered/logged.
+    const keys=durableLocalKeys().filter(k=>k==='hfCustomerIntent' || k.startsWith('hfCustomerIntent:')).sort();
+    const raw=new Map(), contexts=new Map();
+    for (const key of keys) {
+      if (!key.startsWith(INTENT_PREFIX)) throw missingAnchorError();
+      const parts=key.slice(INTENT_PREFIX.length).split(':');
+      if (parts.length!==3 && parts.length!==4) throw missingAnchorError();
+      const oldClient=decodeURIComponent(parts[0]), oldStore=decodeURIComponent(parts[1]);
+      if (!validIntentId(oldClient) || !nonempty(oldStore) || encodeURIComponent(oldClient)!==parts[0]
+        || encodeURIComponent(oldStore)!==parts[1]) throw missingAnchorError();
+      const contextKey=INTENT_PREFIX+parts[0]+':'+parts[1];
+      const value=durableLocalRead(key);
+      if (typeof value!=='string') throw missingAnchorError();
+      raw.set(key,value);
+      const oldOwner={portal:'customer-demo',clientId:oldClient,storeId:oldStore};
+      let context=contexts.get(contextKey);
+      if (!context) {
+        context={index:null,records:new Set()};
+        contexts.set(contextKey,context);
+      }
+      const data=JSON.parse(value);
+      if (parts.length===3 && parts[2]==='index') {
+        if (!Array.isArray(data) || !data.every(validIntentId) || new Set(data).size!==data.length) throw missingAnchorError();
+        context.index=data;
+      } else if (parts.length===4 && parts[2]==='record' && validIntentId(parts[3])) {
+        if (!plain(data) || data.id!==parts[3] || !validClosedRecord(data,oldOwner)) throw missingAnchorError();
+        context.records.add(parts[3]);
+      } else throw missingAnchorError();
+    }
+    for (const context of contexts.values()) {
+      if (context.index && context.index.some(id=>!context.records.has(id))) throw missingAnchorError();
+    }
+    return JSON.stringify([...raw.entries()]);
+  }
   function getClient() {
     const existing = durableLocalRead(CLIENT_KEY);
     if (existing === null) {
+      try {
+        const before=closedNamespaceSnapshot();
+        if (before!==closedNamespaceSnapshot() || durableLocalRead(CLIENT_KEY)!==null) throw missingAnchorError();
+      } catch { throw missingAnchorError(); }
       const id = uuid();
       durableLocalWrite(CLIENT_KEY, id);
       return id;
@@ -56,7 +98,8 @@
   }
   function syncClient() {
     let next = null;
-    try { next = getClient(); } catch {}
+    identityNotice='';
+    try { next = getClient(); } catch (e) { identityNotice=e.message; }
     if (next === clientId) return false;
     const hadClient = clientId !== null;
     clientId = next;
@@ -126,21 +169,29 @@
   function matchesRecord(record, order, scope) {
     return validOrder(order, scope) && order.storeId === scope.owner.storeId
       && (!record.orderId || record.orderId === order.id)
-      && (record.operation !== 'checkout' || order.demoAnonymous === true)
+      && order.demoAnonymous === true
       && samePayload(canonicalOrder(order), record.payload);
   }
 
+  function validClosedRecord(rec, owner) {
+    if (!plain(rec) || !validIntentId(rec.id) || rec.v!==1 || !samePayload(rec.owner,owner)
+      || !['checkout','pay'].includes(rec.operation)
+      || Object.keys(rec).sort().join(',')!=='id,operation,orderId,owner,phase,status,v') return false;
+    if (rec.phase==='resolved') return TERMINAL.has(rec.status) && validIntentId(rec.orderId);
+    if (rec.phase==='rejected') return rec.status==='rejected'
+      && (rec.orderId===null || (rec.operation==='pay' && validIntentId(rec.orderId)));
+    return false;
+  }
   function readRecords(scope, includeClosed = false) {
     scope.check();
-    if (!scope.journal) throw intentStorageError('本机演示身份无法可靠保存，只能浏览菜单。');
+    if (!scope.journal) throw intentStorageError(identityNotice || '本机演示身份无法可靠保存，只能浏览菜单。');
     const records = scope.journal.read();
     for (const rec of records) {
       if (!plain(rec) || !validIntentId(rec.id) || rec.v !== 1 || !samePayload(rec.owner, scope.owner)
         || !['checkout', 'pay'].includes(rec.operation)
         || !['create_pending','order_known','pay_pending','resolved','rejected'].includes(rec.phase)) throw intentStorageError();
       if (CLOSED.has(rec.phase)) {
-        if (rec.phase === 'resolved' && (!TERMINAL.has(rec.status) || !validIntentId(rec.orderId))) throw intentStorageError();
-        if (rec.phase === 'rejected' && (rec.status !== 'rejected' || (rec.orderId !== null && !validIntentId(rec.orderId)))) throw intentStorageError();
+        if (!validClosedRecord(rec,scope.owner)) throw intentStorageError();
         continue;
       }
       const payload = canonicalOrder(rec.payload);
@@ -190,11 +241,26 @@
       undefined, value => Array.isArray(value.orders) && value.orders.every(o => validOrder(o, scope)));
     return res.orders;
   }
+  function uniqueDemoOrder(list, id, requestId, scope) {
+    // BOTH identifiers must be unique across the FULL authorized GET result
+    // before filtering by store or status, and refer to the same proven row.
+    const byId=list.filter(o=>o.id===id);
+    if (byId.length!==1) return null;
+    const order=byId[0];
+    const req=requestId??order.requestId;
+    const byRequest=list.filter(o=>o.requestId===req);
+    if (byRequest.length!==1 || byRequest[0]!==order || order.requestId!==req
+      || !validOrder(order,scope) || order.storeId!==scope.owner.storeId || order.demoAnonymous!==true) return null;
+    return order;
+  }
   function findProof(record, list, scope) {
-    const hits = list.filter(o => o.requestId === record.payload.requestId || (record.orderId && o.id === record.orderId));
-    if (!hits.length) return { kind:'absent', retry:record.operation === 'checkout' && !record.orderId };
-    if (hits.length !== 1 || !matchesRecord(record,hits[0],scope)) return { kind:'conflict' };
-    return { kind:'found', order:hits[0] };
+    const byRequest=list.filter(o=>o.requestId===record.payload.requestId);
+    const byId=record.orderId?list.filter(o=>o.id===record.orderId):[];
+    if (!byRequest.length && !byId.length) return {kind:'absent',retry:record.operation==='checkout' && !record.orderId};
+    if (byRequest.length!==1) return {kind:'conflict'};
+    const candidate=uniqueDemoOrder(list,record.orderId||byRequest[0].id,record.payload.requestId,scope);
+    if (!candidate || !matchesRecord(record,candidate,scope)) return {kind:'conflict'};
+    return {kind:'found',order:candidate};
   }
   function reconcile(scope, list) {
     let notice = '';
@@ -291,11 +357,11 @@
           const old=readRecords(scope,true).find(x=>x.id===cartIntentId);
           if (old?.phase==='rejected') cartIntentId=null;
           else if (old?.phase==='resolved') {
-            const hits=list.filter(o=>o.id===old.orderId && o.requestId===old.id && o.storeId===scope.owner.storeId);
-            if (hits.length===1 && TERMINAL.has(hits[0].status)) {
+            const proven=old.operation==='checkout'?uniqueDemoOrder(list,old.orderId,old.id,scope):null;
+            if (proven && TERMINAL.has(proven.status)) {
               cart=[]; tableNo=''; cartIntentId=null;
-              recovery=PAID.has(hits[0].status)?paidMessage(hits[0])
-                :'已核对原订单 '+hits[0].number+'：'+STATE_LABEL[hits[0].status]+'（模拟/演示）。';
+              recovery=PAID.has(proven.status)?paidMessage(proven)
+                :'已核对原订单 '+proven.number+'：'+STATE_LABEL[proven.status]+'（模拟/演示）。';
             } else { storageOK=false; notice='本机旧购物袋仍待核对，不重新下单。'; }
           } else { storageOK=false; notice='原购物袋记录不再完整，须先核对原订单。'; }
         }
@@ -304,6 +370,9 @@
     scope.check();
     catalog = cat;
     orders = list.filter(o=>o.storeId === scope.owner.storeId);
+    if (orders.some(o=>o.status==='pending_payment' && uniqueDemoOrder(list,o.id,o.requestId,scope)!==o)) {
+      notice=notice || '部分历史待付单的编号或演示归属尚未确认，仅供只读核对。';
+    }
     pending = entries;
     editable = storageOK && readable && !pending.length;
     const stockKg = (Number(catalog.stockGrams || 0) / 1000).toFixed(2);
@@ -329,7 +398,7 @@
       + '<div>' + menuGrid(catalog, { intentLocked:!editable }) + '</div>'
       + sidebar
       + '</div>'
-      + section('我的订单', orderCards(orders, null, names, (_perm,o) => editable && o.storeId === scope.owner.storeId), '<span class="pill">人民币 RMB</span>');
+      + section('我的订单', orderCards(orders, null, names, (_perm,o) => editable && uniqueDemoOrder(list,o.id,o.requestId,scope)===o), '<span class="pill">人民币 RMB</span>');
     return { recovery, notice };
   }
 
@@ -367,7 +436,7 @@
       if (scope.current()) {
         // A fresh, verified GET may establish a more precise result than a
         // transport error; never replace it by a fabricated "paid" message.
-        message.textContent = rendered.recovery || err?.message || msg || rendered.notice || '';
+        message.textContent = (!scope.owner.clientId && identityNotice) || rendered.recovery || err?.message || msg || rendered.notice || '';
       }
     } finally {
       if (id === generation) {
@@ -484,8 +553,8 @@
         }
         return payOriginal(scope,remaining[0].record);
       }
-      const order=list.find(o=>o.id===d.pay && o.storeId===scope.owner.storeId && o.status==='pending_payment');
-      if (!order) return notice || '原订单当前无需模拟付款或无法确认。';
+      const order=uniqueDemoOrder(list,d.pay,null,scope);
+      if (!order || order.status!=='pending_payment') return notice || '原订单编号、演示归属或待付状态未确认，暂不模拟付款。';
       const payload=canonicalOrder(order);
       if (!payload) throw resultUnknown();
       return payOriginal(scope,startRecord(scope,payload,'pay',order.id));

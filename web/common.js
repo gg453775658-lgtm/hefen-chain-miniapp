@@ -168,6 +168,23 @@
       return storage.getItem(key);
     } catch { throw intentStorageError(); }
   }
+  // Missing-identity recovery requires complete real Storage enumeration.
+  function durableLocalKeys() {
+    try {
+      const storage = root.localStorage;
+      const count = storage?.length;
+      if (!Number.isSafeInteger(count) || count < 0 || typeof storage.key !== 'function') throw intentStorageError();
+      const keys = [], seen = new Set();
+      for (let i=0; i<count; i++) {
+        const k=storage.key(i);
+        if (typeof k!=='string' || seen.has(k)) throw intentStorageError();
+        seen.add(k); keys.push(k);
+      }
+      if (storage.length!==count) throw intentStorageError();
+      return keys;
+    } catch { throw intentStorageError(); }
+  }
+
   function durableLocalWrite(key, value) {
     try {
       const storage = root.localStorage;
@@ -951,7 +968,7 @@
   root.HF = {
     fmt, E, O, rowsOf, uuid, cDate, cnTime, state, eventState, supplyState,
     approvalState, discrepancyType, discrepancyState,
-    createApi, resultUnknown, intentStorageError, validIntentId, durableLocalRead, durableLocalWrite, durableIntentJournal,
+    createApi, resultUnknown, intentStorageError, validIntentId, durableLocalRead, durableLocalKeys, durableLocalWrite, durableIntentJournal,
     diagnoseAuthError, hasPermission, portalIdentity, scopedPortalApi, supplyActionAllowed,
     safeStorage, section, blank, heroArt, dishArt,
     menuGrid, cartSection, addCartItem, syncProductCardPrice,

@@ -9,6 +9,8 @@ import { createDemoServer } from '../server/index.mjs';
 function makeStorage() {
   const m = new Map();
   return {
+    get length() { return m.size; },
+    key: i => [...m.keys()][i] ?? null,
     getItem: k => (m.has(k) ? m.get(k) : null),
     setItem: (k, v) => { m.set(k, String(v)); },
     removeItem: k => { m.delete(k); },

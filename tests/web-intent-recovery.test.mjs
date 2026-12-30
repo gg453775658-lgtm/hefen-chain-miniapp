@@ -467,3 +467,223 @@ test('04A 创建回复丢失且整个GET链路暂时断网，页面仍冻结原�
   payButton(a,row.id);assert.equal(payPosts(a).length,0);
 });
 
+
+function alterAuthorizedList(data, targetId, otherId, mode) {
+  const target=data.orders.find(o=>o.id===targetId);
+  const other=data.orders.find(o=>o.id===otherId);
+  assert.ok(target&&other);
+  if(mode==='duplicate-id') other.id=target.id;
+  else if(mode==='duplicate-request') other.requestId=target.requestId;
+  else if(mode==='unmarked') delete target.demoAnonymous;
+  else if(mode==='wrong-owner') target.customerUserId='example-other-member';
+  return data;
+}
+async function twoHistorical(f,local) {
+  await portal(f.origin,local);
+  const clientId=local.getItem('hfClient');
+  const first=await f.http('/api/orders',{storeId:'longxu',clientId,requestId:'example-history-r2-target',
+    channel:'mini',items:[{productId:'beef-pho',sizeId:'regular',toppingIds:[],qty:1}]});
+  const second=await f.http('/api/orders',{storeId:'wanxiu',clientId,requestId:'example-history-r2-other',
+    channel:'mini',items:[{productId:'tomato-pho',sizeId:'regular',toppingIds:[],qty:1}]});
+  assert.equal(first.status,200);assert.equal(second.status,200);
+  assert.equal((await f.http('/api/orders/'+second.data.id+'/pay',{clientId})).status,200);
+  assert.equal(first.data.demoAnonymous,true);
+  return {target:first.data,other:second.data};
+}
+
+for(const backend of ['json','sqlite']){
+  test('04A-R2 '+backend+' 历史待付完整GET双唯一/演示归属：另一店/另一状态冲突亦只读、实际点击重核零POST',async t=>{
+    const f=await fixture(t,{backend}),local=storage();
+    const {target,other}=await twoHistorical(f,local);
+    const initialStock=(await f.http('/api/catalog?storeId=longxu')).data.stockGrams;
+    const idRx=new RegExp('data-pay="'+target.id+'"');
+    for(const mode of ['duplicate-id','duplicate-request','unmarked','wrong-owner']){
+      let corrupt=true;
+      const b=await portal(f.origin,local,{after:async(call,res)=>{
+        if(corrupt&&call.method==='GET'&&call.path.startsWith('/api/orders?')){
+          return new Response(JSON.stringify(alterAuthorizedList(await res.json(),target.id,other.id,mode)),{status:200});
+        }
+        return res;
+      }});
+      assert.doesNotMatch(b.screen.innerHTML,idRx);
+      if(mode!=='wrong-owner')assert.match(b.screen.innerHTML,/仅供只读核对/);
+      await b.pay(target.id);
+      assert.equal(payPosts(b).length,0);assert.equal(createPosts(b).length,0);
+      assert.equal(active(local).length,0,'不为歧义历史单建立付款意图');
+      // First render a real eligible button, then corrupt only the later GET.
+      corrupt=false;await b.check();payButton(b,target.id);
+      corrupt=true;await b.pay(target.id);
+      assert.equal(payPosts(b).length,0);assert.equal(active(local).length,0);
+      assert.doesNotMatch(b.screen.innerHTML,idRx);
+      assert.equal((await f.orders(local)).find(o=>o.id===target.id).status,'pending_payment');
+      assert.equal((await f.sales(target.id)).length,0);
+      assert.equal((await f.http('/api/catalog?storeId=longxu')).data.stockGrams,initialStock);
+    }
+    // The unmodified, uniquely owned demo row remains payable by an explicit click.
+    const c=await portal(f.origin,local);
+    payButton(c,target.id);await c.pay(target.id);
+    assert.equal(payPosts(c).length,1);assert.equal((await f.sales(target.id)).length,1);
+  });
+}
+
+test('04A-R2 首次丢回的active请求即使仅requestId唯一，也不得采用被其他requestId重复占用的订单ID',async t=>{
+  const f=await fixture(t),local=storage();let dropped=false;
+  const a=await portal(f.origin,local,{after:(call,res)=>{
+    if(!dropped&&call.method==='POST'&&call.path==='/api/orders'){dropped=true;return lost();}
+    return failReadAfter(()=>dropped)(call,res);
+  }});
+  await a.add();await a.checkout();
+  const before=active(local)[0];assert.equal(before.orderId,null);
+  const actual=(await f.orders(local))[0];
+  const b=await portal(f.origin,local,{after:async(call,res)=>{
+    if(call.method==='GET'&&call.path.startsWith('/api/orders?')){
+      const data=await res.json();
+      data.orders.push({...data.orders[0],requestId:'example-different-request-r2'});
+      return new Response(JSON.stringify(data),{status:200});
+    }return res;
+  }});
+  assert.match(b.message.textContent,/不唯一或信息不一致/);
+  assert.doesNotMatch(b.screen.innerHTML,/data-pay="|data-retry-intent=/);
+  assert.equal(active(local)[0].orderId,null);
+  await b.pay(actual.id);assert.equal(payPosts(b).length,0);
+  assert.equal((await f.orders(local)).length,1);
+  assert.equal((await f.sales(actual.id)).length,0);
+});
+
+test('04A-R2 另一窗口已有合法闭合墓碑但本窗口GET冲突，不误清原篮/不误报已付/不再下单',async t=>{
+  const f=await fixture(t),local=storage();let initialLoss=false,offline=false,conflict=false;
+  const a=await portal(f.origin,local,{after:async(call,res)=>{
+    if(!initialLoss&&call.method==='POST'&&call.path==='/api/orders'){
+      initialLoss=offline=true;return lost();
+    }
+    if(call.method==='GET'&&call.path.startsWith('/api/orders?')){
+      if(offline)return lost();
+      if(conflict){
+        const data=await res.json();
+        // Same original ID, a different request ID and store: full-list
+        // uniqueness must fail even though the original AND-filter still matches.
+        data.orders.push({...data.orders[0],requestId:'example-other-old-request',storeId:'wanxiu'});
+        return new Response(JSON.stringify(data),{status:200});
+      }
+    }
+    return res;
+  }});
+  await a.add();await a.checkout();
+  const row=(await f.orders(local))[0];assert.equal(row.status,'pending_payment');
+  const b=await portal(f.origin,local);
+  payButton(b,row.id);await b.pay(row.id);assert.equal(active(local).length,0);
+  offline=false;conflict=true;await a.check();
+  assert.match(a.screen.innerHTML,/旧购物袋仍待核对/);
+  assert.doesNotMatch(a.message.textContent,/模拟付款已完成/);
+  assert.doesNotMatch(a.screen.innerHTML,/id="checkout"/);
+  await a.checkout();assert.equal(createPosts(a).length,1);assert.equal(payPosts(a).length,0);
+  conflict=false;await a.check();
+  assert.match(a.message.textContent,/模拟付款已完成/);
+  assert.equal((await f.orders(local)).length,1);
+  assert.equal((await f.sales(row.id)).length,1);
+});
+
+const KVPrefix='hfCustomerIntent:';
+function localSnapshot(local){
+  return Array.from({length:local.length},(_,i)=>local.key(i)).sort().map(k=>[k,local.getItem(k)]);
+}
+async function assertMissingAnchorBlocked(f,local,hidden=[], snapshot=true){
+  assert.equal(local.getItem('hfClient'),null);
+  const original=snapshot?localSnapshot(local):null;
+  const env=await portal(f.origin,local);
+  assert.match(env.screen.innerHTML,/今日现切河粉菜单/);
+  assert.match(env.screen.innerHTML,/本机旧请求待核对或保存记录无法可靠核验/);
+  assert.doesNotMatch(env.screen.innerHTML,/id="checkout"|data-pay="|data-retry-intent=/);
+  for(const secret of hidden){
+    assert.ok(!env.screen.innerHTML.includes(secret),'旧上下文内容不得展示');
+    assert.ok(!env.message.textContent.includes(secret),'旧上下文内容不得进入提示');
+  }
+  await env.add();await env.checkout();await env.check();
+  assert.equal(env.calls.filter(x=>x.method==='POST'||x.path.startsWith('/api/orders')).length,0);
+  assert.equal(local.getItem('hfClient'),null,'不得补造替代身份锚');
+  if(snapshot)assert.deepEqual(localSnapshot(local),original,'不改或空清旧journal');
+  return env;
+}
+
+test('04A-R2 丢失hfClient且另一门店真实未决旧单仍在，可靠扫描全部命名空间不新建身份、无私有请求',async t=>{
+  const f=await fixture(t),local=storage();let dropped=false;
+  const a=await portal(f.origin,local,{after:(call,res)=>{
+    if(!dropped&&call.method==='POST'&&call.path==='/api/orders'){dropped=true;return lost();}
+    return failReadAfter(()=>dropped)(call,res);
+  }});
+  await a.select('wanxiu');await a.add();await a.checkout({note:'[示例]旧上下文备注保密'});
+  const rec=active(local)[0],oldClient=local.getItem('hfClient');
+  assert.equal(rec.owner.storeId,'wanxiu');
+  assert.equal((await f.orders(local)).length,1);
+  local.removeItem('hfClient');
+  await assertMissingAnchorBlocked(f,local,[oldClient,rec.id,rec.payload.note]);
+  // A missed/lost index cannot hide a surviving independent record.
+  const indexKey=localSnapshot(local).find(([k])=>k.startsWith(KVPrefix)&&k.endsWith(':index'))[0];
+  local.removeItem(indexKey);
+  await assertMissingAnchorBlocked(f,local,[oldClient,rec.id,rec.payload.note]);
+  const old=await f.http('/api/orders?channel=mini&clientId='+encodeURIComponent(oldClient));
+  assert.equal(old.data.orders.length,1);assert.equal(old.data.orders[0].status,'pending_payment');
+});
+
+test('04A-R2 缺锚时悬项/局部破损/未知版本/无可靠枚举全部保守冻结',async t=>{
+  const f=await fixture(t);
+  const old='example-stored-owner-r2',id='example-stored-request-r2',ctx=KVPrefix+'v1:'+old+':wanxiu';
+  const closed={v:1,id,owner:{portal:'customer-demo',clientId:old,storeId:'wanxiu'},operation:'checkout',
+    phase:'resolved',orderId:'example-closed-order-r2',status:'paid'};
+  const cases=[
+    [[ctx+':index',JSON.stringify([id])]],
+    [[ctx+':index','{无法解析']],
+    [[ctx+':record:'+id,'{无法解析']],
+    [[ctx+':record:'+id,JSON.stringify({...closed,owner:{...closed.owner,storeId:'longxu'}})]],
+    [[ctx+':record:'+id,JSON.stringify({...closed,status:'pending_payment'})]],
+    [[KVPrefix+'v9:'+old+':wanxiu:index','[]']],
+    [[ctx+':record:wrong-encoded-id',JSON.stringify(closed)]]
+  ];
+  for(const rows of cases){
+    const local=storage();
+    for(const [k,v]of rows)local.setItem(k,v);
+    await assertMissingAnchorBlocked(f,local,[old,id]);
+  }
+  const noEnum=storage();noEnum.key=undefined;
+  await assertMissingAnchorBlocked(f,noEnum,[],false);
+  const changing=storage();changing.setItem('example-unrelated-setting','keep');
+  const originalKey=changing.key;let reads=0;
+  changing.key=i=>{
+    if(++reads===2)changing.setItem(KVPrefix+'v9:unknown:wanxiu:index','[]');
+    return originalKey(i);
+  };
+  await assertMissingAnchorBlocked(f,changing,[],false);
+});
+
+test('04A-R2 可靠扫描完全闭合的真实墓碑才可新建本机锚，且不读/泄露旧单',async t=>{
+  const f=await fixture(t),local=storage();
+  const a=await portal(f.origin,local);await a.add();await a.checkout({note:'[示例]旧已关闭单备注'});
+  assert.equal(active(local).length,0);assert.equal(local.records()[0].phase,'resolved');
+  const oldClient=local.getItem('hfClient'),oldId=local.records()[0].id;
+  const row=(await f.orders(local))[0];assert.equal(row.status,'paid');
+  local.removeItem('hfClient');
+  const b=await portal(f.origin,local),newClient=local.getItem('hfClient');
+  assert.ok(newClient&&newClient!==oldClient);
+  assert.equal(b.calls.filter(x=>x.method==='POST').length,0);
+  assert.ok(b.calls.filter(x=>x.path.startsWith('/api/orders?')).every(x=>x.path.includes(encodeURIComponent(newClient))));
+  assert.doesNotMatch(b.screen.innerHTML,new RegExp(oldId));
+  assert.ok(!b.screen.innerHTML.includes(row.number));
+  await b.add();await b.checkout();assert.equal((await f.orders(local)).length,1);
+});
+
+test('04A-R2 存在明确合法的不同hfClient时仍各自隔离，旧未知journal不被读取为新人的业务',async t=>{
+  const f=await fixture(t),local=storage();let dropped=false;
+  const a=await portal(f.origin,local,{before:call=>{
+    if(!dropped&&call.method==='POST'&&call.path==='/api/orders'){dropped=true;return lost();}
+  }});
+  await a.add();await a.checkout({note:'[示例]旧身份私有备注'});
+  const old=active(local)[0],oldClient=local.getItem('hfClient');
+  const newClient=crypto.randomUUID();local.setItem('hfClient',newClient);
+  const b=await portal(f.origin,local);
+  assert.equal(local.getItem('hfClient'),newClient);
+  assert.ok(!b.screen.innerHTML.includes(old.id)&&!b.screen.innerHTML.includes(oldClient)&&!b.screen.innerHTML.includes(old.payload.note));
+  assert.ok(b.calls.filter(x=>x.path.startsWith('/api/orders?')).every(x=>x.path.includes(encodeURIComponent(newClient))));
+  await b.add();await b.checkout();assert.equal((await f.orders(local)).length,1);
+  assert.ok(active(local).some(r=>r.id===old.id&&r.owner.clientId===oldClient));
+});
+
