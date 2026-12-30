@@ -36,6 +36,7 @@ import {
 } from '../supply.mjs';
 import { buildReportsView, exportReportCsv } from '../reports.mjs';
 import { formatActor } from '../audit.mjs';
+import { SCOPE_LEVELS, authorize, hasPermission, isSelfApproval } from '../rbac.mjs';
 import { DEFAULT_BUSY_TIMEOUT_MS, retryOnSqliteBusy } from './connection.mjs';
 import { isInTransaction, withTransaction } from './transaction.mjs';
 import { runMigrations } from './migrate.mjs';
@@ -213,6 +214,8 @@ function toApiOrder(dbOrder) {
     createdAt: dbOrder.createdAt,
     businessDate: dbOrder.businessDate,
   };
+  if (dbOrder.customerUserId || ext.customerUserId) out.customerUserId = dbOrder.customerUserId || ext.customerUserId;
+  if (ext.demoAnonymous === true) out.demoAnonymous = true;
   if (dbOrder.paidAt) out.paidAt = dbOrder.paidAt;
   if (ext.paidBusinessDate) out.paidBusinessDate = ext.paidBusinessDate;
   if (ext.refundedAt) out.refundedAt = ext.refundedAt;
@@ -344,6 +347,8 @@ function toApiPurchaseOrder(po, now, catalog) {
     reshipReceipt: reshipReceiptRows,
     reshipReceivedAt: reshipReceiptRec?.receivedAt ?? snap.reshipReceivedAt ?? null,
     reshipReceiptNote: reshipReceiptRec?.note ?? snap.reshipReceiptNote ?? null,
+    ...(po.createdByUserId || snap.createdByUserId ? { createdByUserId: po.createdByUserId || snap.createdByUserId } : {}),
+    ...(snap.createdByUsername ? { createdByUsername: snap.createdByUsername } : {}),
   };
   if (snap.previousDeliveryDate) out.previousDeliveryDate = snap.previousDeliveryDate;
   if (snap.paidAt) out.paidAt = snap.paidAt;
@@ -1019,10 +1024,20 @@ export function createSqliteStoreService({
 
     listOrders({ who, storeId = null, clientId = null, channel = null }, clock = now()) {
       const proj = exportLegacyStateProjection(clock);
+      const isAuthenticatedCustomer = Boolean(who?.authenticated && who.role === 'customer' && who.userId);
+      const isAnonymousCustomer = !who?.authenticated && who?.role === 'customer';
       const list = proj.orders.filter(x => {
-        if (who.role === 'customer' && x.channel !== 'mini') return false;
+        if (isAuthenticatedCustomer) {
+          if (x.channel !== 'mini') return false;
+          if (x.customerUserId !== who.userId) return false;
+        } else if (isAnonymousCustomer) {
+          if (x.channel !== 'mini') return false;
+          if (x.customerUserId) return false;
+          if (clientId && x.clientId !== clientId) return false;
+        } else {
+          if (clientId && x.clientId !== clientId) return false;
+        }
         if (storeId && x.storeId !== storeId) return false;
-        if (clientId && x.clientId !== clientId) return false;
         if (channel && x.channel !== channel) return false;
         return true;
       });
@@ -1063,7 +1078,7 @@ export function createSqliteStoreService({
     getSupplyOverview(who, clock = now()) {
       const proj = exportLegacyStateProjection(clock);
       const v = computeSupplyView(proj, null, clock, catalog);
-      if (who.role === 'logistics') {
+      if (!hasPermission(who, 'supply:read') && hasPermission(who, 'supply:read_logistics')) {
         return {
           stores: catalog.stores,
           orders: v.orders.filter(x => ['in_transit', 'delivered'].includes(x.deliveryStatus)).map(publicLogistics),
@@ -1102,10 +1117,12 @@ export function createSqliteStoreService({
 
     // ================= TRANSACTIONAL WRITES =================
 
-    createOrder(who, body, clock = now(), { session = null, idempotencyKey = null } = {}) {
+    createOrder(who, body, clock = now(), { session = null, idempotencyKey = null, demoAnonymous = false } = {}) {
       const { storeId, clientId, requestId, channel = 'mini', note = '', diningType = 'pickup', tableNo } = body;
       storeById(storeId, catalog);
-      requireThat(validId(clientId) && validId(requestId), '客户端或请求编号无效', 400);
+      const customerUserId = who?.authenticated && who.role === 'customer' && who.userId ? who.userId : null;
+      const effectiveClientId = clientId || (customerUserId ? `usr-${customerUserId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}` : '');
+      requireThat(validId(effectiveClientId) && validId(requestId), '客户端或请求编号无效', 400);
       requireThat(channel === 'mini' || channel === 'pos', '订单渠道不支持', 400);
       requireThat(diningType === 'dine_in' || diningType === 'pickup', '就餐方式仅支持堂食或自提', 400);
       let normalizedTableNo = null;
@@ -1134,15 +1151,17 @@ export function createSqliteStoreService({
         const idemRepo = createIdempotencyRepository(tx);
 
         const actorUserId = auditRepo.ensureActorUser(orgId, who, clock);
+        // P1-04：显式与隐式幂等键统一绑定内部 User ID（ownerActorId），彻底隔离跨顾客/匿名/员工幂等重放
+        const ownerActorId = customerUserId || actorUserId || null;
         const idemInput = {
           scope: 'order.create',
           businessType: 'order',
-          idempotencyKey: explicitKey || `${clientId}:${requestId}`,
+          idempotencyKey: explicitKey || `${effectiveClientId}:${requestId}`,
           organizationId: orgId,
           storeId: explicitKey ? storeId : null,
-          actorUserId: explicitKey ? actorUserId : null,
+          actorUserId: ownerActorId,
           payload: {
-            clientId,
+            clientId: effectiveClientId,
             requestId,
             storeId,
             channel,
@@ -1153,20 +1172,63 @@ export function createSqliteStoreService({
           },
         };
 
+        const assertOrderReplayAccess = apiOrder => {
+          if (customerUserId) {
+            if (apiOrder.customerUserId !== customerUserId || apiOrder.channel !== 'mini') {
+              const err = new Fault('无权访问其他顾客的订单', 403);
+              err.code = 'ORDER_OWNERSHIP_DENIED';
+              throw err;
+            }
+          } else if (demoAnonymous || !who?.authenticated) {
+            if (apiOrder.customerUserId || apiOrder.channel !== 'mini') {
+              const err = new Fault('匿名会话不可访问已绑定内部用户的订单', 403);
+              err.code = 'ORDER_OWNERSHIP_DENIED';
+              throw err;
+            }
+          } else {
+            authorize(who, 'orders:create', { storeId: apiOrder.storeId, message: '无权访问该门店订单' });
+          }
+        };
+
         // 重放与新下单前均先统一执行超时订单过期处理与库存预占释放，确保已超时订单不会被误返回为 pending_payment
         expireTimedOutOrdersOnTx(tx, clock, { storeId });
 
         const executed = idemRepo.executeInTransaction(idemInput, innerTx => {
-          // 若显式幂等键不同但 (clientId, requestId) 已被既有订单占用，按 JSON 兼容契约复核同参重放/异参 409
-          const existingByReq = innerTx.get(
-            `SELECT id FROM orders
-              WHERE json_extract(ext_json, '$.clientId') = ?
-                AND json_extract(ext_json, '$.requestId') = ?
-              LIMIT 1`,
-            [clientId, requestId]
-          );
+          // 若显式幂等键不同但同一归属主体的 (clientId, requestId) 已被既有订单占用，按归属隔离复核同参重放/异参 409
+          let existingByReq = null;
+          if (customerUserId) {
+            existingByReq = innerTx.get(
+              `SELECT id FROM orders
+                WHERE customer_user_id = ?
+                  AND json_extract(ext_json, '$.clientId') = ?
+                  AND json_extract(ext_json, '$.requestId') = ?
+                LIMIT 1`,
+              [customerUserId, effectiveClientId, requestId]
+            );
+          } else if (demoAnonymous || !who?.authenticated) {
+            existingByReq = innerTx.get(
+              `SELECT id FROM orders
+                WHERE customer_user_id IS NULL
+                  AND created_by_user_id IS NULL
+                  AND json_extract(ext_json, '$.clientId') = ?
+                  AND json_extract(ext_json, '$.requestId') = ?
+                LIMIT 1`,
+              [effectiveClientId, requestId]
+            );
+          } else {
+            existingByReq = innerTx.get(
+              `SELECT id FROM orders
+                WHERE customer_user_id IS NULL
+                  AND created_by_user_id IS ?
+                  AND json_extract(ext_json, '$.clientId') = ?
+                  AND json_extract(ext_json, '$.requestId') = ?
+                LIMIT 1`,
+              [actorUserId, effectiveClientId, requestId]
+            );
+          }
           if (existingByReq) {
             const existingApi = toApiOrder(createOrdersRepository(innerTx).getOrderById(existingByReq.id));
+            assertOrderReplayAccess(existingApi);
             requireThat(
               existingApi.storeId === storeId &&
                 existingApi.channel === channel &&
@@ -1205,6 +1267,7 @@ export function createSqliteStoreService({
             pickupNo,
             channel,
             diningMode: diningType === 'dine_in' ? 'dine_in' : 'takeaway',
+            customerUserId,
             createdByUserId: actorUserId,
             status: 'pending_payment',
             paymentStatus: 'unpaid',
@@ -1215,11 +1278,13 @@ export function createSqliteStoreService({
             refundedFen: 0,
             isSimulated: true,
             ext: {
-              clientId,
+              clientId: effectiveClientId,
               requestId,
               diningType,
               tableNo: normalizedTableNo,
               note: noteText,
+              ...(customerUserId ? { customerUserId } : {}),
+              ...(demoAnonymous ? { demoAnonymous: true } : {}),
             },
             items: items.map((item, idx) => ({
               lineNo: idx + 1,
@@ -1269,37 +1334,59 @@ export function createSqliteStoreService({
         }, clock);
 
         // 1) 未传显式幂等键的旧客户端重放下单：返回订单当前最新持久化状态（如 paid / refunded / expired）；
-        // 2) 携带显式幂等键重放时，若订单已超时过期，同样必须返回最新 expired 状态（绝不返回陈旧 pending_payment）。
+        // 2) 携带显式幂等键重放时，若订单已超时过期，同样必须返回最新 expired 状态（绝不返回陈旧 pending_payment）；
+        // 3) P1-04：返回任何已有订单前强制重新校验订单所有者与访问权限。
         if (executed.replayed && executed.responseBody?.id) {
           let latest = ordersRepo.getOrderById(executed.responseBody.id);
-          if (latest && latest.status === 'pending_payment' && pendingExpired(toApiOrder(latest), clock)) {
-            expireTimedOutOrdersOnTx(tx, clock, { storeId: latest.storeId });
-            latest = ordersRepo.getOrderById(executed.responseBody.id);
+          if (latest) {
+            const latestApi = toApiOrder(latest);
+            assertOrderReplayAccess(latestApi);
+            if (latest.status === 'pending_payment' && pendingExpired(latestApi, clock)) {
+              expireTimedOutOrdersOnTx(tx, clock, { storeId: latest.storeId });
+              latest = ordersRepo.getOrderById(executed.responseBody.id);
+            }
+            if (latest && (!explicitKey || latest.status === 'expired')) {
+              return toApiOrder(latest);
+            }
           }
-          if (latest && (!explicitKey || latest.status === 'expired')) {
-            return toApiOrder(latest);
-          }
+          assertOrderReplayAccess(executed.responseBody);
         }
         return executed.responseBody;
       });
     },
 
-    payOrder(who, orderId, body = {}, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role !== 'logistics', '配送角色禁止执行零售订单付款', 403);
+    payOrder(who, orderId, body = {}, clock = now(), { session = null, idempotencyKey = null, demoMode = true } = {}) {
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
-      // 1) 先只读查询并完成权限校验，严禁越权请求触发任何数据库状态变更
+      // 1) 先只读查询并完成权限与归属校验，严禁越权请求触发任何数据库状态变更
       const preOrder = createOrdersRepository(db).getOrderById(orderId);
       requireThat(preOrder, '订单不存在', 404);
       const preApi = toApiOrder(preOrder);
 
-      if (who.role === 'customer') {
-        const ownMini = preApi.channel === 'mini' && typeof body.clientId === 'string' && body.clientId === preApi.clientId;
-        requireThat(ownMini, '顾客仅可支付本人的点单渠道订单', 403);
-      } else if (who.role === 'store') {
-        requireThat(preOrder.storeId === who.storeId, '门店账号仅可操作本店订单付款', 403);
-      } else if (who.role !== 'hq') {
-        throw new Fault('无权操作订单付款', 403);
+      if (who?.authenticated && who.role === 'customer' && who.userId) {
+        authorize(who, 'orders:pay_own', { message: '顾客无权执行订单支付' });
+        if (preApi.channel !== 'mini' || preApi.customerUserId !== who.userId) {
+          const err = new Fault('顾客仅可支付本人账号创建的点单渠道订单', 403);
+          err.code = 'ORDER_OWNERSHIP_DENIED';
+          throw err;
+        }
+      } else if (!who?.authenticated && who?.role === 'customer') {
+        if (!demoMode) {
+          const err = new Fault('非演示模式下顾客支付须先登录顾客会话', 401);
+          err.code = 'CUSTOMER_AUTH_REQUIRED';
+          throw err;
+        }
+        const ownDemoMini = preApi.channel === 'mini'
+          && !preApi.customerUserId
+          && typeof body.clientId === 'string'
+          && body.clientId === preApi.clientId;
+        if (!ownDemoMini) {
+          const err = new Fault('顾客仅可支付本人的点单渠道订单', 403);
+          err.code = 'ORDER_OWNERSHIP_DENIED';
+          throw err;
+        }
+      } else {
+        authorize(who, 'orders:pay', { storeId: preOrder.storeId, message: '无权操作该门店订单付款' });
       }
 
       // 2) 权限通过后再清理该订单可能已超时的预占（独立短事务落库 expired 并同步业务写入清单，防止后续 409 回滚丢失超时状态）
@@ -1430,7 +1517,7 @@ export function createSqliteStoreService({
     },
 
     refundOrder(who, orderId, body = {}, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role === 'hq' || who.role === 'store', '无权操作门店订单', 403);
+      authorize(who, 'orders:refund', { message: '无权执行订单退款（需要 orders:refund 权限）' });
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
       return runServiceTx(tx => {
@@ -1443,9 +1530,7 @@ export function createSqliteStoreService({
 
         const existingOrder = ordersRepo.getOrderById(orderId);
         requireThat(existingOrder, '订单不存在', 404);
-        if (who.role === 'store') {
-          requireThat(existingOrder.storeId === who.storeId, '不能操作此门店的订单', 403);
-        }
+        authorize(who, 'orders:refund', { storeId: existingOrder.storeId, message: '不能操作此门店的订单退款' });
 
         const actorUserId = auditRepo.ensureActorUser(orgId, who, clock);
         const reason = typeof body?.reason === 'string' ? shortText(body.reason, 120) : '';
@@ -1621,7 +1706,7 @@ export function createSqliteStoreService({
     },
 
     changeOrderStatus(who, orderId, body = {}, clock = now(), { session = null } = {}) {
-      requireThat(who.role === 'hq' || who.role === 'store', '无权操作门店订单', 403);
+      authorize(who, 'orders:status', { message: '无权操作门店订单状态' });
       return runServiceTx(tx => {
         const ordersRepo = createOrdersRepository(tx);
         const auditRepo = createAuditRepository(tx);
@@ -1629,9 +1714,7 @@ export function createSqliteStoreService({
 
         const existing = ordersRepo.getOrderById(orderId);
         requireThat(existing, '订单不存在', 404);
-        if (who.role === 'store') {
-          requireThat(existing.storeId === who.storeId, '不能操作此门店的订单', 403);
-        }
+        authorize(who, 'orders:status', { storeId: existing.storeId, message: '不能操作此门店的订单' });
         const status = body.status;
         if (existing.status === status) return toApiOrder(existing);
         const allowedNext = { paid: 'preparing', preparing: 'ready', ready: 'completed' };
@@ -1671,17 +1754,20 @@ export function createSqliteStoreService({
     },
 
     setStoreStatus(who, body, clock = now(), { session = null } = {}) {
-      requireThat(who.role === 'store', '营业状态开关仅供已登录本店账号操作', 403);
-      if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的营业状态', 403);
-      storeById(who.storeId, catalog);
+      const requestedStoreId = typeof body?.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+      const decision = authorize(who, 'store:status', { storeId: requestedStoreId, message: '营业状态开关仅供已授权本店管理员操作' });
+      const targetStoreId = requestedStoreId || who.storeId || (decision.storeIds && decision.storeIds[0]);
+      requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+      authorize(who, 'store:status', { storeId: targetStoreId, message: '不能操作其他门店的营业状态' });
+      storeById(targetStoreId, catalog);
       requireThat(body && typeof body.isOpen === 'boolean', '请选择有效的营业状态（营业中或已打烊）', 400);
 
       return runServiceTx(tx => {
         const catRepo = createCatalogRepository(tx);
         const auditRepo = createAuditRepository(tx);
         const validProductIds = new Set(catalog.products.map(p => p.id));
-        const previousIsOpen = catRepo.getStoreOps(who.storeId, validProductIds).isOpen;
-        const nextOps = catRepo.setStoreOpenStatus(who.storeId, body.isOpen, who.username, clock);
+        const previousIsOpen = catRepo.getStoreOps(targetStoreId, validProductIds).isOpen;
+        const nextOps = catRepo.setStoreOpenStatus(targetStoreId, body.isOpen, who.username, clock);
         const actorUserId = auditRepo.ensureActorUser(orgId, who, clock);
         const auditDetail = {
           storeId: nextOps.storeId,
@@ -1693,6 +1779,7 @@ export function createSqliteStoreService({
           storeId: nextOps.storeId,
           actorUserId,
           actorLabel: actorLabelFromWho(who, session),
+          permissionCode: 'store:status',
           action: 'store.status.change',
           targetType: 'store',
           targetId: nextOps.storeId,
@@ -1705,9 +1792,12 @@ export function createSqliteStoreService({
     },
 
     setProductSoldOut(who, body, clock = now(), { session = null } = {}) {
-      requireThat(who.role === 'store', '商品手动售罄仅供已登录本店账号操作', 403);
-      if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的商品售罄状态', 403);
-      storeById(who.storeId, catalog);
+      const requestedStoreId = typeof body?.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+      const decision = authorize(who, 'store:soldout', { storeId: requestedStoreId, message: '商品手动售罄仅供已授权本店账号操作' });
+      const targetStoreId = requestedStoreId || who.storeId || (decision.storeIds && decision.storeIds[0]);
+      requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+      authorize(who, 'store:soldout', { storeId: targetStoreId, message: '不能操作其他门店的商品售罄状态' });
+      storeById(targetStoreId, catalog);
       requireThat(body && typeof body.productId === 'string' && body.productId.trim().length > 0, '请选择商品', 400);
       requireThat(typeof body.soldOut === 'boolean', '请指定售罄状态', 400);
       const product = catalog.products.find(p => p.id === body.productId);
@@ -1716,30 +1806,33 @@ export function createSqliteStoreService({
       return runServiceTx(tx => {
         const catRepo = createCatalogRepository(tx);
         const auditRepo = createAuditRepository(tx);
-        const nextOps = catRepo.setProductSoldOut(who.storeId, product.id, body.soldOut, who.username, clock, orgId);
+        const nextOps = catRepo.setProductSoldOut(targetStoreId, product.id, body.soldOut, who.username, clock, orgId);
         const actorUserId = auditRepo.ensureActorUser(orgId, who, clock);
         auditRepo.appendAuditLog({
           organizationId: orgId,
-          storeId: who.storeId,
+          storeId: targetStoreId,
           actorUserId,
           actorLabel: actorLabelFromWho(who, session),
+          permissionCode: 'store:soldout',
           action: 'store.sold_out.change',
           targetType: 'store_product',
-          targetId: `${who.storeId}:${product.id}`,
+          targetId: `${targetStoreId}:${product.id}`,
           outcome: 'success',
-          detail: { storeId: who.storeId, productId: product.id, soldOut: body.soldOut },
+          detail: { storeId: targetStoreId, productId: product.id, soldOut: body.soldOut },
         }, clock);
         catRepo.recordBusinessWrite(orgId, 'store.sold_out.change', clock);
-        return { storeId: who.storeId, productId: product.id, soldOut: body.soldOut, ...nextOps };
+        return { storeId: targetStoreId, productId: product.id, soldOut: body.soldOut, ...nextOps };
       });
     },
 
     // ================= PROCUREMENT / SUPPLY =================
 
     placeSupplyOrder(who, body, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role === 'store', '采购仅供已登录门店使用', 403);
-      if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能跨店提交采购单', 403);
-      const storeId = who.storeId;
+      const requestedStoreId = typeof body?.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+      const decision = authorize(who, 'procurement:create', { storeId: requestedStoreId, message: '采购仅供已授权门店账号使用' });
+      const storeId = requestedStoreId || who.storeId || (decision.storeIds && decision.storeIds[0]);
+      requireThat(Boolean(storeId), '缺少有效的采购门店范围', 403);
+      authorize(who, 'procurement:create', { storeId, message: '不能跨店提交采购单' });
       storeById(storeId, catalog);
       requireThat(validId(body.requestId), '请求编号无效', 400);
       const items = validateSupplyItems(body.items, catalog);
@@ -1801,6 +1894,8 @@ export function createSqliteStoreService({
               ...quote,
               deliveryAddress: storeById(storeId, catalog).address,
               apiDeliveryStatus: 'await_pay',
+              createdByUserId: actorUserId,
+              createdByUsername: who.username || null,
               events: [{ type: 'placed', at: ts, nodeId: null, note: '' }],
             },
           }, clock);
@@ -1839,10 +1934,58 @@ export function createSqliteStoreService({
     },
 
     approveSupplyOrder(who, orderId, body, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role === 'hq', '仅供已登录总部账号操作', 403);
+      authorize(who, 'procurement:approve', { message: '无权审批采购单（需要 procurement:approve 权限）' });
       const action = body?.action;
       requireThat(action === 'approve' || action === 'reject', '审批操作仅支持批准（approve）或驳回（reject）', 400);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
+
+      // 自审拦截前置校验：申请人不得审批本人提交的采购单，触发时单独落审计日志（避免被 403 回滚）
+      const prePo = createProcurementRepository(db).getById(orderId);
+      requireThat(prePo, '采购单不存在', 404);
+      const applicantInfo = {
+        userId: prePo.createdByUserId || prePo.snapshot?.createdByUserId || null,
+        username: prePo.snapshot?.createdByUsername || null,
+      };
+      const approverInfo = {
+        userId: who.userId || null,
+        username: who.username || null,
+      };
+      if (isSelfApproval(applicantInfo, approverInfo)) {
+        try {
+          withTransaction(db, tx => {
+            const auditRepo = createAuditRepository(tx);
+            const approverUserId = auditRepo.ensureActorUser(orgId, who, clock);
+            auditRepo.appendAuditLog({
+              organizationId: orgId,
+              storeId: prePo.storeId,
+              actorUserId: approverUserId,
+              actorLabel: actorLabelFromWho(who, session),
+              permissionCode: 'procurement:approve',
+              action: 'supply.approval.self_blocked',
+              targetType: 'purchase_order',
+              targetId: prePo.id,
+              outcome: 'denied',
+              detail: {
+                orderId: prePo.id,
+                orderNumber: prePo.poNo,
+                storeId: prePo.storeId,
+                applicantUserId: applicantInfo.userId,
+                approverUserId,
+                decision: action,
+                code: 'SELF_APPROVAL_FORBIDDEN',
+                outcome: 'denied',
+              },
+            }, clock);
+          });
+        } catch { /* ignore */ }
+        const err = new Fault('采购申请人不得审批本人提交的采购单', 403);
+        err.code = 'SELF_APPROVAL_FORBIDDEN';
+        err.orderId = prePo.id;
+        err.orderNumber = prePo.poNo;
+        err.storeId = prePo.storeId;
+        err.applicantUserId = applicantInfo.userId;
+        throw err;
+      }
 
       return runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
@@ -1964,11 +2107,16 @@ export function createSqliteStoreService({
     },
 
     paySupplyOrder(who, orderId, body, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role === 'store', '仅已登录门店可支付、取消或签收自己的采购单', 403);
+      const decision = authorize(who, 'procurement:pay', { message: '无权执行采购单付款（需要 procurement:pay 权限）' });
       const { action, intentId } = body || {};
       requireThat(['wallet', 'qr_intent', 'qr_confirm'].includes(action), '付款方式不支持', 400);
       const method = action === 'wallet' ? 'wallet' : 'qr';
       const explicitKey = normalizeOptionalKey(idempotencyKey);
+      const isOrgScoped = decision.scopeLevel === SCOPE_LEVELS.ORGANIZATION;
+      const scopedStoreId = isOrgScoped ? null : (who.storeId || (decision.storeIds && decision.storeIds[0]) || null);
+      if (!isOrgScoped) {
+        requireThat(Boolean(scopedStoreId), '缺少有效门店范围', 403);
+      }
 
       return runServiceTx(tx => {
         const procRepo = createProcurementRepository(tx);
@@ -1977,12 +2125,13 @@ export function createSqliteStoreService({
         const catRepo = createCatalogRepository(tx);
         const idemRepo = createIdempotencyRepository(tx);
 
-        const po = procRepo.getById(orderId, who.storeId);
+        const po = procRepo.getById(orderId, scopedStoreId);
         requireThat(po, '采购单不存在', 404);
+        authorize(who, 'procurement:pay', { storeId: po.storeId, message: '无权支付该门店采购单' });
         const actorUserId = auditRepo.ensureActorUser(orgId, who, clock);
 
         const performPay = () => {
-          const cur = procRepo.getById(orderId, who.storeId);
+          const cur = procRepo.getById(orderId, po.storeId);
           if (cur.paymentStatus === 'paid') {
             requireThat(
               cur.snapshot.paymentMethod === method && (action !== 'qr_confirm' || cur.snapshot.paymentIntentId === intentId),
@@ -2078,7 +2227,7 @@ export function createSqliteStoreService({
             businessType: 'purchase',
             idempotencyKey: explicitKey,
             organizationId: orgId,
-            storeId: who.storeId,
+            storeId: po.storeId,
             actorUserId,
             payload: { orderId, action, intentId: intentId ?? null },
           }, performPay, clock).responseBody;
@@ -2096,7 +2245,7 @@ export function createSqliteStoreService({
           businessType: 'purchase',
           idempotencyKey: `auto:purchase.pay:${orderId}`,
           organizationId: orgId,
-          storeId: who.storeId,
+          storeId: po.storeId,
           actorUserId: null,
           payload: { orderId, method, intentId: action === 'qr_confirm' ? intentId : null },
         }, performPay, clock).responseBody;
@@ -2104,7 +2253,9 @@ export function createSqliteStoreService({
     },
 
     cancelSupplyOrder(who, orderId, body = {}, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role === 'store', '仅已登录门店可支付、取消或签收自己的采购单', 403);
+      const decision = authorize(who, 'procurement:cancel', { message: '仅已授权门店可取消自己的采购单' });
+      const scopedStoreId = who.storeId || (decision.storeIds && decision.storeIds[0]) || null;
+      requireThat(Boolean(scopedStoreId), '缺少有效门店范围', 403);
       const note = shortText(body.note ?? '', 120);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
@@ -2115,12 +2266,12 @@ export function createSqliteStoreService({
         const catRepo = createCatalogRepository(tx);
         const idemRepo = createIdempotencyRepository(tx);
 
-        const po = procRepo.getById(orderId, who.storeId);
+        const po = procRepo.getById(orderId, scopedStoreId);
         requireThat(po, '采购单不存在', 404);
         const actorUserId = auditRepo.ensureActorUser(orgId, who, clock);
 
         const performCancel = () => {
-          const cur = procRepo.getById(orderId, who.storeId);
+          const cur = procRepo.getById(orderId, scopedStoreId);
           if (cur.deliveryStatus === 'cancelled') {
             return { responseStatus: 200, responseBody: toApiPurchaseOrder(cur, clock, catalog) };
           }
@@ -2181,7 +2332,7 @@ export function createSqliteStoreService({
             businessType: 'purchase',
             idempotencyKey: explicitKey,
             organizationId: orgId,
-            storeId: who.storeId,
+            storeId: scopedStoreId,
             actorUserId,
             payload: { orderId, note },
           }, performCancel, clock).responseBody;
@@ -2191,7 +2342,8 @@ export function createSqliteStoreService({
     },
 
     resolveSupplyDiscrepancy(who, orderId, body, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role === 'hq', '仅供已登录总部账号操作', 403);
+      const neededPerm = body?.action === 'offset_confirmed' ? 'procurement:discrepancy_offset' : 'procurement:discrepancy';
+      authorize(who, neededPerm, { message: '无权处理该采购签收差异' });
       const explicitKey = normalizeOptionalKey(idempotencyKey);
 
       return runServiceTx(tx => {
@@ -2235,11 +2387,16 @@ export function createSqliteStoreService({
 
     dispatchSupplyOrder(who, orderId, body, clock = now(), { session = null, idempotencyKey = null } = {}) {
       const routeActions = ['arrive', 'deliver', 'exception'];
-      requireThat(
-        who.role === 'hq' || (who.role === 'logistics' && routeActions.includes(body?.action)),
-        '没有相应的配送操作权限',
-        403
-      );
+      const isOffsetAction = body?.action === 'resolve_issue' && (body?.refundShortage === true || body?.resolution === 'offset_confirmed');
+      if (isOffsetAction) {
+        authorize(who, 'procurement:discrepancy_offset', { message: '确认差异冲销退款需要财务资金权限' });
+      } else if (routeActions.includes(body?.action)) {
+        if (!hasPermission(who, 'procurement:dispatch') && !hasPermission(who, 'procurement:dispatch_route')) {
+          authorize(who, 'procurement:dispatch', { message: '没有相应的配送操作权限' });
+        }
+      } else {
+        authorize(who, 'procurement:dispatch', { message: '没有相应的配送操作权限' });
+      }
       const { action, nodeId } = body || {};
       const note = shortText(body?.note ?? '', 120);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
@@ -2440,7 +2597,9 @@ export function createSqliteStoreService({
     },
 
     receiptSupplyOrder(who, orderId, body, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role === 'store', '仅已登录门店可支付、取消或签收自己的采购单', 403);
+      const decision = authorize(who, 'procurement:receipt', { message: '仅已授权门店可签收自己的采购单' });
+      const scopedStoreId = who.storeId || (decision.storeIds && decision.storeIds[0]) || null;
+      requireThat(Boolean(scopedStoreId), '缺少有效门店范围', 403);
       const stage = resolveReceiptStage(body);
       const note = shortText(body?.note ?? '', 120);
       const explicitKey = normalizeOptionalKey(idempotencyKey);
@@ -2452,12 +2611,12 @@ export function createSqliteStoreService({
         const catRepo = createCatalogRepository(tx);
         const idemRepo = createIdempotencyRepository(tx);
 
-        const po = procRepo.getById(orderId, who.storeId);
+        const po = procRepo.getById(orderId, scopedStoreId);
         requireThat(po, '采购单不存在', 404);
         const actorUserId = auditRepo.ensureActorUser(orgId, who, clock);
 
         const executeReceiptCore = () => {
-          const cur = procRepo.getById(orderId, who.storeId);
+          const cur = procRepo.getById(orderId, scopedStoreId);
           const ts = clock.toISOString();
           const day = bizDate(clock);
           const events = [...(cur.snapshot.events || [])];
@@ -2761,7 +2920,7 @@ export function createSqliteStoreService({
             businessType: 'purchase',
             idempotencyKey: explicitKey,
             organizationId: orgId,
-            storeId: who.storeId,
+            storeId: scopedStoreId,
             actorUserId,
             payload: { orderId, stage, items: body?.items ?? null, note, issueType: body?.issueType ?? null },
           }, executeReceiptCore, clock).responseBody;
@@ -2777,7 +2936,7 @@ export function createSqliteStoreService({
           businessType: 'purchase',
           idempotencyKey: `auto:purchase.receipt:${orderId}:${stage}`,
           organizationId: orgId,
-          storeId: who.storeId,
+          storeId: scopedStoreId,
           actorUserId: null,
           payload: { orderId, stage, items: body?.items ?? null, note, issueType: body?.issueType ?? null },
         }, executeReceiptCore, clock).responseBody;
@@ -2787,7 +2946,7 @@ export function createSqliteStoreService({
     // ================= SETTLEMENT & BANNER =================
 
     settleDay(who, body = {}, clock = now(), { session = null, idempotencyKey = null } = {}) {
-      requireThat(who.role === 'hq', '仅供已登录总部账号操作', 403);
+      authorize(who, 'hq:settle', { message: '无权执行资金结算（需要 hq:settle 财务权限）' });
       const day = bizDate(clock);
       const settleDate = body.date ?? day;
       checkDate(settleDate);
@@ -2985,7 +3144,7 @@ export function createSqliteStoreService({
     },
 
     updateBanner(who, body, clock = now(), { session = null } = {}) {
-      requireThat(who.role === 'hq', '仅供已登录总部账号操作', 403);
+      authorize(who, 'hq:banner', { message: '无权修改首页宣传 Banner（需要 hq:banner 权限）' });
       requireThat(typeof body.active === 'boolean', '请选择是否启用宣传图', 400);
       const banner = {
         kicker: shortText(body.kicker, 24),
@@ -3015,29 +3174,51 @@ export function createSqliteStoreService({
       });
     },
 
-    recordAuthAudit({ session = null, actor = null, action, target = 'auth', detail = {}, outcome = 'success' }, clock = now()) {
+    recordAuthAudit({
+      session = null,
+      actor = null,
+      action,
+      target = 'auth',
+      targetType = 'auth',
+      permissionCode = null,
+      storeId = null,
+      before = null,
+      after = null,
+      detail = {},
+      outcome = 'success',
+    }, clock = now()) {
       try {
         withTransaction(db, tx => {
           const auditRepo = createAuditRepository(tx);
-          const actorUserId = session?.username
-            ? auditRepo.ensureActorUser(orgId, { role: session.role, username: session.username }, clock)
+          const actorUserId = session?.userId || session?.username
+            ? auditRepo.ensureActorUser(orgId, { userId: session.userId, role: session.role, username: session.username }, clock)
             : null;
           auditRepo.appendAuditLog({
             organizationId: orgId,
-            storeId: session?.storeId || null,
+            storeId: storeId ?? session?.storeId ?? null,
             actorUserId,
             actorLabel: actor || formatActor(session),
+            permissionCode,
             action,
-            targetType: 'auth',
+            targetType,
             targetId: target,
             outcome,
+            before,
+            after,
             detail,
           }, clock);
         });
         return true;
-      } catch {
+      } catch (err) {
+        console.error('[sqlite-audit] 安全审计写入失败:', err?.message || err);
         return false;
       }
+    },
+
+    syncBusinessWriteIfNeeded,
+
+    listAuditLogs(filter = {}) {
+      return createAuditRepository(db).listAuditLogs(filter);
     },
   };
 

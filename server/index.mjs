@@ -22,7 +22,22 @@ import {
   migrateLegacyHolds, pendingExpired, expireTimedOutOrders, acceptProcurementStock,
 } from './inventory.mjs';
 import { buildReportsView, exportReportCsv } from './reports.mjs';
-import { createAuth } from './auth.mjs';
+import {
+  createAuth,
+  resolveTrustedClientIp,
+  requiredPermissionForRoleGovernance,
+  requiredPermissionForTargetUserGovernance,
+} from './auth.mjs';
+import {
+  SCOPE_LEVELS,
+  authorize,
+  hasPermission,
+  isFinanceControlledRole,
+  isFinancialPermission,
+  isPrivilegedRole,
+  roleHasFinancialPermission,
+} from './rbac.mjs';
+import { createWechatAuth } from './wechat-auth.mjs';
 import { createAuditLogger, maskIdentifier } from './audit.mjs';
 import {
   openDatabase,
@@ -105,14 +120,23 @@ function extractIdempotencyKey(req, body) {
   }
   return null;
 }
-// 总部当前明确为全门店管理员（区域分级授权留待 v0.6 RBAC）；门店严格限定归属本店。
-function canOperate(who, storeId) {
-  if (who.role === 'store') return who.storeId === storeId;
-  if (who.role === 'hq') return true;
-  return false;
+function readJsonAuditLines(filePath, { action = null, limit = 100 } = {}) {
+  if (!filePath || !existsSync(filePath)) return [];
+  try {
+    const lines = readFileSync(filePath, 'utf8').trim().split('\n').filter(Boolean);
+    const parsed = [];
+    for (let i = lines.length - 1; i >= 0 && parsed.length < limit; i--) {
+      try {
+        const rec = JSON.parse(lines[i]);
+        if (action && rec.action !== action) continue;
+        parsed.push(rec);
+      } catch { /* ignore malformed line */ }
+    }
+    return parsed;
+  } catch {
+    return [];
+  }
 }
-function requireOperator(who, storeId) { requireThat(canOperate(who, storeId), '不能操作此门店的订单', 403); }
-const requireHQ = who => requireThat(who.role === 'hq', '仅供已登录总部账号操作', 403);
 function publicLogistics(order) {
   const { id, number, storeId, deliveryStatus, deliveryDate, plannedStart, plannedEnd, nodes, events, dispatchedAt, deliveredAt, receivedAt, receipt, issue, issueResolution, sla } = order;
   return {
@@ -126,13 +150,18 @@ export function createDemoServer({
   now = () => new Date(),
   env = process.env,
   storeAccounts,
+  personalUsers,
   catalogPath,
   catalog,
   auditLogPath,
+  compensationLogPath: explicitCompensationLogPath,
+  compensationFsOps,
   lockPath,
   storageBackend,
   sqlitePath,
   seed = true,
+  wechatFetch,
+  allowWechatMockForTest = false,
 } = {}) {
   if (lockPath !== undefined) {
     throw new Error('禁止自定义服务锁路径（lockPath），服务锁路径固定由数据文件路径推导');
@@ -231,6 +260,7 @@ export function createDemoServer({
   let products;
   let state = null;
   let auth;
+  let wechatAuth;
   let audit;
   let storageId = null;
   let manifestTargets = [];
@@ -784,7 +814,6 @@ export function createDemoServer({
       state = load(resolvedDbPath, now(), activeCatalog);
     }
 
-    auth = createAuth(env, now, { storeAccounts, catalog: activeCatalog });
     const lockSourcePath = resolvedBackend === STORAGE_BACKENDS.SQLITE
       ? (resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? resolvedSqlitePath : null)
       : resolvedDbPath;
@@ -795,6 +824,35 @@ export function createDemoServer({
       ? auditLogPath
       : (env?.AUDIT_LOG_PATH ? resolve(env.AUDIT_LOG_PATH) : defaultAuditDirPath);
     audit = createAuditLogger({ filePath: resolvedAuditPath, now });
+    const compensationLogPath = explicitCompensationLogPath !== undefined
+      ? explicitCompensationLogPath
+      : (resolvedAuditPath
+          ? `${resolvedAuditPath}.compensation.jsonl`
+          : (resolvedSqlitePath && resolvedSqlitePath !== ':memory:' ? `${resolvedSqlitePath}.audit-compensation.jsonl` : null));
+    const onSecurityWrite = resolvedBackend === STORAGE_BACKENDS.SQLITE
+      ? () => sqliteService.syncBusinessWriteIfNeeded()
+      : null;
+
+    auth = createAuth(env, now, {
+      storeAccounts,
+      personalUsers,
+      catalog: activeCatalog,
+      sqliteDb,
+      onSecurityWrite,
+      getAuditLogger: () => audit,
+      compensationLogPath,
+      compensationFsOps,
+      allowWechatMockForTest,
+    });
+    wechatAuth = createWechatAuth({
+      auth,
+      env,
+      now,
+      sqliteDb,
+      fetchImpl: wechatFetch,
+      allowWechatMockForTest,
+      onSecurityWrite,
+    });
 
     // 数据与认证初始化全部通过后再落盘持久化存储身份与切流状态，避免损坏启动残留脏清单
     persistStorageManifest({
@@ -809,6 +867,57 @@ export function createDemoServer({
   }
 
   const isSqlite = resolvedBackend === STORAGE_BACKENDS.SQLITE;
+
+  function recordSecurityAudit(entry, clock, { skipSqlite = false } = {}) {
+    audit.log(entry);
+    if (isSqlite && !skipSqlite) {
+      sqliteService.recordAuthAudit(entry, clock);
+    }
+  }
+
+  function authorizeRoute(who, session, permission, { storeId = null, message = null, path = '', method = '', clock = now() } = {}) {
+    return authorize(who, permission, {
+      storeId,
+      message,
+      onDenied: decision => {
+        const financial = isFinancialPermission(permission);
+        const shouldAudit = financial
+          || who?.authenticated
+          || permission.startsWith('auth:')
+          || permission.startsWith('audit:')
+          || permission.startsWith('wechat:');
+        if (!shouldAudit) return;
+        recordSecurityAudit({
+          session: session || (who?.authenticated ? who : null),
+          action: 'rbac.permission.denied',
+          permissionCode: permission,
+          targetType: 'route',
+          target: path || permission,
+          storeId: storeId || who?.storeId || null,
+          outcome: 'denied',
+          detail: {
+            permission,
+            financial,
+            roles: Array.isArray(who?.roles) ? who.roles : [],
+            storeId: who?.storeId || null,
+            targetStoreId: storeId || null,
+            method,
+            path,
+            code: decision.code || 'PERMISSION_DENIED',
+            reason: decision.reason || '权限不足',
+            outcome: 'denied',
+          },
+        }, clock);
+      },
+    });
+  }
+
+  function resolveScopedStoreId(who, decision, requestedStoreId = null) {
+    if (requestedStoreId) return requestedStoreId;
+    if (who?.storeId) return who.storeId;
+    if (Array.isArray(decision?.storeIds) && decision.storeIds.length > 0) return decision.storeIds[0];
+    return null;
+  }
 
   const server = createServer(async (req, res) => {
     try {
@@ -825,12 +934,36 @@ export function createDemoServer({
       }
 
       const clock = now(), day = bizDate(clock), method = req.method;
+      const trustedClientIp = resolveTrustedClientIp(req, env);
 
       if (pathname === '/api/health' && method === 'GET') {
+        const baseAuditHealth = audit.getHealth();
+        const compHealth = auth.getAuditCompensationHealth();
+        const compatRevokeHealth = auth.getCompatRevocationHealth();
+        const unpersistedCompensationCount = Number(compHealth.unpersistedCount || 0);
+        const corruptCompensationCount = Number(compHealth.corruptRecordCount || 0);
+        const auditHealthy = Boolean(
+          baseAuditHealth.healthy &&
+          compHealth.healthy &&
+          unpersistedCompensationCount === 0 &&
+          corruptCompensationCount === 0
+        );
+        const securityHealthy = Boolean(compatRevokeHealth.healthy);
         return json(res, {
           mode: 'simulation',
           businessDate: day,
-          audit: audit.getHealth(),
+          healthy: auditHealthy && securityHealthy,
+          audit: {
+            ...baseAuditHealth,
+            healthy: auditHealthy,
+            unpersistedCompensationCount,
+            corruptCompensationCount,
+            compensation: compHealth,
+          },
+          security: {
+            healthy: securityHealthy,
+            compatRevocation: compatRevokeHealth,
+          },
           storage: {
             backend: resolvedBackend,
           },
@@ -852,20 +985,64 @@ export function createDemoServer({
       }
       if (pathname === '/api/auth/logout' && method === 'POST') {
         const session = auth.resolveSession(req);
-        const logoutResult = auth.logout(req);
+        const logoutResult = auth.logout(req, { session });
         const logoutAudit = {
           session,
           action: 'auth.logout',
           target: session?.storeId ? `store:${session.storeId}` : (session ? `role:${session.role}` : 'session'),
           detail: {
             hadSession: Boolean(session),
+            userId: session?.userId || null,
             role: session?.role || null,
             storeId: session?.storeId || null,
+            outcome: 'success',
           },
         };
-        audit.log(logoutAudit);
-        if (isSqlite) sqliteService.recordAuthAudit({ ...logoutAudit, outcome: 'success' }, clock);
+        // SQLite 模式下 auth.logout 已同事务写库审计（或已落补偿记录），此处仅写外部 JSONL
+        recordSecurityAudit({ ...logoutAudit, outcome: 'success' }, clock, { skipSqlite: true });
         return json(res, logoutResult);
+      }
+      if (pathname === '/api/auth/wechat/login' && method === 'POST') {
+        try {
+          const body = await requestBody(req);
+          const { response, auditMeta } = await wechatAuth.loginCustomer({
+            code: body.code,
+            clientIp: trustedClientIp,
+          });
+          // SQLite 模式下 wechatAuth.loginCustomer 已在签发会话同事务内写入 audit_logs
+          recordSecurityAudit({
+            session: { role: 'customer', userId: response.userId },
+            action: 'auth.wechat.login.success',
+            target: `user:${response.userId}`,
+            outcome: 'success',
+            detail: {
+              userId: auditMeta.userId,
+              openidDigest: auditMeta.openidDigest,
+              provider: auditMeta.provider,
+              authMethod: auditMeta.authMethod,
+              simulated: auditMeta.simulated,
+              isNewUser: auditMeta.isNewUser,
+              outcome: 'success',
+            },
+          }, clock, { skipSqlite: true });
+          return json(res, response);
+        } catch (err) {
+          recordSecurityAudit({
+            session: null,
+            action: 'auth.wechat.login.failure',
+            target: 'wechat:login',
+            outcome: 'failure',
+            detail: {
+              status: err instanceof Fault ? err.status : 500,
+              code: err instanceof Fault && err.code ? err.code : null,
+              reason: err instanceof Fault ? err.message : '微信登录异常',
+              dimension: err?.dimension ?? null,
+              retryAfterSeconds: err?.retryAfterSeconds ?? null,
+              outcome: 'failure',
+            },
+          }, clock);
+          throw err;
+        }
       }
       if (method === 'POST' && ['/api/auth/login', '/api/auth/store/login', '/api/auth/hq/login', '/api/auth/logistics/login'].includes(pathname)) {
         const existingSession = auth.resolveSession(req);
@@ -881,28 +1058,55 @@ export function createDemoServer({
         let attemptedStoreId = null;
         try {
           const body = await requestBody(req);
-          role = pathRole ?? (typeof body.role === 'string' ? body.role.trim() : null);
+          role = pathRole ?? (typeof body.role === 'string' && body.role.trim() ? body.role.trim() : null);
           attemptedUsername = typeof body.username === 'string' && body.username.trim() ? body.username.trim() : null;
           attemptedStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
-          const issued = auth.login(role, body);
+          const issued = auth.login(role, body, {
+            clientIp: trustedClientIp,
+            entry: `password:${pathRole || role || 'personal'}`,
+            existingSession,
+          });
           const successAudit = {
-            session: { role: issued.role, username: issued.username, storeId: issued.storeId },
+            session: { role: issued.role, userId: issued.userId, username: issued.username, storeId: issued.storeId },
             action: 'auth.login.success',
             target: issued.storeId ? `store:${issued.storeId}` : `role:${issued.role}`,
             detail: {
               role: issued.role,
+              roles: issued.roles,
+              userId: issued.userId,
               storeId: issued.storeId || null,
+              authMethod: issued.authMethod || 'password',
+              demo: Boolean(issued.demo),
               outcome: 'success',
             },
           };
-          audit.log(successAudit);
-          if (isSqlite) sqliteService.recordAuthAudit({ ...successAudit, outcome: 'success' }, clock);
+          // SQLite 模式下 auth.login 已同事务写入 auth.login.success 审计，此处仅写外部 JSONL
+          recordSecurityAudit({ ...successAudit, outcome: 'success' }, clock, { skipSqlite: true });
           return json(res, issued);
         } catch (err) {
-          const safeRole = ['store', 'hq', 'logistics'].includes(role) ? role : 'unknown';
+          const safeRole = ['store', 'hq', 'logistics', 'customer', 'auditor', 'personal'].includes(role) ? role : 'unknown';
           const safeStoreId = attemptedStoreId
             ? (stores.some(s => s.id === attemptedStoreId) ? attemptedStoreId : maskIdentifier(attemptedStoreId))
             : null;
+          if (err instanceof Fault && err.code === 'LOGIN_RATE_LIMITED') {
+            recordSecurityAudit({
+              session: existingSession,
+              action: 'auth.login.locked',
+              target: safeStoreId ? `store:${safeStoreId}` : `role:${safeRole}`,
+              outcome: 'denied',
+              detail: {
+                role: safeRole === 'unknown' ? null : safeRole,
+                usernameDigest: maskIdentifier(attemptedUsername),
+                failedCount: err.failedCount ?? null,
+                lockedUntil: err.lockedUntil ?? null,
+                retryAfterSeconds: err.retryAfterSeconds ?? null,
+                dimension: err.dimension ?? null,
+                code: 'LOGIN_RATE_LIMITED',
+                outcome: 'denied',
+              },
+            }, clock, { skipSqlite: Boolean(err.sqliteAudited) });
+            throw err;
+          }
           const failAudit = {
             session: existingSession,
             action: 'auth.login.failure',
@@ -914,11 +1118,11 @@ export function createDemoServer({
               status: err instanceof Fault ? err.status : 500,
               code: err instanceof Fault && err.code ? err.code : null,
               reason: err instanceof Fault ? err.message : '登录异常',
+              dimension: err?.dimension ?? null,
               outcome: 'failure',
             },
           };
-          audit.log(failAudit);
-          if (isSqlite) sqliteService.recordAuthAudit({ ...failAudit, outcome: 'failure' }, clock);
+          recordSecurityAudit({ ...failAudit, outcome: 'failure' }, clock, { skipSqlite: Boolean(err?.sqliteAudited) });
           throw err;
         }
       }
@@ -926,9 +1130,30 @@ export function createDemoServer({
       const session = auth.resolveSession(req);
       const who = auth.actor(req);
 
-      // ===== 批次C 运维与双读校验接口（仅总部可查）=====
+      // ===== 批次E RBAC 用户 / 角色 / 会话 / 审计 / 微信员工绑定接口 =====
+      if (pathname === '/api/hq/users' && method === 'GET') {
+        const canListUsers = hasPermission(who, 'auth:manage_users')
+          || hasPermission(who, 'auth:grant_privileged_roles')
+          || hasPermission(who, 'auth:manage_finance_roles');
+        if (!canListUsers) {
+          authorizeRoute(who, session, 'auth:manage_users', { path: pathname, method, clock });
+        }
+        return json(res, { users: auth.listUsers() });
+      }
+      if (pathname === '/api/hq/audit' && method === 'GET') {
+        authorizeRoute(who, session, 'audit:read', { path: pathname, method, clock });
+        const actionFilter = searchParams.get('action') || null;
+        const limitRaw = Number(searchParams.get('limit') || 100);
+        const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.floor(limitRaw)) : 100;
+        const logs = isSqlite
+          ? sqliteService.listAuditLogs({ action: actionFilter, limit })
+          : readJsonAuditLines(audit.filePath, { action: actionFilter, limit });
+        return json(res, { logs });
+      }
+
+      // ===== 批次C 运维与双读校验接口（需要 storage:read 权限）=====
       if (pathname === '/api/hq/storage/status' && method === 'GET') {
-        requireHQ(who);
+        authorizeRoute(who, session, 'storage:read', { path: pathname, method, clock });
         if (isSqlite) {
           const info = sqliteDb.getInfo();
           return json(res, {
@@ -955,7 +1180,7 @@ export function createDemoServer({
       }
 
       if (pathname === '/api/hq/storage/verify' && method === 'GET') {
-        requireHQ(who);
+        authorizeRoute(who, session, 'storage:read', { path: pathname, method, clock });
         if (isSqlite) {
           requireThat(resolvedDbPath && existsSync(resolvedDbPath), '未找到用于双读比对的 JSON 源文件', 404);
           const jsonState = load(resolvedDbPath, clock, activeCatalog);
@@ -984,63 +1209,118 @@ export function createDemoServer({
         const clientId = searchParams.get('clientId');
         const channel = searchParams.get('channel');
         let storeId = searchParams.get('storeId');
-        requireThat(who.role !== 'logistics', '配送角色不能查看门店点单记录', 403);
-        if (storeId) {
-          requireOperator(who, storeId);
-          storeId = storeById(storeId, activeCatalog).id;
-        } else if (who.role === 'store') {
-          storeId = who.storeId;
-        } else if (who.role === 'customer') {
+
+        if (who.authenticated && who.role === 'customer') {
+          if (storeId) {
+            authorizeRoute(who, session, 'orders:read', { storeId, path: pathname, method, clock, message: '顾客不能查询门店全部订单' });
+          }
+          authorizeRoute(who, session, 'orders:read_own', { path: pathname, method, clock });
           requireThat(channel !== 'pos', '顾客不能查询线下 POS 订单', 403);
+        } else if (!who.authenticated) {
+          if (storeId) {
+            authorizeRoute(who, session, 'orders:read', { storeId, path: pathname, method, clock, message: '不能操作此门店的订单' });
+          }
+          requireThat(channel !== 'pos', '顾客不能查询线下 POS 订单', 403);
+          if (!auth.demoMode) {
+            const err = new Fault('非演示模式下顾客查单须先登录顾客会话', 401);
+            err.code = 'CUSTOMER_AUTH_REQUIRED';
+            throw err;
+          }
           requireThat(typeof clientId === 'string' && /^[\w-]{8,90}$/.test(clientId), '缺少有效客户端编号', 400);
+        } else {
+          const decision = authorizeRoute(who, session, 'orders:read', {
+            storeId: storeId || null,
+            path: pathname,
+            method,
+            clock,
+            message: '无权查看此门店的订单记录',
+          });
+          if (storeId) {
+            storeId = storeById(storeId, activeCatalog).id;
+          } else if (decision.scopeLevel === SCOPE_LEVELS.STORE) {
+            storeId = resolveScopedStoreId(who, decision);
+          }
         }
+
         if (isSqlite) {
           return json(res, sqliteService.listOrders({ who, storeId, clientId, channel }, clock));
         }
+        const isAuthenticatedCustomer = Boolean(who.authenticated && who.role === 'customer' && who.userId);
+        const isAnonymousCustomer = !who.authenticated;
         const list = state.orders.filter(x => {
-          if (who.role === 'customer' && x.channel !== 'mini') return false;
+          if (isAuthenticatedCustomer) {
+            if (x.channel !== 'mini') return false;
+            if (x.customerUserId !== who.userId) return false;
+          } else if (isAnonymousCustomer) {
+            if (x.channel !== 'mini') return false;
+            if (x.customerUserId) return false;
+            if (clientId && x.clientId !== clientId) return false;
+          } else {
+            if (clientId && x.clientId !== clientId) return false;
+          }
           if (storeId && x.storeId !== storeId) return false;
-          if (clientId && x.clientId !== clientId) return false;
           if (channel && x.channel !== channel) return false;
           return true;
         });
         return json(res, { orders: [...list].reverse().map(order => pendingExpired(order, clock) ? { ...order, status: 'expired' } : order) });
       }
       if (pathname === '/api/procurement' && method === 'GET') {
-        requireThat(who.role === 'store', '采购仅供已登录门店使用', 403);
         const qStore = searchParams.get('storeId');
-        if (qStore) requireThat(qStore === who.storeId, '不能查看其他门店的采购信息', 403);
+        const decision = authorizeRoute(who, session, 'procurement:read', {
+          storeId: qStore || null,
+          path: pathname,
+          method,
+          clock,
+          message: '采购仅供已授权门店账号使用',
+        });
+        const targetStoreId = resolveScopedStoreId(who, decision, qStore || null);
+        requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+        authorizeRoute(who, session, 'procurement:read', { storeId: targetStoreId, path: pathname, method, clock, message: '不能查看其他门店的采购信息' });
         if (isSqlite) {
-          return json(res, sqliteService.getProcurementView(who.storeId, clock));
+          return json(res, sqliteService.getProcurementView(targetStoreId, clock));
         }
-        return json(res, { ...supplyView(state, who.storeId, clock, activeCatalog), inventory: inventoryView(state, who.storeId, clock, activeCatalog) });
+        return json(res, { ...supplyView(state, targetStoreId, clock, activeCatalog), inventory: inventoryView(state, targetStoreId, clock, activeCatalog) });
       }
       if (pathname === '/api/store/operations' && method === 'GET') {
-        requireThat(who.role === 'store', '门店营业状态与售罄设置仅供已登录本店账号操作', 403);
         const qStore = searchParams.get('storeId');
-        if (qStore) requireThat(qStore === who.storeId, '不能查看其他门店的营业状态或售罄设置', 403);
+        const decision = authorizeRoute(who, session, 'store:ops_read', {
+          storeId: qStore || null,
+          path: pathname,
+          method,
+          clock,
+          message: '门店营业状态与售罄设置仅供已授权本店账号查看',
+        });
+        const targetStoreId = resolveScopedStoreId(who, decision, qStore || null);
+        requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+        authorizeRoute(who, session, 'store:ops_read', { storeId: targetStoreId, path: pathname, method, clock, message: '不能查看其他门店的营业状态或售罄设置' });
         if (isSqlite) {
-          return json(res, sqliteService.getStoreOperationsView(who.storeId, clock));
+          return json(res, sqliteService.getStoreOperationsView(targetStoreId, clock));
         }
-        const ops = getStoreOps(state, who.storeId, activeCatalog);
-        const view = visibleCatalog(state, who.storeId, products, clock, activeCatalog);
-        const inv = inventoryView(state, who.storeId, clock, activeCatalog);
+        const ops = getStoreOps(state, targetStoreId, activeCatalog);
+        const view = visibleCatalog(state, targetStoreId, products, clock, activeCatalog);
+        const inv = inventoryView(state, targetStoreId, clock, activeCatalog);
         return json(res, { ...ops, stockGrams: view.stockGrams, products: view.products, lowStockItems: inv.lowStockItems, lowStockCount: inv.lowStockCount, ingredients: inv.ingredients });
       }
       if (pathname === '/api/supply/payables' && method === 'GET') {
-        requireHQ(who);
+        authorizeRoute(who, session, 'supply:payables', { path: pathname, method, clock, message: '仅供已授权总部角色查看应付账款' });
         if (isSqlite) {
           return json(res, sqliteService.getSupplyPayables(null, clock));
         }
         return json(res, supplyPayables(state, null, clock, activeCatalog));
       }
       if (pathname === '/api/supply/overview' && method === 'GET') {
-        requireThat(who.role === 'hq' || who.role === 'logistics', '采购配送仅供已登录总部或配送员查看', 403);
+        const canFullSupply = hasPermission(who, 'supply:read');
+        const canLogistics = hasPermission(who, 'supply:read_logistics');
+        if (!canFullSupply && !canLogistics) {
+          authorizeRoute(who, session, 'supply:read', { path: pathname, method, clock, message: '采购配送仅供已授权总部或配送员查看' });
+        }
         if (isSqlite) {
           return json(res, sqliteService.getSupplyOverview(who, clock));
         }
         const v = supplyView(state, null, clock, activeCatalog);
-        if (who.role === 'logistics') return json(res, { stores, orders: v.orders.filter(x => ['in_transit', 'delivered'].includes(x.deliveryStatus)).map(publicLogistics) });
+        if (!canFullSupply && canLogistics) {
+          return json(res, { stores, orders: v.orders.filter(x => ['in_transit', 'delivered'].includes(x.deliveryStatus)).map(publicLogistics) });
+        }
         return json(res, {
           orders: v.orders,
           products: v.products,
@@ -1052,7 +1332,7 @@ export function createDemoServer({
         });
       }
       if (pathname === '/api/hq' && method === 'GET') {
-        requireHQ(who);
+        authorizeRoute(who, session, 'hq:read', { path: pathname, method, clock, message: '仅供已授权总部账号查看' });
         const targetDate = searchParams.get('date') || day;
         if (isSqlite) {
           return json(res, sqliteService.getHqView(targetDate, clock));
@@ -1060,7 +1340,7 @@ export function createDemoServer({
         return json(res, hqView(state, targetDate, activeCatalog));
       }
       if (pathname === '/api/hq/reports' && method === 'GET') {
-        requireHQ(who);
+        authorizeRoute(who, session, 'hq:reports', { path: pathname, method, clock, message: '仅供已授权总部账号查看经营报表' });
         const options = {
           startDate: searchParams.get('startDate') || undefined,
           endDate: searchParams.get('endDate') || undefined,
@@ -1072,7 +1352,7 @@ export function createDemoServer({
         return json(res, buildReportsView(state, options, clock, activeCatalog));
       }
       if (pathname === '/api/hq/reports/export' && method === 'GET') {
-        requireHQ(who);
+        authorizeRoute(who, session, 'hq:reports', { path: pathname, method, clock, message: '仅供已授权总部账号导出经营报表' });
         const type = searchParams.get('type') || '';
         const options = {
           startDate: searchParams.get('startDate') || undefined,
@@ -1095,24 +1375,276 @@ export function createDemoServer({
       const body = await requestBody(req);
       const idempotencyKey = extractIdempotencyKey(req, body);
 
+      // ===== 批次E 治理与微信员工绑定 POST 接口 =====
+      if (pathname === '/api/hq/users') {
+        authorizeRoute(who, session, 'auth:manage_users', { path: pathname, method, clock });
+        const requestedRoles = Array.isArray(body.roleScopes)
+          ? body.roleScopes.map(rs => (typeof rs === 'string' ? rs : rs?.role)).filter(Boolean)
+          : (Array.isArray(body.roles) ? body.roles.map(r => (typeof r === 'string' ? r : r?.role)).filter(Boolean) : []);
+        if (requestedRoles.some(isFinanceControlledRole)) {
+          authorizeRoute(who, session, 'auth:manage_finance_roles', {
+            path: pathname,
+            method,
+            clock,
+            message: '创建包含财务角色的账号需要独立财务角色授权权限（auth:manage_finance_roles）',
+          });
+        }
+        if (requestedRoles.some(r => isPrivilegedRole(r) && !isFinanceControlledRole(r))) {
+          authorizeRoute(who, session, 'auth:grant_privileged_roles', {
+            path: pathname,
+            method,
+            clock,
+            message: '创建高权限角色账号需要独立高权角色授权权限（auth:grant_privileged_roles）',
+          });
+        }
+        const created = auth.createUser(body, who);
+        recordSecurityAudit({
+          session,
+          action: 'rbac.user.create',
+          permissionCode: requiredPermissionForTargetUserGovernance(requestedRoles, { userType: created.userType }),
+          targetType: 'user',
+          target: `user:${created.id}`,
+          outcome: 'success',
+          detail: {
+            targetUserId: created.id,
+            username: created.username,
+            userType: created.userType,
+            roles: created.roles,
+            storeIds: created.roleScopes.map(rs => rs.storeId).filter(Boolean),
+            outcome: 'success',
+          },
+        }, clock, { skipSqlite: true });
+        return json(res, created, 201);
+      }
+      if (pathname === '/api/hq/sessions/revoke') {
+        authorizeRoute(who, session, 'auth:revoke_sessions', { path: pathname, method, clock });
+        const out = auth.revokeUserSessions(body, who);
+        recordSecurityAudit({
+          session,
+          action: 'auth.session.revoke',
+          permissionCode: 'auth:revoke_sessions',
+          targetType: 'user',
+          target: `user:${out.userId}`,
+          outcome: 'success',
+          detail: {
+            targetUserId: out.userId,
+            revokedCount: out.revokedCount,
+            reason: body.reason || 'admin_revoke',
+            outcome: 'success',
+          },
+        }, clock, { skipSqlite: true });
+        return json(res, out);
+      }
+      if (pathname === '/api/hq/wechat/invites') {
+        authorizeRoute(who, session, 'wechat:invite_staff', { path: pathname, method, clock });
+        const invite = wechatAuth.createStaffInvite(body, who);
+        recordSecurityAudit({
+          session,
+          action: 'wechat.invite.create',
+          permissionCode: 'wechat:invite_staff',
+          targetType: 'user_invite',
+          target: `invite:${invite.inviteId}`,
+          outcome: 'success',
+          detail: {
+            inviteId: invite.inviteId,
+            targetUserId: invite.targetUserId,
+            expiresAt: invite.expiresAt,
+            outcome: 'success',
+          },
+        }, clock, { skipSqlite: true });
+        return json(res, invite, 201);
+      }
+      if (pathname === '/api/auth/wechat/bind-staff') {
+        if (!who.authenticated) {
+          const err = new Fault('员工微信绑定必须先登录本人员工账号', 401);
+          err.code = 'AUTH_REQUIRED';
+          throw err;
+        }
+        if (who.role === 'customer' || who.sessionType === 'customer') {
+          const err = new Fault('顾客微信身份不能直接升级或绑定为员工账号', 403);
+          err.code = 'CUSTOMER_CANNOT_ELEVATE_TO_STAFF';
+          throw err;
+        }
+        authorizeRoute(who, session, 'wechat:bind_staff', { path: pathname, method, clock });
+        const { response, auditMeta } = await wechatAuth.bindStaffWechat(
+          { ...body, req, clientIp: trustedClientIp },
+          who
+        );
+        recordSecurityAudit({
+          session,
+          action: 'wechat.staff.bind',
+          permissionCode: 'wechat:bind_staff',
+          targetType: 'user',
+          target: `user:${who.userId}`,
+          outcome: 'success',
+          detail: {
+            userId: auditMeta.userId,
+            inviteId: auditMeta.inviteId,
+            provider: auditMeta.provider,
+            openidDigest: auditMeta.openidDigest,
+            simulated: auditMeta.simulated,
+            outcome: 'success',
+          },
+        }, clock, { skipSqlite: true });
+        return json(res, response);
+      }
+      if (pathname === '/api/auth/wechat/unbind-staff') {
+        if (!who.authenticated) {
+          const err = new Fault('请先登录', 401);
+          err.code = 'AUTH_REQUIRED';
+          throw err;
+        }
+        const targetUid = typeof body.userId === 'string' && body.userId.trim() ? body.userId.trim() : who.userId;
+        let unbindPerm = 'wechat:bind_staff';
+        if (targetUid !== who.userId) {
+          const existingTarget = auth.loadUserWithScopesById(targetUid);
+          unbindPerm = requiredPermissionForTargetUserGovernance(existingTarget?.roleScopes || [], {
+            userType: existingTarget?.userType || null,
+          });
+          authorizeRoute(who, session, unbindPerm, { path: pathname, method, clock });
+        } else {
+          authorizeRoute(who, session, 'wechat:bind_staff', { path: pathname, method, clock });
+        }
+        const { response, auditMeta } = wechatAuth.unbindStaffWechat({ targetUserId: targetUid, permissionCode: unbindPerm }, who);
+        recordSecurityAudit({
+          session,
+          action: 'wechat.staff.unbind',
+          permissionCode: unbindPerm,
+          targetType: 'user',
+          target: `user:${targetUid}`,
+          outcome: 'success',
+          detail: {
+            targetUserId: auditMeta.targetUserId,
+            provider: auditMeta.provider,
+            revokedCount: auditMeta.revokedCount,
+            outcome: 'success',
+          },
+        }, clock, { skipSqlite: true });
+        return json(res, response);
+      }
+      if (pathname.startsWith('/api/hq/users/')) {
+        const userActionMatch = pathname.match(/^\/api\/hq\/users\/([^/]+)\/(roles\/grant|roles\/revoke|disable|password)$/);
+        if (userActionMatch) {
+          const targetUserId = decodeURIComponent(userActionMatch[1]);
+          const subAction = userActionMatch[2];
+          if (subAction === 'roles/grant') {
+            if (who.authenticated && who.userId === targetUserId && roleHasFinancialPermission(body.role)) {
+              recordSecurityAudit({
+                session,
+                action: 'rbac.permission.denied',
+                permissionCode: requiredPermissionForRoleGovernance(body.role),
+                targetType: 'user',
+                target: `user:${targetUserId}`,
+                outcome: 'denied',
+                detail: {
+                  permission: requiredPermissionForRoleGovernance(body.role),
+                  financial: true,
+                  roles: Array.isArray(who.roles) ? who.roles : [],
+                  method,
+                  path: pathname,
+                  code: 'SELF_FINANCIAL_GRANT_FORBIDDEN',
+                  reason: '职责分离禁止管理员为本人授予资金权限角色',
+                  outcome: 'denied',
+                },
+              }, clock);
+              const err = new Fault('职责分离禁止管理员为本人授予任何资金权限角色', 403);
+              err.code = 'SELF_FINANCIAL_GRANT_FORBIDDEN';
+              throw err;
+            }
+            const reqPerm = requiredPermissionForRoleGovernance(body.role);
+            authorizeRoute(who, session, reqPerm, { path: pathname, method, clock });
+            const updated = auth.grantUserRole(targetUserId, body, who);
+            recordSecurityAudit({
+              session,
+              action: 'rbac.role.grant',
+              permissionCode: reqPerm,
+              targetType: 'user',
+              target: `user:${targetUserId}`,
+              storeId: body.storeId || null,
+              outcome: 'success',
+              detail: { targetUserId, role: body.role, storeId: body.storeId || null, outcome: 'success' },
+            }, clock, { skipSqlite: true });
+            return json(res, updated);
+          }
+          if (subAction === 'roles/revoke') {
+            const reqPerm = requiredPermissionForRoleGovernance(body.role);
+            authorizeRoute(who, session, reqPerm, { path: pathname, method, clock });
+            const updated = auth.revokeUserRole(targetUserId, body, who);
+            recordSecurityAudit({
+              session,
+              action: 'rbac.role.revoke',
+              permissionCode: reqPerm,
+              targetType: 'user',
+              target: `user:${targetUserId}`,
+              storeId: body.storeId || null,
+              outcome: 'success',
+              detail: { targetUserId, role: body.role, storeId: body.storeId || null, outcome: 'success' },
+            }, clock, { skipSqlite: true });
+            return json(res, updated);
+          }
+          const existingTarget = auth.loadUserWithScopesById(targetUserId);
+          const targetPerm = requiredPermissionForTargetUserGovernance(existingTarget?.roleScopes || [], {
+            userType: existingTarget?.userType || null,
+          });
+          authorizeRoute(who, session, targetPerm, { path: pathname, method, clock });
+          if (subAction === 'disable') {
+            const out = auth.disableUser(targetUserId, body, who);
+            recordSecurityAudit({
+              session,
+              action: 'rbac.user.disable',
+              permissionCode: targetPerm,
+              targetType: 'user',
+              target: `user:${targetUserId}`,
+              outcome: 'success',
+              detail: { targetUserId, status: 'disabled', revokedSessions: out.revokedSessions, outcome: 'success' },
+            }, clock, { skipSqlite: true });
+            return json(res, out);
+          }
+          const out = auth.changeUserPassword(targetUserId, body, who);
+          recordSecurityAudit({
+            session,
+            action: 'rbac.user.password_change',
+            permissionCode: targetPerm,
+            targetType: 'user',
+            target: `user:${targetUserId}`,
+            outcome: 'success',
+            detail: { targetUserId, revokedSessions: out.revokedSessions, outcome: 'success' },
+          }, clock, { skipSqlite: true });
+          return json(res, out);
+        }
+      }
+
       if (isSqlite) {
         let result;
         let auditEntry = null;
 
         if (pathname === '/api/orders') {
-          requireThat(who.role !== 'logistics', '配送角色不能创建门店订单', 403);
-          if (who.role === 'store') {
-            requireThat(typeof body.storeId === 'string' && body.storeId === who.storeId, '已登录门店账号只能操作本店订单', 403);
-          } else if (who.role === 'customer') {
-            requireThat(body.channel !== 'pos', '线下开单仅供已登录门店或总部使用', 403);
+          let demoAnonymous = false;
+          if (who.authenticated && who.role === 'customer') {
+            requireThat(body.channel !== 'pos', '线下开单仅供已授权门店或总部使用', 403);
             requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
-          } else if (who.role !== 'hq') {
-            throw new Fault('无权创建门店订单', 403);
+            authorizeRoute(who, session, 'orders:create_own', { path: pathname, method, clock });
+          } else if (!who.authenticated) {
+            requireThat(body.channel !== 'pos', '线下开单仅供已授权门店或总部使用', 403);
+            requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
+            if (!auth.demoMode) {
+              const err = new Fault('非演示模式下顾客下单须先登录顾客会话', 401);
+              err.code = 'CUSTOMER_AUTH_REQUIRED';
+              throw err;
+            }
+            demoAnonymous = true;
+          } else {
+            const targetStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+            authorizeRoute(who, session, 'orders:create', { storeId: targetStoreId, path: pathname, method, clock, message: '无权创建该门店订单' });
           }
-          result = sqliteService.createOrder(who, body, clock, { session, idempotencyKey });
+          result = sqliteService.createOrder(who, body, clock, { session, idempotencyKey, demoAnonymous });
         } else if (pathname === '/api/procurement') {
+          const targetStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+          authorizeRoute(who, session, 'procurement:create', { storeId: targetStoreId, path: pathname, method, clock, message: '采购仅供已授权门店使用' });
           result = sqliteService.placeSupplyOrder(who, body, clock, { session, idempotencyKey });
         } else if (pathname === '/api/store/status') {
+          const targetStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+          authorizeRoute(who, session, 'store:status', { storeId: targetStoreId, path: pathname, method, clock, message: '营业状态开关仅供已授权本店管理员操作' });
           const out = sqliteService.setStoreStatus(who, body, clock, { session });
           result = out.result;
           auditEntry = {
@@ -1122,13 +1654,37 @@ export function createDemoServer({
             detail: out.auditDetail,
           };
         } else if (pathname === '/api/store/sold-out') {
+          const targetStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+          authorizeRoute(who, session, 'store:soldout', { storeId: targetStoreId, path: pathname, method, clock, message: '商品手动售罄仅供已授权本店账号操作' });
           result = sqliteService.setProductSoldOut(who, body, clock, { session });
         } else if (pathname.startsWith('/api/supply/orders/')) {
           const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel|approval|discrepancy)$/);
           requireThat(match, '找不到采购接口', 404);
           const [, orderId, action] = match;
           if (action === 'approval') {
-            result = sqliteService.approveSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
+            authorizeRoute(who, session, 'procurement:approve', { path: pathname, method, clock, message: '无权审批采购单' });
+            try {
+              result = sqliteService.approveSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
+            } catch (err) {
+              if (err instanceof Fault && err.code === 'SELF_APPROVAL_FORBIDDEN') {
+                audit.log({
+                  session,
+                  action: 'supply.approval.self_blocked',
+                  target: `supply_order:${err.orderId || orderId}`,
+                  detail: {
+                    orderId: err.orderId || orderId,
+                    orderNumber: err.orderNumber || null,
+                    storeId: err.storeId || null,
+                    applicantUserId: err.applicantUserId || null,
+                    approverUserId: who.userId || null,
+                    decision: body.action,
+                    code: 'SELF_APPROVAL_FORBIDDEN',
+                    outcome: 'denied',
+                  },
+                });
+              }
+              throw err;
+            }
             auditEntry = {
               session,
               action: body.action === 'approve' ? 'supply.approval.approve' : 'supply.approval.reject',
@@ -1145,17 +1701,34 @@ export function createDemoServer({
               },
             };
           } else if (action === 'discrepancy') {
+            const neededPerm = body.action === 'offset_confirmed' ? 'procurement:discrepancy_offset' : 'procurement:discrepancy';
+            authorizeRoute(who, session, neededPerm, { path: pathname, method, clock, message: '无权处理采购签收差异' });
             result = sqliteService.resolveSupplyDiscrepancy(who, orderId, body, clock, { session, idempotencyKey });
           } else if (action === 'dispatch') {
+            const routeActions = ['arrive', 'deliver', 'exception'];
+            const isOffset = body.action === 'resolve_issue' && (body.refundShortage === true || body.resolution === 'offset_confirmed');
+            if (isOffset) {
+              authorizeRoute(who, session, 'procurement:discrepancy_offset', { path: pathname, method, clock, message: '确认差异冲销退款需要财务权限' });
+            } else if (routeActions.includes(body.action)) {
+              if (!hasPermission(who, 'procurement:dispatch') && !hasPermission(who, 'procurement:dispatch_route')) {
+                authorizeRoute(who, session, 'procurement:dispatch', { path: pathname, method, clock, message: '没有相应的配送操作权限' });
+              }
+            } else {
+              authorizeRoute(who, session, 'procurement:dispatch', { path: pathname, method, clock, message: '没有相应的配送操作权限' });
+            }
             result = sqliteService.dispatchSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
           } else if (action === 'pay') {
+            authorizeRoute(who, session, 'procurement:pay', { path: pathname, method, clock, message: '无权执行采购单付款' });
             result = sqliteService.paySupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
           } else if (action === 'cancel') {
+            authorizeRoute(who, session, 'procurement:cancel', { path: pathname, method, clock, message: '无权取消采购单' });
             result = sqliteService.cancelSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
           } else {
+            authorizeRoute(who, session, 'procurement:receipt', { path: pathname, method, clock, message: '无权签收采购单' });
             result = sqliteService.receiptSupplyOrder(who, orderId, body, clock, { session, idempotencyKey });
           }
         } else if (pathname === '/api/hq/settle') {
+          authorizeRoute(who, session, 'hq:settle', { path: pathname, method, clock, message: '无权执行总部资金结算（需要 hq:settle 财务权限）' });
           const out = sqliteService.settleDay(who, body, clock, { session, idempotencyKey });
           result = out.result;
           auditEntry = {
@@ -1165,14 +1738,27 @@ export function createDemoServer({
             detail: out.auditDetail,
           };
         } else if (pathname === '/api/hq/banner') {
+          authorizeRoute(who, session, 'hq:banner', { path: pathname, method, clock, message: '无权修改首页宣传 Banner' });
           result = sqliteService.updateBanner(who, body, clock, { session });
         } else {
           const match = pathname.match(/^\/api\/orders\/([a-f0-9-]+)\/(pay|refund|status)$/);
           requireThat(match, '找不到接口', 404);
           const [, orderId, action] = match;
           if (action === 'pay') {
-            result = sqliteService.payOrder(who, orderId, body, clock, { session, idempotencyKey });
+            if (who.authenticated && who.role === 'customer') {
+              authorizeRoute(who, session, 'orders:pay_own', { path: pathname, method, clock });
+            } else if (!who.authenticated) {
+              if (!auth.demoMode) {
+                const err = new Fault('非演示模式下顾客支付须先登录顾客会话', 401);
+                err.code = 'CUSTOMER_AUTH_REQUIRED';
+                throw err;
+              }
+            } else {
+              authorizeRoute(who, session, 'orders:pay', { path: pathname, method, clock, message: '无权执行零售订单付款' });
+            }
+            result = sqliteService.payOrder(who, orderId, body, clock, { session, idempotencyKey, demoMode: auth.demoMode });
           } else if (action === 'refund') {
+            authorizeRoute(who, session, 'orders:refund', { path: pathname, method, clock, message: '无权执行订单退款（需要 orders:refund 权限）' });
             const out = sqliteService.refundOrder(who, orderId, body, clock, { session, idempotencyKey });
             result = out.order;
             auditEntry = {
@@ -1182,6 +1768,7 @@ export function createDemoServer({
               detail: out.auditDetail,
             };
           } else {
+            authorizeRoute(who, session, 'orders:status', { path: pathname, method, clock, message: '无权推进订单制作状态' });
             result = sqliteService.changeOrderStatus(who, orderId, body, clock, { session });
           }
         }
@@ -1196,29 +1783,68 @@ export function createDemoServer({
       let auditEntry = null;
 
       if (pathname === '/api/orders') {
-        requireThat(who.role !== 'logistics', '配送角色不能创建门店订单', 403);
-        if (who.role === 'store') {
-          requireThat(typeof body.storeId === 'string' && body.storeId === who.storeId, '已登录门店账号只能操作本店订单', 403);
-        } else if (who.role === 'customer') {
-          requireThat(body.channel !== 'pos', '线下开单仅供已登录门店或总部使用', 403);
+        let customerUserId = null;
+        let demoAnonymous = false;
+        let orderBody = body;
+        if (who.authenticated && who.role === 'customer') {
+          requireThat(body.channel !== 'pos', '线下开单仅供已授权门店或总部使用', 403);
           requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
-        } else if (who.role !== 'hq') {
-          throw new Fault('无权创建门店订单', 403);
+          authorizeRoute(who, session, 'orders:create_own', { path: pathname, method, clock });
+          customerUserId = who.userId;
+          if (!body.clientId) {
+            orderBody = { ...body, clientId: `usr-${who.userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48)}` };
+          }
+        } else if (!who.authenticated) {
+          requireThat(body.channel !== 'pos', '线下开单仅供已授权门店或总部使用', 403);
+          requireThat(body.channel === undefined || body.channel === 'mini', '顾客仅可创建点单渠道订单', 403);
+          if (!auth.demoMode) {
+            const err = new Fault('非演示模式下顾客下单须先登录顾客会话', 401);
+            err.code = 'CUSTOMER_AUTH_REQUIRED';
+            throw err;
+          }
+          demoAnonymous = true;
+        } else {
+          const targetStoreId = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+          authorizeRoute(who, session, 'orders:create', { storeId: targetStoreId, path: pathname, method, clock, message: '无权创建该门店订单' });
         }
-        if (typeof body.storeId === 'string' && activeCatalog.stores.some(s => s.id === body.storeId)) {
-          expireTimedOutOrders(next, clock, activeCatalog, { storeId: body.storeId });
+        if (typeof orderBody.storeId === 'string' && activeCatalog.stores.some(s => s.id === orderBody.storeId)) {
+          expireTimedOutOrders(next, clock, activeCatalog, { storeId: orderBody.storeId });
         }
-        result = createOrder(next, body, clock, activeCatalog);
-        reserveRetail(next, result, clock, activeCatalog);
+        const staffActorUserId = who.authenticated && who.role !== 'customer' ? who.userId : null;
+        result = createOrder(next, orderBody, clock, activeCatalog, {
+          customerUserId,
+          actorUserId: staffActorUserId,
+          demoAnonymous,
+          idempotencyKey,
+        });
+        if (customerUserId && result.customerUserId !== customerUserId) {
+          const err = new Fault('无权访问其他顾客的订单', 403);
+          err.code = 'ORDER_OWNERSHIP_DENIED';
+          throw err;
+        }
+        if (demoAnonymous && result.customerUserId) {
+          const err = new Fault('匿名会话不可访问已绑定内部用户的订单', 403);
+          err.code = 'ORDER_OWNERSHIP_DENIED';
+          throw err;
+        }
+        if (result.status === 'pending_payment') {
+          reserveRetail(next, result, clock, activeCatalog);
+        }
       } else if (pathname === '/api/procurement') {
-        requireThat(who.role === 'store', '采购仅供已登录门店使用', 403);
-        if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能跨店提交采购单', 403);
-        result = placeSupplyOrder(next, who.storeId, body, clock, activeCatalog);
+        const reqStore = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+        const decision = authorizeRoute(who, session, 'procurement:create', { storeId: reqStore, path: pathname, method, clock, message: '采购仅供已授权门店使用' });
+        const targetStoreId = resolveScopedStoreId(who, decision, reqStore);
+        requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+        authorizeRoute(who, session, 'procurement:create', { storeId: targetStoreId, path: pathname, method, clock, message: '不能跨店提交采购单' });
+        result = placeSupplyOrder(next, targetStoreId, body, clock, activeCatalog, { userId: who.userId, username: who.username });
       } else if (pathname === '/api/store/status') {
-        requireThat(who.role === 'store', '营业状态开关仅供已登录本店账号操作', 403);
-        if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的营业状态', 403);
-        const previousIsOpen = getStoreOps(next, who.storeId, activeCatalog).isOpen;
-        result = setStoreBusinessStatus(next, who.storeId, body, clock, activeCatalog, who.username);
+        const reqStore = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+        const decision = authorizeRoute(who, session, 'store:status', { storeId: reqStore, path: pathname, method, clock, message: '营业状态开关仅供已授权本店管理员操作' });
+        const targetStoreId = resolveScopedStoreId(who, decision, reqStore);
+        requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+        authorizeRoute(who, session, 'store:status', { storeId: targetStoreId, path: pathname, method, clock, message: '不能操作其他门店的营业状态' });
+        const previousIsOpen = getStoreOps(next, targetStoreId, activeCatalog).isOpen;
+        result = setStoreBusinessStatus(next, targetStoreId, body, clock, activeCatalog, who.username);
         auditEntry = {
           session,
           action: 'store.status.change',
@@ -1230,16 +1856,40 @@ export function createDemoServer({
           },
         };
       } else if (pathname === '/api/store/sold-out') {
-        requireThat(who.role === 'store', '商品手动售罄仅供已登录本店账号操作', 403);
-        if (body.storeId !== undefined) requireThat(body.storeId === who.storeId, '不能操作其他门店的商品售罄状态', 403);
-        result = setProductSoldOut(next, who.storeId, body, clock, activeCatalog, who.username);
+        const reqStore = typeof body.storeId === 'string' && body.storeId.trim() ? body.storeId.trim() : null;
+        const decision = authorizeRoute(who, session, 'store:soldout', { storeId: reqStore, path: pathname, method, clock, message: '商品手动售罄仅供已授权本店账号操作' });
+        const targetStoreId = resolveScopedStoreId(who, decision, reqStore);
+        requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+        authorizeRoute(who, session, 'store:soldout', { storeId: targetStoreId, path: pathname, method, clock, message: '不能操作其他门店的商品售罄状态' });
+        result = setProductSoldOut(next, targetStoreId, body, clock, activeCatalog, who.username);
       } else if (pathname.startsWith('/api/supply/orders/')) {
         const match = pathname.match(/^\/api\/supply\/orders\/([a-f0-9-]+)\/(pay|dispatch|receipt|cancel|approval|discrepancy)$/);
         requireThat(match, '找不到采购接口', 404);
         const [, orderId, action] = match;
         if (action === 'approval') {
-          requireHQ(who);
-          result = supplyApproval(next, orderId, body, clock, activeCatalog, who.username);
+          authorizeRoute(who, session, 'procurement:approve', { path: pathname, method, clock, message: '无权审批采购单' });
+          try {
+            result = supplyApproval(next, orderId, body, clock, activeCatalog, { userId: who.userId, username: who.username });
+          } catch (err) {
+            if (err instanceof Fault && err.code === 'SELF_APPROVAL_FORBIDDEN') {
+              audit.log({
+                session,
+                action: 'supply.approval.self_blocked',
+                target: `supply_order:${err.orderId || orderId}`,
+                detail: {
+                  orderId: err.orderId || orderId,
+                  orderNumber: err.orderNumber || null,
+                  storeId: err.storeId || null,
+                  applicantUserId: err.applicantUserId || null,
+                  approverUserId: who.userId || null,
+                  decision: body.action,
+                  code: 'SELF_APPROVAL_FORBIDDEN',
+                  outcome: 'denied',
+                },
+              });
+            }
+            throw err;
+          }
           auditEntry = {
             session,
             action: body.action === 'approve' ? 'supply.approval.approve' : 'supply.approval.reject',
@@ -1256,31 +1906,57 @@ export function createDemoServer({
             },
           };
         } else if (action === 'discrepancy') {
-          requireHQ(who);
+          const neededPerm = body.action === 'offset_confirmed' ? 'procurement:discrepancy_offset' : 'procurement:discrepancy';
+          authorizeRoute(who, session, neededPerm, { path: pathname, method, clock, message: '无权处理采购签收差异' });
           result = supplyResolveDiscrepancy(next, orderId, body, clock, activeCatalog, who.username);
         } else if (action === 'dispatch') {
           const routeActions = ['arrive', 'deliver', 'exception'];
-          requireThat(who.role === 'hq' || (who.role === 'logistics' && routeActions.includes(body.action)), '没有相应的配送操作权限', 403);
-          result = supplyDispatch(next, orderId, body, clock, activeCatalog, who.username);
-          if (who.role === 'logistics') result = publicLogistics(result);
-        } else {
-          requireThat(who.role === 'store', '仅已登录门店可支付、取消或签收自己的采购单', 403);
-          if (action === 'pay') result = supplyPayment(next, who.storeId, orderId, body, clock, activeCatalog);
-          else if (action === 'cancel') result = supplyCancel(next, who.storeId, orderId, body, clock, activeCatalog);
-          else {
-            result = supplyReceipt(next, who.storeId, orderId, body, clock, activeCatalog, who.username);
-            if (result.applied) {
-              const stage = result.receiptStage || result.phase || 'initial';
-              acceptProcurementStock(next, result.order, result.accepted, clock, activeCatalog, {
-                receiptKey: result.receiptKey,
-                receiptStage: stage,
-                movementKind: stage === 'reship' ? 'supply_reship_receipt' : 'supply_receipt',
-              });
+          const isOffset = body.action === 'resolve_issue' && (body.refundShortage === true || body.resolution === 'offset_confirmed');
+          let logisticsOnly = false;
+          if (isOffset) {
+            authorizeRoute(who, session, 'procurement:discrepancy_offset', { path: pathname, method, clock, message: '确认差异冲销退款需要财务权限' });
+          } else if (routeActions.includes(body.action)) {
+            const canFull = hasPermission(who, 'procurement:dispatch');
+            const canRoute = hasPermission(who, 'procurement:dispatch_route');
+            if (!canFull && !canRoute) {
+              authorizeRoute(who, session, 'procurement:dispatch', { path: pathname, method, clock, message: '没有相应的配送操作权限' });
             }
+            logisticsOnly = !canFull && canRoute;
+          } else {
+            authorizeRoute(who, session, 'procurement:dispatch', { path: pathname, method, clock, message: '没有相应的配送操作权限' });
+          }
+          result = supplyDispatch(next, orderId, body, clock, activeCatalog, who.username);
+          if (logisticsOnly) result = publicLogistics(result);
+        } else if (action === 'pay') {
+          const decision = authorizeRoute(who, session, 'procurement:pay', { path: pathname, method, clock, message: '无权执行采购单付款' });
+          const targetStoreId = decision.scopeLevel === SCOPE_LEVELS.ORGANIZATION
+            ? null
+            : resolveScopedStoreId(who, decision);
+          if (decision.scopeLevel !== SCOPE_LEVELS.ORGANIZATION) {
+            requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+          }
+          result = supplyPayment(next, targetStoreId, orderId, body, clock, activeCatalog);
+        } else if (action === 'cancel') {
+          const decision = authorizeRoute(who, session, 'procurement:cancel', { path: pathname, method, clock, message: '仅已授权门店可取消自己的采购单' });
+          const targetStoreId = resolveScopedStoreId(who, decision);
+          requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+          result = supplyCancel(next, targetStoreId, orderId, body, clock, activeCatalog);
+        } else {
+          const decision = authorizeRoute(who, session, 'procurement:receipt', { path: pathname, method, clock, message: '仅已授权门店可签收自己的采购单' });
+          const targetStoreId = resolveScopedStoreId(who, decision);
+          requireThat(Boolean(targetStoreId), '缺少有效门店范围', 403);
+          result = supplyReceipt(next, targetStoreId, orderId, body, clock, activeCatalog, who.username);
+          if (result.applied) {
+            const stage = result.receiptStage || result.phase || 'initial';
+            acceptProcurementStock(next, result.order, result.accepted, clock, activeCatalog, {
+              receiptKey: result.receiptKey,
+              receiptStage: stage,
+              movementKind: stage === 'reship' ? 'supply_reship_receipt' : 'supply_receipt',
+            });
           }
         }
       } else if (pathname === '/api/hq/settle') {
-        requireHQ(who);
+        authorizeRoute(who, session, 'hq:settle', { path: pathname, method, clock, message: '无权执行总部资金结算（需要 hq:settle 财务权限）' });
         const settleDate = body.date ?? day;
         result = { batches: settle(next, settleDate, clock, activeCatalog) };
         auditEntry = {
@@ -1296,61 +1972,81 @@ export function createDemoServer({
           },
         };
       } else if (pathname === '/api/hq/banner') {
-        requireHQ(who);
+        authorizeRoute(who, session, 'hq:banner', { path: pathname, method, clock, message: '无权修改首页宣传 Banner' });
         result = updateBanner(next, body);
       } else {
         const match = pathname.match(/^\/api\/orders\/([a-f0-9-]+)\/(pay|refund|status)$/);
         requireThat(match, '找不到接口', 404);
         const [, orderId, action] = match;
         if (action === 'pay') {
-          requireThat(who.role !== 'logistics', '配送角色禁止执行零售订单付款', 403);
+          if (who.authenticated && who.role === 'customer') {
+            authorizeRoute(who, session, 'orders:pay_own', { path: pathname, method, clock });
+          } else if (!who.authenticated) {
+            if (!auth.demoMode) {
+              const err = new Fault('非演示模式下顾客支付须先登录顾客会话', 401);
+              err.code = 'CUSTOMER_AUTH_REQUIRED';
+              throw err;
+            }
+          } else {
+            authorizeRoute(who, session, 'orders:pay', { path: pathname, method, clock, message: '无权操作零售订单付款' });
+          }
           const order = next.orders.find(o => o.id === orderId);
           requireThat(order, '订单不存在', 404);
-          if (who.role === 'customer') {
-            const ownMini = order.channel === 'mini' && typeof body.clientId === 'string' && body.clientId === order.clientId;
-            requireThat(ownMini, '顾客仅可支付本人的点单渠道订单', 403);
-          } else if (who.role === 'store') {
-            requireThat(order.storeId === who.storeId, '门店账号仅可操作本店订单付款', 403);
-          } else if (who.role !== 'hq') {
-            throw new Fault('无权操作订单付款', 403);
+          if (who.authenticated && who.role === 'customer') {
+            if (order.channel !== 'mini' || order.customerUserId !== who.userId) {
+              const err = new Fault('顾客仅可支付本人账号创建的点单渠道订单', 403);
+              err.code = 'ORDER_OWNERSHIP_DENIED';
+              throw err;
+            }
+          } else if (!who.authenticated) {
+            const ownMini = order.channel === 'mini' && !order.customerUserId && typeof body.clientId === 'string' && body.clientId === order.clientId;
+            if (!ownMini) {
+              const err = new Fault('顾客仅可支付本人的点单渠道订单', 403);
+              err.code = 'ORDER_OWNERSHIP_DENIED';
+              throw err;
+            }
+          } else {
+            authorizeRoute(who, session, 'orders:pay', { storeId: order.storeId, path: pathname, method, clock, message: '无权操作该门店订单付款' });
           }
           // 预留规则：待付款单若已在下单时成功占用库存且未超时，即使门店后续手动售罄该商品，仍允许完成付款。
           consumeRetail(next, order, clock, activeCatalog);
           result = payOrder(next, order, clock);
-        } else {
-          requireThat(who.role === 'hq' || who.role === 'store', '无权操作门店订单', 403);
+        } else if (action === 'refund') {
+          authorizeRoute(who, session, 'orders:refund', { path: pathname, method, clock, message: '无权执行订单退款（需要 orders:refund 权限）' });
           const order = next.orders.find(o => o.id === orderId);
           requireThat(order, '订单不存在', 404);
-          requireOperator(who, order.storeId);
-          if (action === 'refund') {
-            const wasAlreadyRefunded = order.status === 'refunded';
-            const priorStatus = wasAlreadyRefunded ? order.refundedFromStatus : order.status;
-            result = refundOrder(next, order, clock);
-            const restoredNow = restoreRetail(next, result, clock, activeCatalog, { previousStatus: priorStatus });
-            if (!wasAlreadyRefunded) {
-              result.inventoryRestored = restoredNow;
-              result.inventoryReturnReason = restoredNow
-                ? 'unmade_auto_restored'
-                : (canRestoreRetailOnRefund(result, priorStatus) ? 'no_inventory_debit' : 'prepared_no_auto_restore');
-            }
-            auditEntry = {
-              session,
-              action: 'order.refund',
-              target: `order:${result.id}`,
-              detail: {
-                orderId: result.id,
-                orderNumber: result.number,
-                storeId: result.storeId,
-                totalFen: result.totalFen,
-                priorStatus,
-                alreadyRefunded: wasAlreadyRefunded,
-                inventoryRestored: Boolean(result.inventoryRestored),
-                inventoryReturnReason: result.inventoryReturnReason || null,
-              },
-            };
-          } else {
-            result = changeStatus(order, body.status, clock);
+          authorizeRoute(who, session, 'orders:refund', { storeId: order.storeId, path: pathname, method, clock, message: '不能操作此门店的订单退款' });
+          const wasAlreadyRefunded = order.status === 'refunded';
+          const priorStatus = wasAlreadyRefunded ? order.refundedFromStatus : order.status;
+          result = refundOrder(next, order, clock);
+          const restoredNow = restoreRetail(next, result, clock, activeCatalog, { previousStatus: priorStatus });
+          if (!wasAlreadyRefunded) {
+            result.inventoryRestored = restoredNow;
+            result.inventoryReturnReason = restoredNow
+              ? 'unmade_auto_restored'
+              : (canRestoreRetailOnRefund(result, priorStatus) ? 'no_inventory_debit' : 'prepared_no_auto_restore');
           }
+          auditEntry = {
+            session,
+            action: 'order.refund',
+            target: `order:${result.id}`,
+            detail: {
+              orderId: result.id,
+              orderNumber: result.number,
+              storeId: result.storeId,
+              totalFen: result.totalFen,
+              priorStatus,
+              alreadyRefunded: wasAlreadyRefunded,
+              inventoryRestored: Boolean(result.inventoryRestored),
+              inventoryReturnReason: result.inventoryReturnReason || null,
+            },
+          };
+        } else {
+          authorizeRoute(who, session, 'orders:status', { path: pathname, method, clock, message: '无权推进订单制作状态' });
+          const order = next.orders.find(o => o.id === orderId);
+          requireThat(order, '订单不存在', 404);
+          authorizeRoute(who, session, 'orders:status', { storeId: order.storeId, path: pathname, method, clock, message: '不能操作此门店的订单' });
+          result = changeStatus(order, body.status, clock);
         }
       }
 
@@ -1363,7 +2059,14 @@ export function createDemoServer({
       if (status === 500) console.error(error.message);
       if (!res.headersSent && !res.destroyed) {
         const code = (error instanceof Fault || isConflict) && error.code ? { code: error.code } : {};
-        json(res, { error: statusText[status] || error.message, ...code }, status);
+        const rateMeta = status === 429 && error instanceof Fault
+          ? {
+              ...(error.dimension ? { dimension: error.dimension } : {}),
+              ...(error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
+              ...(error.lockedUntil ? { lockedUntil: error.lockedUntil } : {}),
+            }
+          : {};
+        json(res, { error: statusText[status] || error.message, ...code, ...rateMeta }, status);
       }
     }
   });
@@ -1371,6 +2074,8 @@ export function createDemoServer({
   server.storageBackend = resolvedBackend;
   server.storageId = storageId;
   server.sqliteService = sqliteService;
+  server.auth = auth;
+  server.wechatAuth = wechatAuth;
 
   server.on('error', () => {
     if (!server.listening) cleanupResources();

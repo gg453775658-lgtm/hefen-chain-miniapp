@@ -27,6 +27,10 @@ export function createAuditRepository(db) {
      */
     ensureActorUser(orgId, who, now = new Date()) {
       if (!who || typeof who !== 'object') return null;
+      if (typeof who.userId === 'string' && who.userId.trim()) {
+        const byId = db.get('SELECT id FROM users WHERE id = ?', [who.userId.trim()]);
+        if (byId) return byId.id;
+      }
       if (!who.username || typeof who.username !== 'string' || !who.username.trim()) return null;
       if (who.role === 'customer') return null;
       const username = who.username.trim();
@@ -37,7 +41,7 @@ export function createAuditRepository(db) {
       const existingById = db.get('SELECT id FROM users WHERE id = ?', [id]);
       if (existingById) return existingById.id;
 
-      const userType = who.role === 'logistics' ? 'courier' : 'staff';
+      const userType = who.role === 'logistics' ? 'courier' : (who.role === 'auditor' ? 'auditor' : 'staff');
       const ts = nowIso(now);
       db.run(
         `INSERT INTO users (

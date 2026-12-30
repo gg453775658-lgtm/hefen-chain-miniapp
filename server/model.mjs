@@ -158,8 +158,12 @@ function addLedger(state,order,type,now){
   state.ledger.push(row);
   return row;
 }
-export function createOrder(state,body,now=new Date(),catalog=defaultCatalog){
+export function createOrder(state,body,now=new Date(),catalog=defaultCatalog,options={}){
   const {storeId,clientId,requestId,channel='mini',note='',diningType='pickup',tableNo}=body;
+  const customerUserId=typeof options?.customerUserId==='string' && options.customerUserId.trim()?options.customerUserId.trim():null;
+  const actorUserId=typeof options?.actorUserId==='string' && options.actorUserId.trim()?options.actorUserId.trim():null;
+  const demoAnonymous=Boolean(options?.demoAnonymous);
+  const explicitIdemKey=typeof options?.idempotencyKey==='string' && options.idempotencyKey.trim()?options.idempotencyKey.trim():null;
   storeById(storeId,catalog);
   requireThat(validId(clientId) && validId(requestId),'客户端或请求编号无效');
   requireThat(channel==='mini' || channel==='pos','订单渠道不支持');
@@ -176,8 +180,18 @@ export function createOrder(state,body,now=new Date(),catalog=defaultCatalog){
   const totalFen=safeSum(items.map(i=>i.totalFen),'订单总金额');
   requireThat(totalFen>0,'本阶段不支持零金额订单，订单总金额必须大于 0 分',400,'ZERO_AMOUNT_NOT_ALLOWED');
   requireThat(totalFen<=MAX_ORDER_TOTAL_FEN,'订单总金额超出安全上限',400);
-  const existing=state.orders.find(o=>o.clientId===clientId && o.requestId===requestId);
-  if(existing) {
+
+  // P1-04：统一按内部 User ID 隔离显式与隐式幂等重放；历史匿名兼容严禁命中已绑定内部用户的订单
+  const ownerMatches=o=>{
+    if(customerUserId){
+      return o.customerUserId===customerUserId;
+    }
+    if(actorUserId){
+      return !o.customerUserId && (o.createdByUserId ?? null)===actorUserId;
+    }
+    return !o.customerUserId && !o.createdByUserId;
+  };
+  const assertSamePayload=(existing,conflictMsg,conflictCode)=>{
     requireThat(
       existing.storeId===storeId
       && existing.channel===channel
@@ -185,9 +199,23 @@ export function createOrder(state,body,now=new Date(),catalog=defaultCatalog){
       && (existing.tableNo ?? null)===normalizedTableNo
       && existing.note===noteText
       && JSON.stringify(existing.items)===JSON.stringify(items),
-      '请求编号已使用，请刷新重试',
-      409
+      conflictMsg,
+      409,
+      conflictCode
     );
+  };
+  if(explicitIdemKey){
+    const existingByIdem=state.orders.find(o=>ownerMatches(o) && o.idempotencyKey===explicitIdemKey && o.storeId===storeId);
+    if(existingByIdem){
+      requireThat(ownerMatches(existingByIdem),'无权访问他人订单',403,'ORDER_OWNERSHIP_DENIED');
+      assertSamePayload(existingByIdem,'幂等键已被不同请求参数占用','ERR_IDEMPOTENCY_CONFLICT');
+      return existingByIdem;
+    }
+  }
+  const existing=state.orders.find(o=>ownerMatches(o) && o.clientId===clientId && o.requestId===requestId);
+  if(existing) {
+    requireThat(ownerMatches(existing),'无权访问他人订单',403,'ORDER_OWNERSHIP_DENIED');
+    assertSamePayload(existing,'请求编号已使用，请刷新重试');
     return existing;
   }
   const ops=getStoreOps(state,storeId,catalog);
@@ -197,7 +225,14 @@ export function createOrder(state,body,now=new Date(),catalog=defaultCatalog){
   requireThat(!blockedItem,blockedItem?('商品「'+blockedItem.name+'」已售罄，暂不可下单'):'商品已售罄',409,'PRODUCT_SOLD_OUT');
   const day=bizDate(now);
   const pickupNo=nextPickupNo(state,storeId,day);
-  const order={id:id(),number:orderNumber('HF',day,state.orders.length+1),storeId,clientId,requestId,status:'pending_payment',channel,diningType,tableNo:normalizedTableNo,pickupNo,totalFen,items,note:noteText,...stamp(now)};
+  const order={
+    id:id(),number:orderNumber('HF',day,state.orders.length+1),storeId,clientId,requestId,
+    ...(customerUserId?{customerUserId}:{}),
+    ...(actorUserId && !customerUserId?{createdByUserId:actorUserId}:{}),
+    ...(demoAnonymous?{demoAnonymous:true}:{}),
+    ...(explicitIdemKey?{idempotencyKey:explicitIdemKey}:{}),
+    status:'pending_payment',channel,diningType,tableNo:normalizedTableNo,pickupNo,totalFen,items,note:noteText,...stamp(now)
+  };
   state.orders.push(order);
   return order;
 }
@@ -222,7 +257,7 @@ export function changeStatus(order,status,now=new Date()){
   order.status=status;order.updatedAt=now.toISOString();
   return order;
 }
-export function createProcurement(state,storeId,body,now=new Date(),catalog=defaultCatalog){
+export function createProcurement(state,storeId,body,now=new Date(),catalog=defaultCatalog,applicant=null){
   storeById(storeId,catalog);
   requireThat(validId(body.requestId),'请求编号无效');
   requireThat(Array.isArray(body.items) && body.items.length>=1 && body.items.length<=catalog.supplies.length,'请选择采购商品');
@@ -246,7 +281,14 @@ export function createProcurement(state,storeId,body,now=new Date(),catalog=defa
     requireThat(JSON.stringify(existing.items)===JSON.stringify(items),'请求编号已使用，请刷新重试',409);
     return existing;
   }
-  const order={id:id(),number:orderNumber('CG',bizDate(now),state.procurement.length+1),storeId,requestId:body.requestId,items,totalFen,status:'submitted',...stamp(now)};
+  const createdByUserId=typeof applicant?.userId==='string' && applicant.userId.trim()?applicant.userId.trim():null;
+  const createdByUsername=typeof applicant?.username==='string' && applicant.username.trim()?applicant.username.trim():null;
+  const order={
+    id:id(),number:orderNumber('CG',bizDate(now),state.procurement.length+1),storeId,requestId:body.requestId,
+    ...(createdByUserId?{createdByUserId}:{}),
+    ...(createdByUsername?{createdByUsername}:{}),
+    items,totalFen,status:'submitted',...stamp(now)
+  };
   state.procurement.push(order);
   return order;
 }

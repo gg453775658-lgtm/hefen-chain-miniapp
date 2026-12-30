@@ -270,7 +270,7 @@ test('批次D 全链路导入与10项勾稽核验：dry-run、正式单事务导
   assert.equal(impRes.ok, true);
   assert.equal(impRes.action, 'imported');
   assert.equal(impRes.imported, true);
-  assert.equal(impRes.sqliteSchemaVersion, 8);
+  assert.equal(impRes.sqliteSchemaVersion, 9);
   assert.equal(impRes.reconciliation.ok, true, impRes.reconciliation.humanSummary);
   assert.equal(impRes.reconciliation.diffCount, 0);
 
@@ -415,6 +415,7 @@ test('批次D 重复导入幂等与业务写入覆盖防护：同源幂等跳过
     db: json2,
     sqlitePath: dbPath,
     storageBackend: 'sqlite',
+    env: { DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
@@ -724,6 +725,7 @@ test('批次D WAL 热备与恢复演练：未 checkpoint 的 WAL 数据完整热
     db: jsonPath,
     sqlitePath: dbPath,
     storageBackend: 'sqlite',
+    env: { DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
@@ -933,6 +935,7 @@ test('批次D 边界加固：非法JSON/零金额/跨店孤儿/超收签收拦�
     db: jsonPath,
     sqlitePath: pilotDbPath,
     storageBackend: 'sqlite',
+    env: { DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));

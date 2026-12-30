@@ -1712,6 +1712,46 @@ export function runSqliteRestore({
       withTransaction(stagedDb, tx => {
         const catRepo = createCatalogRepository(tx);
         const auditRepo = createAuditRepository(tx);
+
+        // P1-08 历史恢复安全失效策略：恢复后既有活跃会话与未消费邀请全部置为 revoked，
+        // 严禁历史副本恢复让已撤销/过期会话或未消费邀请重新生效。
+        const ts = clock.toISOString();
+        const hasSessionsTable = Boolean(
+          tx.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+        );
+        let invalidatedSessionsCount = 0;
+        if (hasSessionsTable) {
+          const sessRes = tx.run(
+            `UPDATE sessions
+                SET status = 'revoked',
+                    revoked_at = ?,
+                    revoke_reason = ?
+              WHERE status = 'active'`,
+            [ts, `db_restore:${nextEpoch.recoveryEpoch}`]
+          );
+          invalidatedSessionsCount = sessRes.changes;
+        }
+        const hasInvitesTable = Boolean(
+          tx.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_invites'")
+        );
+        let invalidatedInvitesCount = 0;
+        if (hasInvitesTable) {
+          const invRes = tx.run(
+            `UPDATE user_invites
+                SET status = 'revoked',
+                    updated_at = ?
+              WHERE status = 'active'`,
+            [ts]
+          );
+          invalidatedInvitesCount = invRes.changes;
+        }
+        recoveryRecord.securityInvalidation = {
+          policy: 'revoke_all_active_sessions_and_unconsumed_invites_on_restore',
+          invalidatedSessionsCount,
+          invalidatedInvitesCount,
+          invalidatedAt: ts,
+        };
+
         const patch = {
           cutoverLocked: finalCutoverLocked,
           recoveryEpoch: nextEpoch.recoveryEpoch,
@@ -1923,6 +1963,7 @@ export function runSqliteRestore({
       manifestWarning,
       previousFingerprint,
       recoveryRecord,
+      securityInvalidation: recoveryRecord.securityInvalidation || null,
       durabilityWarnings,
       restoredAt: clock.toISOString(),
     };

@@ -614,12 +614,12 @@ test('PR18 P1-04 备份恢复项目库真实性校验：非浔味库/schemaVersi
     return makeSignedSqliteCopy(tmp, backupDir, name);
   };
 
-  // 3) 未知未来迁移版本（version=9）
+  // 3) 未知未来迁移版本（version=10）
   {
     const signed = cloneAndMutateBackup('unknown-ver', db => {
       db.prepare('INSERT INTO schema_migrations (version, filename, checksum, applied_at) VALUES (?, ?, ?, ?)').run(
-        9,
-        '009_future_unknown.sql',
+        10,
+        '010_future_unknown.sql',
         'a'.repeat(64),
         '2026-12-28T00:00:00.000Z'
       );
@@ -778,6 +778,7 @@ test('PR18 P1-05 并发导入与服务写入互斥、获锁后重读目标状态
       db: ${JSON.stringify(jsonPath)},
       sqlitePath: ${JSON.stringify(raceDbPath)},
       storageBackend: 'sqlite',
+      env: { DEMO_MODE: '1' },
       now: () => clock,
     });
     srv.listen(0, '127.0.0.1', () => {
@@ -936,6 +937,7 @@ test('PR18 P1-06 历史恢复与危险重导不解除切流保护 + 不同目录
     db: jsonPath,
     sqlitePath,
     storageBackend: 'sqlite',
+    env: { DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
@@ -1024,6 +1026,7 @@ test('PR18 P1-06 历史恢复与危险重导不解除切流保护 + 不同目录
     db: jsonPath,
     sqlitePath,
     storageBackend: 'sqlite',
+    env: { DEMO_MODE: '1' },
     now: () => clock,
   });
   t.after(() => new Promise(r => { if (srvAfterRestore.listening) srvAfterRestore.close(() => r()); else r(); }));
@@ -1428,7 +1431,7 @@ test('PR18 深度边界加固回归：P1-01/02/03/04/05/06 绕过路径封堵与
     assert.equal(importJsonToSqlite({ source: drJson, dbPath: drSql, now: clock }).ok, true);
 
     // Start SQLite server and do write #1
-    const srv1 = createDemoServer({ db: drJson, sqlitePath: drSql, storageBackend: 'sqlite', now: () => clock });
+    const srv1 = createDemoServer({ db: drJson, sqlitePath: drSql, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => clock });
     t.after(() => new Promise(r => { if (srv1.listening) srv1.close(() => r()); else r(); }));
     await new Promise(resolveListen => srv1.listen(0, '127.0.0.1', resolveListen));
     const r1 = await fetch(`http://127.0.0.1:${srv1.address().port}/api/orders`, {
@@ -1449,7 +1452,7 @@ test('PR18 深度边界加固回归：P1-01/02/03/04/05/06 绕过路径封堵与
     assert.equal(bakAt1.businessWriteCount, 1);
 
     // Do write #2 -> businessWriteCount = 2
-    const srv2 = createDemoServer({ db: drJson, sqlitePath: drSql, storageBackend: 'sqlite', now: () => new Date(clock.getTime() + 2000) });
+    const srv2 = createDemoServer({ db: drJson, sqlitePath: drSql, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 2000) });
     t.after(() => new Promise(r => { if (srv2.listening) srv2.close(() => r()); else r(); }));
     await new Promise(resolveListen => srv2.listen(0, '127.0.0.1', resolveListen));
     const r2 = await fetch(`http://127.0.0.1:${srv2.address().port}/api/orders`, {
@@ -1781,7 +1784,7 @@ test('PR18 P1-04-R2 恢复完整实际 Schema Fingerprint 校验：缺/改触发
       copyFileSync(join(DEFAULT_MIGRATIONS_DIR, f), join(migDirV9, f));
     }
     writeFileSync(
-      join(migDirV9, '009_ext_audit_notes.sql'),
+      join(migDirV9, '010_ext_audit_notes.sql'),
       `CREATE TABLE ext_audit_notes (
         id TEXT PRIMARY KEY CHECK (length(id) >= 1),
         store_id TEXT NOT NULL REFERENCES stores(id) ON DELETE RESTRICT,
@@ -1797,16 +1800,16 @@ test('PR18 P1-04-R2 恢复完整实际 Schema Fingerprint 校验：缺/改触发
       `
     );
 
-    // 6a) 合法历史版本 v8 备份在 v9 迁移目录下必须通过验证（按 v8 标准 Schema Fingerprint 核对）
+    // 6a) 合法历史版本 v9 备份在 v10 迁移目录下必须通过验证（按 v9 标准 Schema Fingerprint 核对）
     const verifiedV8 = verifySqliteBackup(validBackup.backupPath, { migrationsDir: migDirV9 });
     assert.equal(verifiedV8.ok, true);
-    assert.equal(verifiedV8.schemaVersion, 8);
-    assert.equal(verifiedV8.latestSchemaVersion, 9);
+    assert.equal(verifiedV8.schemaVersion, 9);
+    assert.equal(verifiedV8.latestSchemaVersion, 10);
     assert.equal(verifiedV8.isHistoricalSchemaVersion, true);
     assert.equal(typeof verifiedV8.schemaFingerprint, 'string');
     assert.equal(verifiedV8.schemaFingerprint.length, 64);
 
-    // 6b) 合法历史版本 v8 备份在同目标路径清空重建（灾备）下恢复 -> 成功，随后可顺畅前向迁移至 v9
+    // 6b) 合法历史版本 v9 备份在同目标路径清空重建（灾备）下恢复 -> 成功，随后可顺畅前向迁移至 v10
     const histTarget = join(dir, 'hist-v8-env.sqlite');
     assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: histTarget, now: clock }).ok, true);
     const histV8Bak = runSqliteBackup({ source: histTarget, backupDir, now: clock });
@@ -1822,20 +1825,20 @@ test('PR18 P1-04-R2 恢复完整实际 Schema Fingerprint 校验：缺/改触发
       now: clock,
     });
     assert.equal(restFreshV8.ok, true);
-    assert.equal(restFreshV8.schemaVersion, 8);
+    assert.equal(restFreshV8.schemaVersion, 9);
     assert.equal(restFreshV8.schemaCompatibility.isHistoricalSchemaVersion, true);
 
     const upgradedDb = openDatabase({ path: histTarget });
     try {
       const migRes = runMigrations(upgradedDb, { migrationsDir: migDirV9, now: () => clock });
-      assert.equal(migRes.currentVersion, 9, '恢复历史 v8 备份后应可无缝前向迁移至 v9');
+      assert.equal(migRes.currentVersion, 10, '恢复历史 v9 备份后应可无缝前向迁移至 v10');
     } finally {
       upgradedDb.close();
     }
 
-    // 6c) 目标环境已升级至 v9：不传 syncManifest 默认拒绝静默降级且原库不变；显式 syncManifest=true 按历史版本兼容策略允许恢复
+    // 6c) 目标环境已升级至 v10：不传 syncManifest 默认拒绝静默降级且原库不变；显式 syncManifest=true 按历史版本兼容策略允许恢复
     const v9Bak = runSqliteBackup({ source: histTarget, backupDir, migrationsDir: migDirV9, now: new Date(clock.getTime() + 1000) });
-    assert.equal(v9Bak.schemaVersion, 9);
+    assert.equal(v9Bak.schemaVersion, 10);
     const v9TargetHashBefore = sha256File(histTarget);
 
     assert.throws(
@@ -1848,9 +1851,9 @@ test('PR18 P1-04-R2 恢复完整实际 Schema Fingerprint 校验：缺/改触发
         now: new Date(clock.getTime() + 2000),
       }),
       /默认拒绝降级恢复/,
-      '未显式授权时不得将 v9 环境静默降级为 v8'
+      '未显式授权时不得将 v10 环境静默降级为 v9'
     );
-    assert.equal(sha256File(histTarget), v9TargetHashBefore, '静默降级被拒后原 v9 库字节必须未动');
+    assert.equal(sha256File(histTarget), v9TargetHashBefore, '静默降级被拒后原 v10 库字节必须未动');
 
     const restAuthorizedV8 = runSqliteRestore({
       from: histV8Bak.backupPath,
@@ -1861,12 +1864,12 @@ test('PR18 P1-04-R2 恢复完整实际 Schema Fingerprint 校验：缺/改触发
       now: new Date(clock.getTime() + 3000),
     });
     assert.equal(restAuthorizedV8.ok, true);
-    assert.equal(restAuthorizedV8.schemaVersion, 8);
+    assert.equal(restAuthorizedV8.schemaVersion, 9);
     assert.equal(restAuthorizedV8.schemaCompatibility.historicalSchemaDowngradeAuthorized, true);
 
-    // 6d) 迁移记录与实际 Schema 不一致：v9 库删掉 schema_migrations 的 v9 记录但保留 v9 表/触发器 -> 拒绝
+    // 6d) 迁移记录与实际 Schema 不一致：v10 库删掉 schema_migrations 的 v10 记录但保留 v10 表/触发器 -> 拒绝
     const mismatchDown = cloneMutateAndSign('v9-claim-v8', db => {
-      db.exec('DELETE FROM schema_migrations WHERE version = 9;');
+      db.exec('DELETE FROM schema_migrations WHERE version = 10;');
     }, v9Bak.backupPath);
     assert.throws(
       () => verifySqliteBackup(mismatchDown, { migrationsDir: migDirV9 }),
@@ -1927,7 +1930,7 @@ test('PR18 P1-06-R2 持久化恢复世代（recoveryEpoch）持续校验：跨�
 
   // 2) 启动 SQLite 服务并连续写入 3 笔订单（businessWriteCount=3，同属 E0）
   {
-    const srv = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => clock });
+    const srv = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => clock });
     t.after(() => new Promise(r => { if (srv.listening) srv.close(() => r()); else r(); }));
     await new Promise(r => srv.listen(0, '127.0.0.1', r));
     await postOrder(srv, 'epoch-e0-req-1');
@@ -2014,7 +2017,7 @@ test('PR18 P1-06-R2 持久化恢复世代（recoveryEpoch）持续校验：跨�
   rmSync(`${sqlitePath}-shm`, { force: true });
   copyFileSync(legitEpoch1At0, sqlitePath);
   {
-    const srvE1 = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => new Date(clock.getTime() + 6000) });
+    const srvE1 = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 6000) });
     t.after(() => new Promise(r => { if (srvE1.listening) srvE1.close(() => r()); else r(); }));
     await new Promise(r => srvE1.listen(0, '127.0.0.1', r));
     await postOrder(srvE1, 'epoch-e1-req-1');
@@ -2149,7 +2152,7 @@ test('PR18 P1-06-R2 持久化恢复世代（recoveryEpoch）持续校验：跨�
   assert.equal(readStorageManifest(sqlManifestPath).recoveryEpoch, recoveredRes.recoveryEpoch);
 
   {
-    const srvFinal = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', now: () => new Date(clock.getTime() + 21000) });
+    const srvFinal = createDemoServer({ db: jsonPath, sqlitePath, storageBackend: 'sqlite', env: { DEMO_MODE: '1' }, now: () => new Date(clock.getTime() + 21000) });
     t.after(() => new Promise(r => { if (srvFinal.listening) srvFinal.close(() => r()); else r(); }));
     await new Promise(r => srvFinal.listen(0, '127.0.0.1', r));
     await postOrder(srvFinal, 'epoch-e4-req-1');
@@ -2634,7 +2637,7 @@ test('PR18 P1-04-R3 Schema指纹精确过滤SQLite内部对象：普通与sqlite
       copyFileSync(join(DEFAULT_MIGRATIONS_DIR, f), join(migDirV9, f));
     }
     writeFileSync(
-      join(migDirV9, '009_view_and_seq.sql'),
+      join(migDirV9, '010_view_and_seq.sql'),
       `CREATE TABLE ext_seq_log (
         seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
         note TEXT NOT NULL
@@ -2644,19 +2647,19 @@ test('PR18 P1-04-R3 Schema指纹精确过滤SQLite内部对象：普通与sqlite
       `
     );
 
-    // 历史 v8 备份在 v9 迁移目录下仍通过校验且不误报
+    // 历史 v9 备份在 v10 迁移目录下仍通过校验且不误报
     const histCheck = verifySqliteBackup(validBackup.backupPath, { migrationsDir: migDirV9 });
     assert.equal(histCheck.ok, true);
-    assert.equal(histCheck.schemaVersion, 8);
+    assert.equal(histCheck.schemaVersion, 9);
     assert.equal(histCheck.isHistoricalSchemaVersion, true);
 
-    // 升级独立库至 v9，插入一行触发真实 sqlite_sequence，并执行 ANALYZE 生成 sqlite_stat1
+    // 升级独立库至 v10，插入一行触发真实 sqlite_sequence，并执行 ANALYZE 生成 sqlite_stat1
     const v9DbPath = join(dir, 'v9-env.sqlite');
     assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: v9DbPath, now: clock }).ok, true);
     const v9Db = openDatabase({ path: v9DbPath });
     try {
       const mRes = runMigrations(v9Db, { migrationsDir: migDirV9, now: () => clock });
-      assert.equal(mRes.currentVersion, 9);
+      assert.equal(mRes.currentVersion, 10);
       v9Db.run("INSERT INTO ext_seq_log (note) VALUES ('trigger sqlite_sequence')");
       v9Db.exec('ANALYZE;');
       const seqRow = v9Db.get("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name = 'sqlite_sequence'");
@@ -2917,7 +2920,7 @@ test('PR18 P1-04-R4 冲突名迁移合法通过/缺失与修改拦截、自有�
     copyFileSync(join(DEFAULT_MIGRATIONS_DIR, f), join(migDirV9, f));
   }
   writeFileSync(
-    join(migDirV9, '009_proto_name_boundary.sql'),
+    join(migDirV9, '010_proto_name_boundary.sql'),
     `CREATE TABLE "constructor" (
       seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
       note TEXT NOT NULL
@@ -2928,18 +2931,18 @@ test('PR18 P1-04-R4 冲突名迁移合法通过/缺失与修改拦截、自有�
     `
   );
 
-  // 1) 历史 v8 备份在 v9 迁移目录下不误报
+  // 1) 历史 v9 备份在 v10 迁移目录下不误报
   const histVerified = verifySqliteBackup(v8Bak.backupPath, { migrationsDir: migDirV9 });
   assert.equal(histVerified.ok, true);
-  assert.equal(histVerified.schemaVersion, 8);
+  assert.equal(histVerified.schemaVersion, 9);
   assert.equal(histVerified.isHistoricalSchemaVersion, true);
 
-  // 2) 合法 v9 备份（同时含 sqlite_sequence 与 ANALYZE 生成的 sqlite_stat1）必须校验通过且不误报
+  // 2) 合法 v10 备份（同时含 sqlite_sequence 与 ANALYZE 生成的 sqlite_stat1）必须校验通过且不误报
   assert.equal(importJsonToSqlite({ source: jsonPath, dbPath: v9DbPath, now: clock }).ok, true);
   const v9Db = openDatabase({ path: v9DbPath });
   try {
     const mRes = runMigrations(v9Db, { migrationsDir: migDirV9, now: () => clock });
-    assert.equal(mRes.currentVersion, 9);
+    assert.equal(mRes.currentVersion, 10);
     v9Db.run(`INSERT INTO "constructor" (note) VALUES ('seed-seq')`);
     v9Db.exec('ANALYZE;');
     assert.ok(v9Db.get("SELECT name FROM sqlite_master WHERE name = 'sqlite_sequence'"));

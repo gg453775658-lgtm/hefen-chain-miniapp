@@ -181,14 +181,27 @@ test('XW-505 敏感操作全链路审计：登录成功/失败、登出、结算
   const refundRes = await call(`/api/orders/${orderRes.data.id}/refund`, {}, storeAuth);
   assert.equal(refundRes.status, 200);
 
-  // 6) 总部结算批次生成（seedState 有昨日已完成单，今日可直接结算）
+  // 6) 总部结算批次生成（seedState 有昨日已完成单，今日可直接结算；跨越 1h 超过 30min 闲置超时后重新登录）
   setTime('2026-12-28T03:00:00Z');
-  const settleRes = await call('/api/hq/settle', { date: '2026-12-28' }, hqAuth);
+  const hqRelogin = await call('/api/auth/hq/login', {
+    username: DEMO_CREDENTIALS.hq.user,
+    password: DEMO_CREDENTIALS.hq.pass,
+  });
+  assert.equal(hqRelogin.status, 200);
+  const hqAuth2 = { authorization: 'Bearer ' + hqRelogin.data.token };
+  const storeRelogin = await call('/api/auth/store/login', {
+    storeId: 'longxu',
+    username: DEMO_CREDENTIALS.stores.longxu.user,
+    password: DEMO_CREDENTIALS.stores.longxu.pass,
+  });
+  assert.equal(storeRelogin.status, 200);
+  const storeAuth2 = { authorization: 'Bearer ' + storeRelogin.data.token };
+  const settleRes = await call('/api/hq/settle', { date: '2026-12-28' }, hqAuth2);
   assert.equal(settleRes.status, 200);
   assert.ok(settleRes.data.batches.length >= 1);
 
   // 7) 登出（带会话 + 无会话匿名）
-  const logoutStore = await call('/api/auth/logout', {}, storeAuth);
+  const logoutStore = await call('/api/auth/logout', {}, storeAuth2);
   assert.equal(logoutStore.status, 200);
   const logoutAnon = await call('/api/auth/logout', {});
   assert.equal(logoutAnon.status, 200);

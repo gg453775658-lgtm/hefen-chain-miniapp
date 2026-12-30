@@ -6,7 +6,7 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { createDemoServer } from '../server/index.mjs';
-import { createAuth, DEMO_CREDENTIALS, DEFAULT_SESSION_TTL_SECONDS } from '../server/auth.mjs';
+import { createAuth, DEMO_CREDENTIALS, DEFAULT_SESSION_TTL_SECONDS, hashPassword } from '../server/auth.mjs';
 import { bizDate } from '../server/model.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -157,6 +157,13 @@ test('环境变量自定义账号密码、错密码401、登出后令牌失效40
     STORE_WANXIU_PASS: 'custom-wanxiu-secret',
     HQ_USER: 'custom-hq-user',
     HQ_PASS: 'custom-hq-secret',
+    AUTH_USERS_JSON: JSON.stringify([
+      {
+        username: 'custom-customer-e2e',
+        passwordHash: hashPassword('custom-cust-secret-01'),
+        roles: ['customer'],
+      },
+    ]),
   };
   const { setTime, call } = await startServer(t, { initial: '2026-12-16T04:00:00Z', env: customEnv });
 
@@ -187,16 +194,23 @@ test('环境变量自定义账号密码、错密码401、登出后令牌失效40
   let hqAuth = { authorization: 'Bearer ' + hLogin.data.token };
 
   // 正常三端流程：
-  // 1) 顾客下单并模拟付款
+  // 1) 非演示模式下顾客先登录顾客会话，再下单并模拟付款
+  const cLogin = await call('/api/auth/login', {
+    role: 'customer',
+    username: 'custom-customer-e2e',
+    password: 'custom-cust-secret-01',
+  });
+  assert.equal(cLogin.status, 200);
+  const custAuth = { authorization: 'Bearer ' + cLogin.data.token };
   const { data: order } = await call('/api/orders', {
     storeId: 'longxu',
     clientId: 'client-e2e-001',
     requestId: 'e2e-order-001',
     items: [{ productId: 'beef-pho', sizeId: 'large', toppingIds: ['egg'], qty: 1 }],
-  });
+  }, custAuth);
   assert.equal(order.totalFen, 2300);
-  assert.equal((await call('/api/orders/' + order.id + '/pay', { clientId: 'client-e2e-001' })).data.status, 'paid');
-  assert.equal((await call('/api/orders?clientId=client-e2e-001')).data.orders[0].status, 'paid');
+  assert.equal((await call('/api/orders/' + order.id + '/pay', { clientId: 'client-e2e-001' }, custAuth)).data.status, 'paid');
+  assert.equal((await call('/api/orders?clientId=client-e2e-001', undefined, custAuth)).data.orders[0].status, 'paid');
 
   // 2) 门店工作台接单推进并提交采购单与模拟余额付款
   for (const st of ['preparing', 'ready', 'completed']) {

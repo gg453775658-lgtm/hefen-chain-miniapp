@@ -76,6 +76,11 @@ test('真实 HTTP：付款锁配送窗口、跨店隔离、采购签收入库联
   assert.equal((await call(path + '/dispatch', { action: 'deliver' }, courier))[0], 409);
   assert.equal((await call(path + '/dispatch', { action: 'arrive', nodeId: 'wanxiu-hub' }, courier))[0], 409);
   at('2026-12-18T04:30:00Z');
+  // 跨越 2.5h 超过员工 30min 闲置超时，重新登录后继续配送与签收流程
+  hq = await login('hq');
+  courier = await login('logistics');
+  store = await login('store', 'longxu');
+  other = await login('store', 'wanxiu');
   assert.equal((await call(path + '/dispatch', { action: 'arrive', nodeId: 'longxu-hub' }, courier))[0], 200);
   assert.equal((await call(path + '/dispatch', { action: 'deliver' }, courier))[0], 200);
   const shipped = (await po()).orders.find(x => x.id === supply.id);
