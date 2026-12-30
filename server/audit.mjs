@@ -186,7 +186,10 @@ function isSystemUuid(id) { return typeof id === 'string' && SYSTEM_UUID.test(id
 export function trustedSystemAuditReference(type, id, related = {}) {
   if (!Object.hasOwn(RESOURCE_CONTRACTS, type)) return null;
   if (type === 'settlement' ? !(typeof id === 'string' && SYSTEM_DATE.test(id)) : !isSystemUuid(id)) return null;
-  if (type === 'settlement_reversal' && !isSystemUuid(related.originalBatchId)) return null;
+  // Historic imports retain their actual primary keys, which need not be UUIDs.
+  // A verified association is not permission to print the related value.
+  if (type === 'settlement_reversal' && (typeof related.originalBatchId !== 'string' ||
+      !related.originalBatchId.trim().length || related.originalBatchId.length > 200)) return null;
   if (type === 'settlement' && !Array.isArray(related.batchIds)) return null;
   // Legacy non-generated batch identifiers retain the usual strict redaction;
   // the validated resource list itself must exactly match the emitted list.
@@ -224,7 +227,7 @@ export function sanitizeResourceAudit({ action, target, targetType, targetId, de
     if (!Object.hasOwn(detail, 'originalBatchId') || detail.originalBatchId !== trusted.originalBatchId ||
         (!isFile && !Object.hasOwn(detail, 'reversalId')) ||
         (Object.hasOwn(detail, 'reversalId') && detail.reversalId !== id)) return fallback();
-    fields.set('originalBatchId', trusted.originalBatchId);
+    if (isSystemUuid(trusted.originalBatchId)) fields.set('originalBatchId', trusted.originalBatchId);
     if (Object.hasOwn(detail, 'reversalId')) fields.set('reversalId', id);
   } else {
     if (detail.date !== id || !Array.isArray(detail.batchIds) ||

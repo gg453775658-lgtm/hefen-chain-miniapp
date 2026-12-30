@@ -11,6 +11,9 @@ import { createDemoServer } from '../server/index.mjs';
 
 import { beijingIso, createAuditLogger, maskIdentifier, sanitizeDetail, trustedSystemAuditReference } from '../server/audit.mjs';
 import { hashPassword } from '../server/auth.mjs';
+import { emptyState, createOrder, payOrder, settle } from '../server/model.mjs';
+import { reserveRetail, consumeRetail } from '../server/inventory.mjs';
+import { importJsonToSqlite } from '../server/db/import-json.mjs';
 import { createAuditRepository } from '../server/db/repositories/audit.mjs';
 
 function makeTempDir(t) {
@@ -630,4 +633,81 @@ for(const backend of ['json','sqlite'])test(`实际${backend}审批/自审拒绝
     assert.doesNotMatch(untrusted.detail_json,/139-1234-4567|13812345678|fixture-audit-note|110101199001011234/);
     assert.doesNotMatch(untrusted.actor_label,/13812345678|fixture-audit-note|110101199001011234/);
   }
+});
+
+test('历史非UUID原批真实导入并授权模拟冲正：新冲正号精确保留，文件与SQLite对旧批号维持脱敏', async t => {
+  const dir = makeTempDir(t);
+  const source = join(dir, 'legacy.json'), sqlitePath = join(dir, 'import.sqlite');
+  const file = join(dir, 'audit.jsonl');
+  const purchasedAt = new Date('2026-12-27T05:00:00Z');
+  const clock = new Date('2026-12-28T05:00:00Z');
+  const state = emptyState();
+  const order = createOrder(state, {
+    storeId: 'longxu', channel: 'mini', diningType: 'pickup', clientId: 'example-legacy',
+    requestId: 'example-legacy-purchase', items: [{ productId: 'tomato-pho', sizeId: 'regular', toppingIds: [], qty: 1 }],
+  }, purchasedAt);
+  reserveRetail(state, order, purchasedAt); consumeRetail(state, order, purchasedAt); payOrder(state, order, purchasedAt);
+  const [batch] = settle(state, '2026-12-28', clock);
+  assert.ok(batch.entries.length > 0);
+  const oldId = 'legacy-source-139-1234-4567', importedId = batch.id;
+  batch.id = oldId;
+  for (const entry of state.ledger) if (entry.allocatedBatchId === importedId) entry.allocatedBatchId = oldId;
+  writeFileSync(source, JSON.stringify(state));
+  const imported = importJsonToSqlite({ source, dbPath: sqlitePath, now: clock });
+  assert.equal(imported.ok, true); assert.equal(imported.imported, true);
+
+  const password = crypto.randomBytes(24).toString('hex');
+  const username = 'example-legacy-finance';
+  const { call, server } = await startAuditedServer(t, {
+    auditLogPath: file, storageBackend: 'sqlite', sqlitePath, seed: false,
+    initial: clock.toISOString(),
+    env: { DEMO_MODE: '1', AUTH_USERS_JSON: JSON.stringify([{ id: 'usr-legacy-audit-finance', username,
+      displayName: '[示例] 历史冲正核对', passwordHash: hashPassword(password), roleScopes: [{role:'hq_finance'}] }]) },
+  });
+  const db = server.sqliteService.db;
+  assert.equal(db.get('SELECT id FROM settlement_batches WHERE id=?', [oldId]).id, oldId);
+  const login = await call('/api/auth/login', {username, password});
+  assert.equal(login.status, 200); assert.ok(login.data.token);
+  const original = crypto.randomUUID;
+  let sequence = 301;
+  crypto.randomUUID = () => fixtureResourceId(++sequence); syncBuiltinESMExports();
+  let rev;
+  try {
+    const response = await call('/api/hq/settlements/' + encodeURIComponent(oldId) + '/reverse',
+      { reasonCode: 'RECONCILIATION_ERROR' },
+      { authorization: 'Bearer ' + login.data.token, 'idempotency-key': 'example-legacy-reversal' });
+    assert.equal(response.status, 200, JSON.stringify(response.data)); rev = response.data.reversal;
+  } finally { crypto.randomUUID = original; syncBuiltinESMExports(); }
+  assertSyntheticResourceId(rev.id); assert.equal(rev.originalBatchId, oldId);
+  const log = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse)
+    .find(row => row.action === 'hq.settlement.reverse');
+  const sql = db.get("SELECT target_id, detail_json FROM audit_logs WHERE action='hq.settlement.reverse' AND target_id=?", [rev.id]);
+  assert.ok(log); assert.ok(sql);
+  const details = JSON.parse(sql.detail_json);
+  assert.equal(log.target, 'settlement-reversal:' + rev.id);
+  assert.deepEqual([sql.target_id, details.reversalId], [rev.id, rev.id]);
+  for (const safeId of [log.detail.originalBatchId, details.originalBatchId]) {
+    assert.equal(safeId, 'legacy-source-[REDACTED_PHONE]');
+  }
+  const trusted = trustedSystemAuditReference('settlement_reversal', rev.id, { originalBatchId: oldId });
+  const repository = createAuditRepository(db);
+  const sample = { organizationId:'org-xunwei', action:'hq.settlement.reverse', targetType:'settlement_reversal',
+    targetId:rev.id, outcome:'success', detail:{originalBatchId:oldId,reversalId:rev.id},
+    resourceReference:trusted };
+  // An authoritative primary key is not a blanket exemption for mismatched
+  // resources or associations; the entire record falls back on mismatch.
+  for (const invalid of [
+    { ...sample, detail:{ originalBatchId:oldId+' ',reversalId:rev.id } },
+    { ...sample, detail:{ reversalId:rev.id } },
+    { ...sample, targetId:fixtureResourceId(999) },
+    { ...sample, action:'legacy.wrong' },
+    { ...sample, resourceReference:{type:'settlement_reversal', id:rev.id, originalBatchId:oldId} },
+  ]) {
+    const id = repository.appendAuditLog(invalid);
+    const row = db.get('SELECT target_id, detail_json FROM audit_logs WHERE id=?', [id]);
+    assert.ok(row.target_id.includes('[REDACTED_PHONE]'));
+    assert.ok(!row.detail_json.includes(resourcePhoneFragment));
+  }
+  assert.equal(trustedSystemAuditReference('settlement_reversal', rev.id, {originalBatchId:'  '}), null);
+  assert.equal(trustedSystemAuditReference('settlement_reversal', rev.id, {originalBatchId:'x'.repeat(201)}), null);
 });
