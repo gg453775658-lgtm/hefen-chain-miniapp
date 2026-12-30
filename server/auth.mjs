@@ -3394,7 +3394,14 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
     });
   }
 
-  function resolveSessionInternal(req, { currentNow = now(), touch = true, sqliteTx = null } = {}) {
+  // Internal proof of the portal used at issue time, not a public role/DTO or a request claim.
+  function isIssuedStoreSession(sess, user, meta) {
+    return meta.portalContextVersion === 1 && meta.portalContext === 'store' &&
+      sess.organizationId === orgId && user.organizationId === orgId &&
+      user.userType === 'staff' && sess.sessionType === 'staff';
+  }
+
+  function resolveSessionInternal(req, { currentNow = now(), touch = true, sqliteTx = null, requireStorePortal = false } = {}) {
     const token = typeof req === 'string' ? req : extractToken(req);
     if (!token) return null;
     const tokenDigest = sha256Hex(token);
@@ -3477,6 +3484,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
         return null;
       }
 
+      if (requireStorePortal && !isIssuedStoreSession(sess,user,meta)) return null;
       const isCustomer = sess.sessionType === 'customer';
       const effectiveTtlMs = isCustomer ? customerTtlMs : ttlMs;
       const effectiveIdleMs = isCustomer ? effectiveTtlMs : Math.min(idleTtlMs, effectiveTtlMs);
@@ -3545,6 +3553,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
       return null;
     }
 
+    if (requireStorePortal && !isIssuedStoreSession(sess,user,meta)) return null;
     const isCustomer = sess.sessionType === 'customer';
     const effectiveTtlMs = isCustomer ? customerTtlMs : ttlMs;
     const effectiveIdleMs = isCustomer ? effectiveTtlMs : Math.min(idleTtlMs, effectiveTtlMs);
@@ -4705,6 +4714,7 @@ export function createAuth(env = process.env, now = () => new Date(), options = 
   return {
     resolveSession,
     verifyActiveSession,
+    verifyStorePortal: (req, currentNow) => resolveSessionInternal(req, { currentNow, touch: false, requireStorePortal: true }),
     actor,
     login,
     logout,

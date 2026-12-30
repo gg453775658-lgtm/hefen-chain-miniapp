@@ -38,6 +38,7 @@ import {
   isPrivilegedRole,
   roleHasFinancialPermission,
 } from './rbac.mjs';
+import { readJsonPosIntent } from './pos-intent.mjs';
 import { createWechatAuth } from './wechat-auth.mjs';
 import { createAuditLogger, maskIdentifier, trustedSystemAuditReference } from './audit.mjs';
 import {
@@ -1129,6 +1130,59 @@ export function createDemoServer({
           };
           recordSecurityAudit({ ...failAudit, outcome: 'failure' }, clock, { skipSqlite: Boolean(err?.sqliteAudited) });
           throw err;
+        }
+      }
+
+      if (method === 'GET' && pathname === '/api/store/pos-intent') {
+        // The handler is synchronous, from the first authorization read through the evidence read.
+        // data_version detects commits on other connections; total_changes detects in-connection writes.
+        // A changed epoch never yields a receipt (including a misleading absence).
+        const epoch = () => {
+          if (!isSqlite) return null;
+          if (sqliteDb !== sqliteService.db || sqliteDb.isTransaction !== false) throw new Error('invalid read context');
+          const v={data_version:sqliteDb.get('PRAGMA main.data_version')?.data_version,
+            changes:sqliteDb.get('SELECT total_changes() AS n')?.n};
+          if (!Number.isSafeInteger(v?.data_version) || !Number.isSafeInteger(v?.changes)) throw new Error('invalid read epoch');
+          return v;
+        };
+        try {
+          const before = epoch();
+          const current = auth.verifyStorePortal(req,clock);
+          const actor = auth.actor(req,current);
+          const notFound = () => { throw new Fault('未找到可访问的门店查询入口',404); };
+          const denied = code => {
+            // An anonymous non-financial read is not audited by existing policy. Never log
+            // the presented credential, user-supplied store/query, client or request identifier.
+            if (current || req.headers.authorization !== undefined || req.headers['x-auth-token'] !== undefined) {
+              recordSecurityAudit({ session:current, action:'rbac.permission.denied', targetType:'route',
+                target:pathname, outcome:'denied', permissionCode:'orders:read',
+                storeId:current && activeCatalog.stores.some(s=>s.id===actor.storeId) ? actor.storeId : null,
+                detail:{method,path:pathname,code,outcome:'denied'} },clock);
+            }
+            notFound();
+          };
+          if (!current || !actor.userId || !actor.organizationId || !actor.storeId ||
+              !activeCatalog.stores.some(s => s.id === actor.storeId)) denied('STORE_PORTAL_REQUIRED');
+          const context = { storeId:actor.storeId, organizationId:actor.organizationId, path:pathname,method,clock };
+          for (const cap of ['orders:read','orders:create']) {
+            try { authorizeRoute(actor,current,cap,context); }
+            catch (err) { if (err instanceof Fault && err.status === 403) notFound(); throw err; }
+          }
+          const fields=['storeId','clientId','requestId'];
+          requireThat(fields.every(k=>searchParams.getAll(k).length === 1) &&
+            [...searchParams.keys()].every(k=>fields.includes(k)), '查询参数缺失、重复或不支持',400);
+          const [storeId,clientId,requestId]=fields.map(k=>searchParams.get(k));
+          if (storeId !== actor.storeId) denied('STORE_SCOPE_MISMATCH');
+          requireThat([clientId,requestId].every(x=>/^[\w-]{8,90}$/.test(x)),'客户端或请求编号无效',400);
+          const scope={storeId,clientId,requestId,userId:actor.userId,organizationId:actor.organizationId};
+          const result=isSqlite ? sqliteService.readPosIntent(scope,clock) : readJsonPosIntent(state,scope,clock);
+          const after=epoch();
+          if (before && (after.data_version !== before.data_version || after.changes !== before.changes))
+            throw new Fault('门店订单核对暂不可用',503);
+          return json(res,result);
+        } catch(err) {
+          if (err instanceof Fault && [400,404,503].includes(err.status)) throw err;
+          throw new Fault('门店订单核对暂不可用',503);
         }
       }
 
