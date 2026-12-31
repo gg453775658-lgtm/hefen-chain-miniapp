@@ -56,6 +56,7 @@
   const ints = x => Number.isSafeInteger(x) && x>=0;
   const labels = {pending_payment:'原单待模拟付款',paid:'已模拟付款',preparing:'制作中',ready:'待取餐',completed:'已完成',refunded:'已模拟退款',cancelled:'已取消',expired:'已过期'};
   let displayedPO = [];
+  const localDraft={pos:null,purchase:null};
   function owner(me) {
     if (!me || me.authenticated!==true || me.role!=='store' || me.sessionType!=='staff' ||
         !nonempty(me.userId) || !nonempty(me.storeId) || !Array.isArray(me.roleScopes)) return null;
@@ -78,7 +79,7 @@
     return durableIntentJournal('hf:store:intent:v1:'+encodeURIComponent(JSON.stringify([...scope,kind])));
   }
   function validItems(rows,pos) {
-    return Array.isArray(rows) && rows.length>0 && rows.length<=100 &&
+    return Array.isArray(rows) && rows.length>0 && (!pos || rows.length<=25) &&
       rows.every(x=>x && nonempty(x.productId) && Number.isSafeInteger(x.qty) && x.qty>0 && x.qty<=(pos?20:99) &&
         (!pos || (nonempty(x.sizeId) && Array.isArray(x.toppingIds) && x.toppingIds.every(nonempty) && new Set(x.toppingIds).size===x.toppingIds.length)));
   }
@@ -104,18 +105,22 @@
     if (!scope || !session.fromStoreLogin) return false;
     try { return active(scope,kind).some(x=>x.detached!==true); } catch { return true; }
   }
-  async function begin(scope,kind,payload,totalFen,extra={}) {
+  async function begin(check,scope,kind,payload,totalFen,extra={}) {
     // Serialize allocation in supporting browsers; the operation's own key remains
     // the stable server idempotency identity on reload and explicit retry.
-    const make=()=>{
+    const make=async()=>{
+    check(); // the lock may have waited across logout and re-login as the very same user
     if (!verified || !same(scope,owner(session))) throw resultUnknown();
     if (!validItems(payload.items,kind==='pos') || !Array.isArray(extra.units) ||
-        !extra.units.every(ints) || !ints(totalFen) || totalFen===0 ||
+        !extra.units.every(ints) || !ints(totalFen) || totalFen===0 || totalFen>1_000_000_000 ||
         !validIntentId(payload.requestId) || (kind==='pos'&&!validIntentId(payload.clientId))) throw intentStorageError();
     if (active(scope,kind).some(x=>kind==='supplyPay'?x.orderId===extra.orderId:!x.detached)) throw Error('已有同类原请求待核，本次未提交。请从待核对区处理。');
     const r={v:1,id:kind==='supplyPay'?uuid():payload.requestId,kind,owner:scope,payload,totalFen,orderId:null,phase:'pending',...extra};
+    check();
     journal(scope,kind).save(r);
-    return current(r);
+    current(r);
+    if(kind!=='supplyPay')localDraft[kind]=r.id;
+    return r;
     };
     return root.navigator?.locks?.request ? root.navigator.locks.request(
       'hf-store-intent:'+JSON.stringify([...scope,kind]),make) : make();
@@ -126,11 +131,13 @@
     if (!same(v,r)) throw Error('原意图已变化，请刷新核对。');
     return v;
   }
-  function save(r,changes) {
+  function save(api,r,changes) {
+    api.check();
     current(r);
     return journal(r.owner,r.kind).save({...r,...changes},r);
   }
-  function close(r) {
+  function close(api,r) {
+    api.check();
     current(r);
     journal(r.owner,r.kind).save({v:1,id:r.id,kind:r.kind,owner:r.owner,phase:'closed'},r);
   }
@@ -153,7 +160,6 @@
       (o.status==='refunded'?instant(o.refundedAt):o.refundedAt==null);
   }
   const purchaseView=api=>api('/procurement',undefined,v=>Array.isArray(v.orders));
-  const purchaseList=async api=>(await purchaseView(api)).orders;
   async function probe(api,r) {
     await live(api,r.kind,true); current(r);
     if (r.kind==='pos') {
@@ -185,17 +191,30 @@
     if (o.paymentStatus!=='unpaid'||o.deliveryStatus!=='await_pay'||o.paidAt||o.purchasePaymentId) return {state:'unknown'};
     if (r.method==='qr_intent' && validIntentId(o.paymentIntentId)) return {state:'done',order:o,label:'原单已有扫码凭证，尚未付款'};
     if (r.method==='qr_confirm' && o.paymentIntentId!==r.qr) return {state:'unknown'};
-    return {state:'supply',order:o};
+    return {state:'supply',order:o,balanceFen:snapshot.wallet?.balanceFen};
   }
   async function safeSend(api,r,url,body,validate) {
     await live(api,r.kind);
     current(r); // after fresh authority; also detects a different tab's acknowledgement
     return api(url,body,validate);
   }
-  function finish(r,label) {
-    close(r);
-    if (!r.detached && r.kind==='pos') { cart=[];tableNo=''; }
-    if (!r.detached && r.kind==='purchase') proc={};
+  // Durable journals are shared across tabs; a tab's live shopping bag is not.
+  // Only the creator page can clear its own unchanged draft, never another tab
+  // or a fresh login (including a later login by exactly the same employee).
+  function releaseDraft(api,r) {
+    api.check();
+    if(r.kind==='supplyPay' || r.detached || localDraft[r.kind]!==r.id) return false;
+    localDraft[r.kind]=null;
+    const pos=r.kind==='pos';
+    const items=pos?cart:Object.entries(proc).filter(([,qty])=>qty>0).map(([productId,qty])=>({productId,qty}));
+    if(!same(items.map(i=>itemSig(i,pos)),r.payload.items.map(i=>itemSig(i,pos))))return false;
+    if(pos){cart=[];tableNo='';}else proc={};
+    return true;
+  }
+  function finish(api,r,label) {
+    api.check();
+    close(api,r);
+    releaseDraft(api,r);
     return label;
   }
   async function sendCreate(api,r,retry=false) {
@@ -205,12 +224,12 @@
       o=await safeSend(api,r,pos?'/orders':'/procurement',r.payload,v=>matching(v,r));
     } catch(e) {
       // Only the original, non-replayed, definitively rejected creation is editable.
-      if(!retry && e.status===409 && ['STORE_CLOSED','PRODUCT_SOLD_OUT','INSUFFICIENT_STOCK'].includes(e.code)) close(r);
+      if(!retry && e.status===409 && ['STORE_CLOSED','PRODUCT_SOLD_OUT','INSUFFICIENT_STOCK'].includes(e.code)) close(api,r);
       throw e;
     }
-    r=save(r,{orderId:o.id});
+    r=save(api,r,{orderId:o.id});
     const found=await probe(api,r);
-    if (found.state==='done') return finish(r,'已核对原单 '+found.order.number+'：'+found.label+'。');
+    if (found.state==='done') return finish(api,r,'已核对原单 '+found.order.number+'：'+found.label+'。');
     if (pos && found.state==='pay' && !retry) return sendPosPay(api,r);
     if (pos && found.state==='pay') return '原收银单已创建，尚未模拟付款。请明确确认原单付款。';
     throw resultUnknown();
@@ -219,28 +238,40 @@
     await safeSend(api,r,'/orders/'+encodeURIComponent(r.orderId)+'/pay',{},v=>matching(v,r)&&['paid','preparing','ready','completed'].includes(v.status));
     const proof=await probe(api,r);
     if (proof.state!=='done' || !['paid','preparing','ready','completed'].includes(proof.order.status)) throw resultUnknown();
-    return finish(r,'线下模拟收银已完成（非真实收款），取餐号 '+proof.order.pickupNo+'，订单号 '+proof.order.number+'。');
+    return finish(api,r,'线下模拟收银已完成（非真实收款），取餐号 '+proof.order.pickupNo+'，订单号 '+proof.order.number+'。');
   }
   async function sendSupplyPay(api,r) {
     const body={action:r.method,...(r.method==='qr_confirm'?{intentId:r.qr}:{})};
-    await safeSend(api,r,'/supply/orders/'+encodeURIComponent(r.orderId)+'/pay',body,v=>
+    try {
+      await safeSend(api,r,'/supply/orders/'+encodeURIComponent(r.orderId)+'/pay',body,v=>
       matching(v,r) && (r.method==='qr_intent'? validIntentId(v.paymentIntentId)&&v.paymentStatus==='unpaid' :
         v.paymentStatus==='paid' && instant(v.paidAt) && validIntentId(v.purchasePaymentId) &&
         v.paymentMethod===(r.method==='wallet'?'wallet':'qr') && (r.method!=='qr_confirm'||v.paymentIntentId===r.qr)));
+    } catch(e) {
+      // The two existing engines use this precise 409 for a rejected wallet debit.
+      // Duplicate/unknown responses must never authorize a different tender.
+      if(r.method==='wallet' && e.status===409 && e.message==='采购余额不足，请使用模拟扫码') {
+        const proof=await probe(api,r);
+        if(proof.state==='supply' && ints(proof.balanceFen) && proof.balanceFen<r.totalFen) {
+          close(api,r);throw Error('原采购单未付款，余额不足。可由本人明确选择模拟扫码。');
+        }
+      }
+      throw e;
+    }
     const proof=await probe(api,r);
     if (proof.state!=='done') throw resultUnknown();
-    return finish(r,proof.label+'（非真实收款）。');
+    return finish(api,r,proof.label+'（非真实收款）。');
   }
   async function recover(api,r,action) {
     if(action==='separate' && r.kind!=='supplyPay' && !r.detached) {
       if (!confirm('另开一笔是新的业务，不是重试。保留原请求继续核对？')) return '未另开。';
-      save(r,{detached:true});
-      if(r.kind==='pos'){cart=[];tableNo='';}else proc={};
-      return '已另开空白草稿，原请求仍可核对；未提交、未模拟付款。';
+      save(api,r,{detached:true});
+      releaseDraft(api,r);
+      return '原请求保留待核，当前草稿可独立编辑；未提交、未模拟付款。';
     }
     const proof=await probe(api,r);current(r);
-    if (proof.state==='done') return finish(r,proof.label+' · '+proof.order.number+'；未自动重试或付款。');
-    if (proof.state==='pay' && !r.orderId) r=save(r,{orderId:proof.order.id});
+    if (proof.state==='done') return finish(api,r,proof.label+' · '+proof.order.number+'；未自动重试或付款。');
+    if (proof.state==='pay' && !r.orderId) r=save(api,r,{orderId:proof.order.id});
     if (action==='check') return '已只读核对；'+(proof.state==='pay'?'原单待模拟付款。':proof.state==='absent'?'当前未查到原单，不代表之前提交失败。':'尚未确认完成。');
     if(action==='retry' && proof.state==='absent' && r.kind!=='supplyPay') return sendCreate(api,r,true);
     if(action==='pay' && proof.state==='pay') return sendPosPay(api,r);
@@ -257,7 +288,7 @@
         let evidence={state:'unknown'};
         try { evidence=await probe(api,r); } catch(e) { if(e.code==='PORTAL_SCOPE_CHANGED'||e.status===401||e.status===403)throw e; }
         const btn=(action,label)=>'<button type="button" class="ghost" data-recover="'+action+'" data-kind="'+kind+'" data-record="'+E(r.id)+'">'+label+'</button>';
-        html.push('<article class="card stack"><b>'+kindName[kind]+' · 原请求</b><p>'+E(r.payload.items.map((i,k)=>i.productId+(i.sizeId?' / '+i.sizeId:'')+(i.toppingIds?.length?' / '+i.toppingIds.join('+'):'')+' × '+i.qty+' @ '+fmt(r.units[k])).join('、'))+' · '+fmt(r.totalFen)+'</p>'+(kind==='pos'?'<p>'+E((r.payload.diningType==='pickup'?'自提':'堂食 '+r.payload.tableNo)+(r.payload.note?' · '+r.payload.note:''))+'</p>':'')+'<small>请求编号 '+E(r.id)+'</small><p>'+
+        html.push('<article class="card stack"><b>'+kindName[kind]+' · 原请求</b><p>'+E(r.payload.items.map((i,k)=>(nonempty(r.display?.[k])?r.display[k]:i.productId+(i.sizeId?' / '+i.sizeId:''))+' × '+i.qty+'（单价 '+fmt(r.units[k])+'）').join('、'))+' · '+fmt(r.totalFen)+'</p>'+(kind==='pos'?'<p>'+E((r.payload.diningType==='pickup'?'自提':'堂食 '+r.payload.tableNo)+(r.payload.note?' · '+r.payload.note:''))+'</p>':'')+'<small>请求编号 '+E(r.id)+'</small><p>'+
           E(evidence.label || ({absent:'当前未查到，不代表失败',pay:'原单待模拟付款',supply:'原单未付款，需人工决定',unknown:'结果待核，请勿重下'}[evidence.state]))+'</p>'+
           btn('check',evidence.state==='done'?'确认原结果并结束本次':'只读核对原单')+
           (needs[kind].every(can)&&evidence.state==='absent'?btn('retry','以原编号重试提交（不自动付款）'):'')+
@@ -283,6 +314,7 @@
   }
 
   function resetWorkspace() {
+    localDraft.pos=null;localDraft.purchase=null;
     catalog = null;
     cart = [];
     diningType = 'pickup';
@@ -547,16 +579,21 @@
       + '</div>';
   }
 
+  function temporarilyHidden() {
+    verified=false;renderSessionBar();
+    screen.innerHTML='<div class="card" role="status">网络未能核验身份或门店业务，未发起新提交，原意图保留。<button id="verify-retry" type="button">重新核验</button></div>';
+  }
   async function render(api, check) {
     if (session && !session.token) clearSensitiveData();
     showVerification();
     if (!stores.length) {
-      const s = await api('/stores');
+      let s;
+      try{s=await api('/stores',undefined,v=>Array.isArray(v.stores));}catch(e){check();temporarilyHidden();return;}
       stores = rowsOf(s.stores);
     }
     if (session?.token) {
       try {
-        const me = await api('/auth/me');
+        const me = await api('/auth/me',undefined,v=>typeof v.authenticated==='boolean');
         check();
         if (me.authenticated !== true || me.role !== 'store' || !me.storeId || !Array.isArray(me.permissions)) {
           clearSensitiveData();
@@ -569,8 +606,7 @@
       } catch(e) {
         check();
         if(e.status!==401 && e.status!==403) {
-          verified=false;resetWorkspace();renderSessionBar();
-          screen.innerHTML='<div class="card" role="status">网络未能核验身份，未提交操作，原意图保留。<button id="verify-retry" type="button">重新核验</button></div>';
+          temporarilyHidden();
           return;
         }
         clearSensitiveData();
@@ -583,11 +619,17 @@
     }
 
     const storeId = session.storeId;
-    const [cat, k, p] = await Promise.all([
-      api('/catalog?storeId=' + encodeURIComponent(storeId)),
-      can('orders:read') ? api('/orders?storeId=' + encodeURIComponent(storeId)) : null,
-      can('procurement:read') ? api('/procurement') : null
-    ]);
+    let cat,k,p;
+    try {
+      [cat,k,p]=await Promise.all([
+        api('/catalog?storeId=' + encodeURIComponent(storeId),undefined,v=>v.store && Array.isArray(v.products)),
+        can('orders:read') ? api('/orders?storeId=' + encodeURIComponent(storeId),undefined,v=>Array.isArray(v.orders)) : null,
+        can('procurement:read') ? purchaseView(api) : null
+      ]);
+    } catch(e) {
+      check();if(e.status===401||e.status===403)throw e;
+      temporarilyHidden();return;
+    }
     check();
     catalog = cat;
     if (!catalog || catalog.store?.id !== storeId) {
@@ -611,6 +653,7 @@
       + '<span class="sim-tag">模拟/演示 · 人民币 RMB</span>'
       + '</div>'
       + '</div>'
+      + (!session.fromStoreLogin?'<div class="notice" role="status">请从门店入口重新登录一次，之后才可提交或恢复本店操作。</div>':'')
       + recovery
       + (p ? section('本店低库存提醒', lowStockPanel(p.inventory), '<span class="pill">仅限本店 · 安全阈值联动</span>')
         + section('入库批次记录与保质期预警（模拟）', batchPanel(p.inventory), '<span class="pill">全量批次临期3天提醒 · 入库记录</span>') : '')
@@ -628,7 +671,10 @@
     busy = true;
     const id = ++generation;
     const isCurrent = () => id === generation;
-    const { api, check } = scopedPortalApi(() => session?.token || null, isCurrent);
+    const guarded=scopedPortalApi(() => session?.token || null, isCurrent),check=guarded.check;
+    // A rejection can arrive after re-login just as a successful response can.
+    const api=async(...args)=>{try{return await guarded.api(...args);}finally{check();}};
+    api.check=check;
     message.textContent = '';
     try {
       const msg = await f(api, check);
@@ -636,7 +682,7 @@
       const verifying = Boolean(session && !verified);
       await render(api, check);
       check();
-      message.textContent = verifying && !verified ? (session?.token?'网络未核验身份，请重试。':'权限核验失败，请重新登录。') : msg || '';
+      message.textContent = session?.token && !verified ? '当前未能核验，请重试；不自动重复提交。' : verifying && !verified ? '权限核验失败，请重新登录。' : msg || '';
     } catch (e) {
       if (!isCurrent()) return;
       if (e.status === 401 || e.status === 403) {
@@ -710,7 +756,7 @@
     const b = e.target.closest('button');
     if (!b || (b.type === 'submit' && b.form && !b.dataset.minus && !b.dataset.plus && !b.dataset.procStep)) return;
     if (b.id === 'logout-btn') return logout();
-    if (b.id === 'verify-retry' && session?.token) return run(()=>{});
+    if (b.id === 'verify-retry') return run(()=>{});
     const d = b.dataset || {};
     if (!verified) return;
     if (d.recover && kinds.includes(d.kind)) return run(async api=>{
@@ -781,7 +827,7 @@
       }
       const scope=await live(api,'supplyPay');
       const shown=displayedPO.find(x=>x.id===id);
-      const all=await purchaseList(api);
+      const snapshot=await purchaseView(api),all=snapshot.orders;
       const matches=all.filter(x=>x.id===id && x.storeId===scope[2]);
       const o=matches[0];
       if (!shown || matches.length!==1 || !nonempty(o.createdByUserId) || !validIntentId(o.requestId) ||
@@ -791,8 +837,10 @@
           !same([shown.totalFen,shown.requestId,shown.items,shown.createdByUserId],[o.totalFen,o.requestId,o.items,o.createdByUserId]) ||
           o.paymentStatus!=='unpaid'||o.approvalStatus!=='approved'||o.deliveryStatus!=='await_pay'||
           (action==='qr_confirm'&&(!validIntentId(shown.paymentIntentId)||shown.paymentIntentId!==o.paymentIntentId))) throw resultUnknown();
-      const r=await begin(scope,'supplyPay',{storeId:o.storeId,requestId:o.requestId,items:o.items.map(({productId,qty})=>({productId,qty}))},o.totalFen,
-        {units:o.items.map(i=>i.unitFen),method:action,orderId:o.id,creator:o.createdByUserId,qr:action==='qr_confirm'?o.paymentIntentId:null});
+      if(action==='wallet' && (!ints(snapshot.wallet?.balanceFen)||snapshot.wallet.balanceFen<o.totalFen))
+        throw Error('无法确认余额足额，未发起采购模拟扣款。可明确选择模拟扫码。');
+      const r=await begin(check,scope,'supplyPay',{storeId:o.storeId,requestId:o.requestId,items:o.items.map(({productId,qty})=>({productId,qty}))},o.totalFen,
+        {units:o.items.map(i=>i.unitFen),display:o.items.map(i=>i.name||i.productId),method:action,orderId:o.id,creator:o.createdByUserId,qr:action==='qr_confirm'?o.paymentIntentId:null});
       return sendSupplyPay(api,r);
     });
   }, true);
@@ -879,7 +927,7 @@
         const units=cart.map(i=>i.unit);
         const total=cart.reduce((n,i)=>n+i.qty*i.unit,0);
         const scope=await live(api,'pos');
-        const r=await begin(scope,'pos',payload,total,{units});
+        const r=await begin(check,scope,'pos',payload,total,{units,display:cart.map(i=>[i.name,i.spec].filter(Boolean).join(' / '))});
         return sendCreate(api,r);
       });
     }
@@ -892,7 +940,7 @@
         if(!units.every(ints)||items.some(i=>i.qty<(procProducts.find(p=>p.id===i.productId)?.minimum||1)))
           throw Error('采购数量未达起订量或价格不可核对。');
         const scope=await live(api,'purchase');
-        const r=await begin(scope,'purchase',{requestId:uuid(),storeId:scope[2],items},items.reduce((sum,i,k)=>sum+units[k]*i.qty,0),{units});
+        const r=await begin(check,scope,'purchase',{requestId:uuid(),storeId:scope[2],items},items.reduce((sum,i,k)=>sum+units[k]*i.qty,0),{units,display:items.map(i=>procProducts.find(p=>p.id===i.productId)?.name||i.productId)});
         return sendCreate(api,r);
       });
     }

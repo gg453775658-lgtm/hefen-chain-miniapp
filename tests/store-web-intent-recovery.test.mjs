@@ -36,13 +36,13 @@ async function setup(t,backend) {
 const form=(id,fields={},dataset={})=>({id,matches:q=>q==='.add'&&id==='add',dataset,fields});
 async function page(env) {
   const screen={innerHTML:''}, bar={}, msg={}, list={};
-  const ctx=vm.createContext({console,crypto,Intl,confirm:()=>true,localStorage:env.localStorage,sessionStorage:env.sessionStorage,
+  const ctx=vm.createContext({console,crypto,Intl,navigator:env.locks?{locks:env.locks}:{},...(env.timers||{}),confirm:()=>true,localStorage:env.localStorage,sessionStorage:env.sessionStorage,
     document:{querySelector:s=>s==='#screen'?screen:s==='#session-bar'?bar:msg,querySelectorAll:()=>[],
       addEventListener:(s,fn)=>(list[s]??=[]).push(fn)},
     FormData:class {constructor(f){this.f=f.fields||{}}get(k){return this.f[k]??null}getAll(k){return [].concat(this.f[k]||[])}has(k){return k in this.f}},
     fetch:async(path,opt={})=>{
       const row={path,method:opt.method||'GET',body:opt.body?JSON.parse(opt.body):null};env.calls.push(row);
-      if(env.before)await env.before(row);
+      if(env.before)await env.before(row,opt);
       const res=await fetch(env.origin+path,opt); if(env.after)return env.after(row,res);return res;
     }});
   vm.runInContext(js('common'),ctx);vm.runInContext(js('store'),ctx);
@@ -148,5 +148,96 @@ for(const backend of ['json','sqlite']) {
    }
    assert.equal(post(env,'/api/orders').length,1);assert.equal(env.calls.filter(r=>r.method==='POST'&&r.path.endsWith('/pay')).length,0);
    delete env.after;ui=await page(env);await ui.recover('pos','pay');assert.match(ui.msg.textContent,/模拟收银已完成/);
+ });
+
+ test(backend+' [示例] 采购真实余额不足不能先扣款或锁死改扫码',async t=>{
+   const env=await setup(t,backend);const ui=await page(env);await ui.login('one');
+   // Ask for a PO whose canonical total exceeds the actual demo wallet.
+   const p=(await env.call('/procurement',ui.token())).products.find(x=>x.id==='rice-pho');
+   const balance=(await env.call('/procurement',ui.token())).wallet.balanceFen;
+   const qty=Math.floor(balance/p.priceFen)+1;assert.ok(qty<=99&&qty>=p.minimum);
+   await ui.click({procStep:String(qty),procId:p.id});await ui.submit(form('purchase'));
+   const req=post(env,'/api/procurement')[0].body.requestId;
+   const o=(await env.call('/procurement',ui.token())).orders.find(x=>x.requestId===req);
+   assert.ok(o.totalFen>balance);
+   const h=await env.call('/auth/hq/login',null,{username:'example-approver',password:secret+'approver'});
+   await env.call('/supply/orders/'+o.id+'/approval',h.token,{action:'approve',reason:'[示例] 批准'});
+   const again=await page(env),path='/api/supply/orders/'+o.id+'/pay';
+   await again.click({supply:'wallet',id:o.id});assert.equal(post(env,path).length,0);
+   assert.match(again.msg.textContent,/未发起采购模拟扣款/);assert.doesNotMatch(again.screen.innerHTML,/待核对的本店操作/);
+   await again.click({supply:'qr_intent',id:o.id});const current=(await env.call('/procurement',again.token())).orders.find(x=>x.id===o.id);
+   assert.ok(current.paymentIntentId);assert.equal(current.paymentStatus,'unpaid');assert.deepEqual(post(env,path).map(x=>x.body.action),['qr_intent']);
+ });
+
+ test(backend+' [示例] 申请锁等待时退出再以同一人同一店重登，三个入口均不留旧意图/旧提交',async t=>{
+   const env=await setup(t,backend);let ui=await page(env);await ui.login('one');
+   await ui.buy();const po=(await env.call('/procurement',ui.token())).orders.find(x=>x.requestId===post(env,'/api/procurement')[0].body.requestId);
+   const h=await env.call('/auth/hq/login',null,{username:'example-approver',password:secret+'approver'});
+   await env.call('/supply/orders/'+po.id+'/approval',h.token,{action:'approve',reason:'[示例] 测试前批准'});
+   for(const kind of ['pos','purchase','supplyPay']){
+     let blocked,release;const hit=new Promise(r=>{blocked=r}),hold=new Promise(r=>{release=r});
+     // Prefer the actual runtime Web Locks implementation (Node 24); the portable
+     // scheduling adapter also covers Node 22 runners without navigator.locks.
+     env.locks={request:async(key,fn)=>{
+       assert.ok(key.includes(kind));
+       if(globalThis.navigator?.locks?.request) {
+         const first=navigator.locks.request(key,async()=>{blocked();await hold;});
+         const second=navigator.locks.request(key,fn);
+         await first;return second;
+       }
+       blocked();await hold;return fn();
+     }};
+     ui=await page(env);if(kind==='pos')await ui.add();
+     const path=kind==='pos'?'/api/orders':kind==='purchase'?'/api/procurement':'/api/supply/orders/'+po.id+'/pay';
+     const before=post(env,path).length,keys=[...env.localStorage.m.keys()].sort();
+     const old=kind==='pos'?ui.pos():kind==='purchase'?ui.buy():ui.click({supply:'wallet',id:po.id});
+     await Promise.race([hit,old.then(()=>assert.fail('未进入原操作锁 '+kind+'：'+ui.msg.textContent))]);
+     await ui.click({},'logout-btn');await ui.login('one');if(kind==='pos')await ui.add();
+     release();await old;
+     if(globalThis.navigator?.locks?.query){await new Promise(r=>setImmediate(r));assert.equal((await navigator.locks.query()).held.filter(x=>x.name.includes('hf-store-intent:')).length,0);}
+     assert.deepEqual([...env.localStorage.m.keys()].sort(),keys);assert.equal(post(env,path).length,before);
+     assert.doesNotMatch(ui.screen.innerHTML,/待核对的本店操作/);
+     if(kind==='pos')assert.match(ui.screen.innerHTML,/id="checkout"/);
+   }
+ });
+ test(backend+' [示例] 两个页面共用持久存储，B核对A的旧单不能清空B先前独立编辑的购物袋',async t=>{
+   const env=await setup(t,backend);const a=await page(env);await a.login('one');
+   const envB={...env,sessionStorage:local()};const b=await page(envB);await b.login('one');
+   await b.submit(form('add',{size:'large',qty:'1'},{id:'beef-pho'}));
+   assert.match(b.screen.innerHTML,/id="checkout"/);await a.add();
+   lost(env,r=>r.path==='/api/orders'&&r.method==='POST');await a.pos();
+   // Trigger the existing independent page's normal render, not a new page.
+   await b.click({minus:'999'});
+   await b.recover('pos','pay');assert.match(b.screen.innerHTML,/id="checkout"/);
+   await b.pos();const two=post(env,'/api/orders');assert.equal(two.length,2);
+   assert.deepEqual(two.map(x=>x.body.items[0].sizeId),['regular','large']);
+   assert.notEqual(two[0].body.requestId,two[1].body.requestId);
+ });
+
+ test(backend+' [示例] 已返回的确定拒绝延迟交付，同人重登后不能替新会话结案旧意图',async t=>{
+   const env=await setup(t,backend);const ui=await page(env);await ui.login('one');await ui.add();
+   await env.call('/store/status',ui.token(),{storeId:'longxu',isOpen:false});
+   let reached,release;const hit=new Promise(r=>{reached=r}),hold=new Promise(r=>{release=r});
+   env.after=async(row,res)=>{
+     if(row.path==='/api/orders'&&row.method==='POST'){assert.equal(res.status,409);reached();await hold;}return res;
+   };
+   const old=ui.pos();await Promise.race([hit,old.then(()=>assert.fail('未收到原请求的拒绝：'+ui.msg.textContent))]);const before=[...env.localStorage.m.entries()];
+   await ui.click({},'logout-btn');await ui.login('one');release();await old;
+   assert.deepEqual([...env.localStorage.m.entries()],before);assert.match(ui.screen.innerHTML,/待核对的本店操作/);
+   assert.equal(post(env,'/api/orders').length,1);assert.equal(env.calls.filter(x=>x.path.endsWith('/pay')).length,0);
+ });
+ test(backend+' [示例] 真实会话后业务读取半开；严格请求触发截止、保凭据、释放busy可重核',async t=>{
+   const env=await setup(t,backend);let ui=await page(env);await ui.login('one');const token=ui.token();
+   // Exercise the native signal path; shorten ONLY the test clock for one blocked fetch.
+   let aborted=false,problem=false;
+   env.timers={AbortController,clearTimeout,setTimeout:(f,ms)=>setTimeout(f,problem?300:ms)};
+   env.before=(row,opt)=>{
+     if(row.path!=='/api/catalog?storeId=longxu')return;
+     assert.ok(opt.signal);problem=true;
+     return new Promise((_,reject)=>{opt.signal.addEventListener('abort',()=>{aborted=true;reject(Error('[示例] 已中断'));},{once:true});});
+   };
+   problem=true;ui=await page(env);assert.ok(aborted);assert.ok(ui.token()===token);assert.match(ui.screen.innerHTML,/网络未能核验/);
+   assert.doesNotMatch(ui.screen.innerHTML,/工厂采购商城/);delete env.before;problem=false;
+   await ui.click({},'verify-retry');assert.match(ui.screen.innerHTML,/已锁定本店会话/);assert.equal(post(env,'/api/orders').length,0);
  });
 }
