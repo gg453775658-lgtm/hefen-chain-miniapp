@@ -465,7 +465,7 @@ Page({
     tableNo: '',
     note: '',
     orders: [],
-    authNotice: '',
+    authNotice:'', authChecking:false, basketBound:false, closedDraft:false,
     verifyNotice: '',
     pendingNotice: '',
     canRetryPending: false,
@@ -491,6 +491,7 @@ Page({
     this.identity = null;
     this.parkedDrafts = new Map();
     this.cartBinding = null;
+    this.closedBinding=null; this.authPending=false;
     this.rawOrders = [];
     try {
       const stored = wx.getStorageSync(STORAGE_ORDERS_KEY);
@@ -530,7 +531,8 @@ Page({
     this.operationSeq += 1;
     this.catalogToken = (this.catalogToken || 0) + 1;
     this.rawOrders = [];
-    this.setData({ busy: false, loading: false,
+    this.authPending=false;
+    this.setData({ busy: false, loading: false, authChecking:false,
       ...(this.identity && this.identity.token ? { orders: [], pendingNotice: '', canRetryPending: false } : {}) });
   },
 
@@ -553,14 +555,14 @@ Page({
     if (!owner || !owner.token || !this.data.cart.length) return;
     this.parkedDrafts.set(pendingKey(owner.scope,this.data.currentStore.id), {
       token:owner.token, cart:this.data.cart, diningType:this.data.diningType,tableNo:this.data.tableNo,
-      note:this.data.note, binding:this.cartBinding
+      note:this.data.note, binding:this.cartBinding,closed:this.closedBinding
     });
   },
 
   blockIdentity(message, invalidate = true, temporary = false) {
     if (temporary) this.parkVerifiedDraft();
     else if (this.parkedDrafts) this.parkedDrafts.clear();
-    this.cartBinding=null;
+    this.cartBinding=null;this.closedBinding=null;
     this.epoch += 1;
     this.operationSeq += 1;
     if (invalidate) this.identitySeq += 1;
@@ -568,7 +570,8 @@ Page({
     this.identity = null;
     this.rawOrders = [];
     this.editCart([]);
-    this.setData({ busy:false, authNotice: message, verifyNotice:'', orders: [], pendingNotice: '', canRetryPending: false,
+    this.authPending=false;
+    this.setData({ busy:false, authChecking:false, basketBound:false, closedDraft:false, authNotice: message, verifyNotice:'', orders: [], pendingNotice: '', canRetryPending: false,
       tableNo: '', note: '', config: null, diningType: 'pickup', stockError: '' });
   },
 
@@ -594,14 +597,16 @@ Page({
         readback(AUTH_REQUIRED_KEY, true);
         // Do not display stale authenticated orders while revalidating.
         this.orderSeq += 1;
-        this.setData({ orders: [], pendingNotice: '', canRetryPending: false });
+        this.authPending=true;
+        this.setData({ orders: [], authChecking:true, canRetryPending: false });
         let me;
         try { me=await request('/api/auth/me','GET',undefined,token); }
         catch (err) {
           temporary = !err.status || err.status===408 || err.status===429 || err.status>=500;
           throw err;
         }
-        if (seq !== this.identitySeq || this.closed || sessionToken() !== token) return false;
+        if (seq !== this.identitySeq || this.closed || this.hidden) return false;
+        if (sessionToken()!==token) throw new Error('登录凭据已变化，请重新核实后继续');
         if (!me || me.authenticated !== true || me.role !== 'customer'
             || typeof me.userId !== 'string' || !me.userId) {
           throw new Error('顾客登录状态未确认，请重新登录后核对订单');
@@ -624,12 +629,13 @@ Page({
       const draftKey=pendingKey(scope,this.data.currentStore.id);
       const saved=this.parkedDrafts && this.parkedDrafts.get(draftKey);
       if (saved && saved.token===token) {
-        this.cartBinding=saved.binding;
+        this.cartBinding=saved.binding;this.closedBinding=saved.closed || null;
         this.editCart(saved.cart,Boolean(saved.binding));
         this.setData({diningType:saved.diningType,tableNo:saved.tableNo,note:saved.note});
         this.parkedDrafts.delete(draftKey);
       }
-      this.setData({ authNotice: '' });
+      this.authPending=false;
+      this.setData({authChecking:false,authNotice:''});
       this.presentPending();
       return true;
     } catch (e) {
@@ -667,12 +673,41 @@ Page({
         this.setData({diningType:record.body.diningType,tableNo:record.body.tableNo || '',note:record.body.note});
       }
       this.setData({
+        basketBound:Boolean(this.cartBinding || record),
+        closedDraft:Boolean(!record && this.closedBinding && this.cartBinding && this.closedBinding===this.cartBinding.requestId),
         pendingNotice: record ? '本门店有结果待核实的模拟订单。请先查看原单，勿重复下单。' : '',
         canRetryPending: Boolean(record && record.body && !record.orderId),
       });
     } catch (e) {
-      this.setData({ pendingNotice: e.message, canRetryPending: false });
+      this.setData({ basketBound:true, closedDraft:false, pendingNotice: e.message, canRetryPending: false });
     }
+  },
+
+  // Notice text is presentation, not the business lock. Recheck durable
+  // state synchronously for every user edit/checkout, including slow /me.
+  cartLocked() {
+    if (this.closed || this.hidden || this.authPending || this.data.busy || this.cartBinding) return true;
+    const ctx=this.captureContext();
+    if (!this.activeContext(ctx)) return true;
+    try { return !!readPending(ctx); } catch (_) { return true; }
+  },
+
+  discardClosedBag() {
+    const ctx=this.captureContext(), bound=this.cartBinding;
+    const allowed=()=>{
+      if (!this.activeContext(ctx) || this.authPending || this.data.busy || !bound
+          || this.cartBinding!==bound || this.closedBinding!==bound.requestId || bound.scope!==ctx.scope
+          || bound.storeId!==ctx.storeId) return false;
+      try { return !readPending(ctx); } catch (_) {return false;}
+    };
+    if (!allowed()) return;
+    wx.showModal({title:'清空购物袋另开？',content:'原订单已核实，不会重付。仅清空当前购物袋。',
+      confirmText:'清空另开',confirmColor:'#C82820',success:r=>{
+        if(!r.confirm || !allowed()) return;
+        this.cartBinding=null;this.closedBinding=null;this.editCart([]);
+        this.setData({tableNo:'',note:'',diningType:'pickup',stockError:''});
+        this.presentPending(ctx);
+      }});
   },
 
   clearCartForIntent(ctx, record) {
@@ -686,7 +721,7 @@ Page({
         && (diningType !== 'dine_in' || (this.data.tableNo || '').trim() === record.body.tableNo)
         && (this.data.note || '').trim() === record.body.note
         && JSON.stringify(items) === JSON.stringify(record.body.items)) {
-      this.cartBinding=null;
+      this.cartBinding=null; this.closedBinding=null;
       this.editCart([]);
       this.setData({ tab: 'orders', tableNo: '', note: '', stockError: '' });
     }
@@ -699,6 +734,8 @@ Page({
     if (CONFIRMED_STATUSES.includes(order.status)) {
       // Clear only an exact record whose server result has been confirmed.
       readback(pendingKey(ctx.scope, record.storeId), '');
+      if (current.draft && this.cartBinding && this.cartBinding.scope===ctx.scope && this.cartBinding.storeId===ctx.storeId
+          && this.cartBinding.requestId===current.requestId) this.closedBinding=current.requestId;
       this.clearCartForIntent(ctx,current);
     } else {
       writePending(ctx, { ...current, orderId: order.id });
@@ -753,7 +790,7 @@ Page({
         catalog: this.products,
         banner: normalizeBanner(r.banner),
       });
-      this.editCart(this.data.cart, Boolean(this.data.pendingNotice));
+      this.editCart(this.data.cart,Boolean(this.cartBinding));
       if (this.identity) {
         this.presentPending();
         this.refreshOrders();
@@ -850,13 +887,13 @@ Page({
     const nextStore = list[shop] || DEFAULT_STORES[0];
     if (this.data.busy || this.closed) return;
     this.products = null;
-    this.cartBinding=null;
+    this.cartBinding=null;this.closedBinding=null;
     this.epoch += 1;
     this.identitySeq += 1;
     this.orderSeq += 1;
     this.setData({
       shop,
-      verifyNotice:'', orders:[],
+      verifyNotice:'', orders:[], basketBound:false, closedDraft:false,
       currentStore: nextStore,
       pendingNotice: '',
       canRetryPending: false,
@@ -984,7 +1021,7 @@ Page({
   },
 
   size(e) {
-    if (this.data.busy || this.data.pendingNotice) return;
+    if (this.cartLocked()) return;
     const c = this.data.config;
     const i = Number(e.currentTarget.dataset.i);
     if (c && this.data.sizes[i] && this.data.sizes[i].available !== false) {
@@ -993,7 +1030,7 @@ Page({
   },
 
   toggleExtra(e) {
-    if (this.data.busy || this.data.pendingNotice) return;
+    if (this.cartLocked()) return;
     const c = this.data.config;
     const id = e.currentTarget.dataset.id;
     if (!c || !id) return;
@@ -1062,7 +1099,7 @@ Page({
   },
 
   add() {
-    if (this.data.busy || this.data.pendingNotice) return;
+    if (this.cartLocked()) return;
     const c = this.data.config;
     const selectedSize = c && this.data.sizes[c.size];
     if (!c || !selectedSize || this.data.menuStale || this.data.loading || selectedSize.available === false) {
@@ -1099,7 +1136,7 @@ Page({
   },
 
   quantity(e) {
-    if (this.data.busy || this.data.pendingNotice) return;
+    if (this.cartLocked()) return;
     if (this.data.busy) return;
     const key = e.currentTarget.dataset.key;
     const by = Number(e.currentTarget.dataset.by);
@@ -1128,14 +1165,14 @@ Page({
   },
 
   chooseDiningType(e) {
-    if (this.data.busy || this.data.pendingNotice) return;
+    if (this.cartLocked()) return;
     const nextType = e.currentTarget.dataset.type;
     if (nextType !== 'dine_in' && nextType !== 'pickup') return;
     this.setData({ diningType: nextType, stockError: '' });
   },
 
   onTableNoInput(e) {
-    if (this.data.busy || this.data.pendingNotice) {
+    if (this.cartLocked()) {
       this.setData({tableNo:this.data.tableNo});
       return this.data.tableNo;
     }
@@ -1143,7 +1180,7 @@ Page({
   },
 
   onNoteInput(e) {
-    if (this.data.busy || this.data.pendingNotice) {
+    if (this.cartLocked()) {
       this.setData({note:this.data.note});
       return this.data.note;
     }
@@ -1151,6 +1188,7 @@ Page({
   },
 
   order() {
+    if (this.cartLocked()) { this.presentPending(); return; }
     if (this.data.authNotice || !this.activeContext(this.captureContext())) {
       wx.showToast({ title: this.data.authNotice || '请先核实登录状态', icon: 'none' });
       return;
@@ -1196,6 +1234,7 @@ Page({
       success: async r => {
         if (
           !r.confirm
+          || this.cartLocked()
           || !this.activeContext(contextAtPrompt)
           || this.data.online !== onlineAtPrompt
           || JSON.stringify(this.data.cart) !== cartAtPrompt
@@ -1307,7 +1346,7 @@ Page({
       if (!await this.refreshOrders(ctx) || !ownsOperation(ctx)) {
         throw new Error('暂无法核对原订单，请稍后重试');
       }
-      if (readPending(ctx)) throw new Error('请先核对本门店未决订单');
+      if (this.cartBinding || readPending(ctx)) throw new Error('请先核对本门店未决订单');
       const currentTotal=checkoutAmount(this.data.cart);
       if (currentTotal===null || currentTotal!==this.data.totalFen) {
         wx.showToast({title:'订单金额为零或超限，请调整购物袋',icon:'none'});
@@ -1374,7 +1413,7 @@ Page({
             const current = readPending(active);
             if (samePending(current, record) && !current.orderId) {
               readback(pendingKey(active.scope, active.storeId), '');
-              this.cartBinding=null;
+              this.cartBinding=null;this.closedBinding=null;
             }
           } catch (_) {}
         }

@@ -287,7 +287,8 @@ test('F05 [示例] 真实User归属只由本地替身me确认；过期/无token�
   const expired = native(s, storage);
   await load(expired);
   assert.ok(expired.page.data.authNotice);
-  add(expired);
+  expired.page.open({currentTarget:{dataset:{id:"beef-pho"}}});expired.page.add();
+  assert.equal(expired.page.data.cart.length,0); // only public catalog remains editable by no one before reauthentication
   expired.page.order();
   await done(expired);
   assert.equal(s.posts.length, 1);
@@ -417,7 +418,8 @@ test('F05 [示例] 服务端要求认证且本机无会话时不尝试匿名POST
   await load(n);
   await until(() => Boolean(n.page.data.authNotice));
   assert.equal(n.storage.get(AUTH_REQUIRED), true);
-  await buy(n);
+  n.page.open({currentTarget:{dataset:{id:'beef-pho'}}});n.page.add();n.page.order();await done(n);
+  assert.equal(n.page.data.cart.length,0); // server requires login: public browse only
   assert.equal(s.posts.length, 0);
   assert.equal(s.pays.length, 0);
 });
@@ -437,7 +439,7 @@ for (const backend of ['json','sqlite']) for (const signed of [false,true]) {
     server.listen(0,'127.0.0.1'); await once(server,'listening');
     t.after(()=>new Promise(resolve=>server.close(resolve)));
     const origin='http://127.0.0.1:'+server.address().port;
-    const calls=[]; let suspend=false,loseOnce=true,store=new Map();
+    const calls=[]; let suspend=false,loseOnce=true,store=new Map(),holdNextMe=false,releaseMe;
     const http=async(path,method='GET',body,header={})=>{
       const res=await fetch(origin+path,{method,headers:{'content-type':'application/json',...header},
         ...(body===undefined?{}:{body:JSON.stringify(body)})});return {statusCode:res.status,data:await res.json()};
@@ -451,6 +453,10 @@ for (const backend of ['json','sqlite']) for (const signed of [false,true]) {
     }
     const svc={dispatch(req){
       const url=new URL(req.url);calls.push({path:url.pathname,method:req.method});
+      if(holdNextMe && url.pathname==='/api/auth/me'){
+        holdNextMe=false;releaseMe=()=>http(url.pathname+url.search,req.method,req.data,req.header).then(req.success,req.fail);
+        return;
+      }
       if(suspend && req.method==='GET' && url.pathname==='/api/orders') { queueMicrotask(()=>req.fail(Error('示例断网'))); return; }
       http(url.pathname+url.search,req.method,req.data,req.header).then(r=>{
         if(req.method==='POST' && url.pathname==='/api/orders' && loseOnce && [200,201].includes(r.statusCode)){
@@ -467,7 +473,22 @@ for (const backend of ['json','sqlite']) for (const signed of [false,true]) {
     assert.equal(b.pending()[0].requestId,requestId);assert.ok(b.pending()[0].orderId);
     assert.equal(b.page.data.cart.length,1);assert.equal(b.page.data.orders[0].status,'pending_payment');
     assert.equal(calls.filter(c=>c.method==='POST').length,1);
-    const id=b.pending()[0].orderId;await b.page.payPendingOrder(payEvent(id));
+    const id=b.pending()[0].orderId;
+    if(signed){
+      b.page.onHide();holdNextMe=true;
+      const revalidation=b.page.onShow();await waitLive(()=>typeof releaseMe==='function');
+      assert.equal(b.page.data.busy,false);assert.equal(b.page.data.authChecking,true);
+      assert.equal(b.page.data.pendingNotice,''); // hidden page reset presentation; durable lock still applies
+      const frozen=copy(b.page.data.cart);
+      b.page.quantity({currentTarget:{dataset:{key:frozen[0].key,by:1}}});
+      b.page.open({currentTarget:{dataset:{id:'beef-pho'}}});b.page.add();
+      b.page.onNoteInput({detail:{value:'ignored'}});b.page.order();
+      assert.deepEqual(b.page.data.cart,frozen);assert.equal(b.page.data.note,'');
+      assert.equal(calls.filter(c=>c.method==='POST').length,1);
+      await releaseMe();await revalidation;await b.page.refreshOrders();
+      assert.equal(b.page.data.authChecking,false);assert.ok(b.pending()[0].orderId);
+    }
+    await b.page.payPendingOrder(payEvent(id));
     assert.equal(b.pending().length,0);assert.equal(b.page.data.cart.length,0);
     assert.equal(calls.filter(c=>c.method==='POST' && c.path==='/api/orders/'+id+'/pay').length,1);
     const own=await b.page.refreshOrders();assert.equal(own.length,1);assert.equal(own[0].status,'paid');
@@ -539,7 +560,9 @@ test('F05 暂时无法验证身份：隐藏未提交草稿，重证原顾客/门
  n.page.onNoteInput({detail:{value:'[示例] 原本人的备注'}});n.page.chooseDiningType({currentTarget:{dataset:{type:'dine_in'}}});
  n.page.onTableNoInput({detail:{value:'[示例]八号桌'}});const before=copy(n.page.data.cart);
  s.toggles.dropMe=true;await n.page.loadCatalog();assert.equal(n.page.data.cart.length,0);assert.equal(n.page.data.note,'');
- assert.ok(n.page.data.authNotice);n.page.order();assert.equal(s.posts.length,0);
+ assert.ok(n.page.data.authNotice);
+ n.page.open({currentTarget:{dataset:{id:'beef-pho'}}});n.page.add();n.page.onNoteInput({detail:{value:'不得覆盖'}});n.page.order();
+ assert.equal(n.page.data.cart.length,0);assert.equal(n.page.data.note,'');assert.equal(s.posts.length,0);
  s.toggles.dropMe=false;n.page.setShop(1);await until(()=>!n.page.data.loading);assert.equal(n.page.data.cart.length,0);
  n.page.setShop(0);await until(()=>!n.page.data.loading);assert.deepEqual(n.page.data.cart,before);
  assert.equal(n.page.data.note,'[示例] 原本人的备注');assert.equal(n.page.data.tableNo,'[示例]八号桌');
@@ -566,7 +589,7 @@ test('F05 小程序冻结原单：数量/就餐/备注/桌号的WXML禁用状态
  const w=readFileSync(new URL('../miniprogram/pages/home/index.wxml',import.meta.url),'utf8');
  for (const tag of w.match(/<(?:button|input)\b[^>]*>/g)) {
    if(/bind(?:tap|input)="(?:quantity|chooseDiningType|onTableNoInput|onNoteInput|add|size|toggleExtra)"/.test(tag))
-     assert.match(tag,/disabled="\{\{[^}]*busy[^}]*pendingNotice/);
+     assert.match(tag,/disabled="\{\{[^}]*busy[^}]*pendingNotice[^}]*basketBound[^}]*authChecking/);
  }
  const s=fixture(),a=native(s);await load(a);add(a);
  a.page.chooseDiningType({currentTarget:{dataset:{type:'dine_in'}}});
@@ -617,4 +640,17 @@ test('F05 合法零价赠品加有价商品总额为正，仍可按原目录下�
  a.page.open({currentTarget:{dataset:{id:gift.id}}});a.page.add();a.page.order();await done(a);
  assert.equal(s.orders.length,1);assert.equal(s.orders[0].totalFen,1800);assert.equal(s.orders[0].items[1].totalFen,0);
  assert.equal(s.pays.length,1);assert.equal(a.pending().length,0);
+});
+test('F05 已核实原单但遗留绑定篮子不一致：不能把旧篮直接重发，只能明确清空后另开',async ()=>{
+ const s=fixture(),a=native(s);await load(a);s.toggles.create='drop-after';await buy(a);
+ const previousId=s.orders[0].id;s.toggles.dropList=false;await a.page.refreshOrders();
+ // Prior-page local editor state carried by an interrupted old client. The
+ // server processes the original payment normally; no API truth is fabricated.
+ a.page.setData({note:'[示例]旧客户端遗留的备注'});await a.page.payPendingOrder(payEvent(previousId));
+ assert.equal(s.orders[0].status,'paid');assert.equal(a.pending().length,0);
+ assert.equal(a.page.data.closedDraft,true);assert.equal(a.page.data.cart.length,1);
+ a.page.onNoteInput({detail:{value:'尝试修改'}});a.page.order();assert.equal(s.posts.length,1);
+ assert.equal(a.page.data.note,'[示例]旧客户端遗留的备注');
+ a.page.discardClosedBag();assert.equal(a.page.data.cart.length,0);assert.equal(a.page.data.closedDraft,false);
+ await buy(a);assert.equal(s.orders.length,2);assert.notEqual(s.orders[1].id,previousId);
 });
