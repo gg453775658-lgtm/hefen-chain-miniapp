@@ -53,7 +53,7 @@ async function page(env) {
   const login=name=>submit(form('store-login',{username:'example-'+name,password:secret+name,storeId:name==='other'?'wanxiu':'longxu'}));
   const recover=(kind,act)=>{const re=new RegExp('data-recover="'+act+'" data-kind="'+kind+'" data-record="([^"]+)"');
     const m=screen.innerHTML.match(re);assert.ok(m,'no '+kind+'/'+act+'; '+msg.textContent+'; '+screen.innerHTML.match(/<article class="card stack">[\s\S]*?<\/article>/)?.[0]);return click({kind,recover:act,record:m[1]});};
-  return {screen,msg,login,click,submit,recover,add:()=>submit(form('add',{size:'regular',qty:'1'},{id:'beef-pho'})),
+  return {screen,msg,login,click,submit,recover,edit:(type,target)=>list[type][0]({target}),add:()=>submit(form('add',{size:'regular',qty:'1'},{id:'beef-pho'})),
     pos:()=>submit(form('checkout',{diningType:'pickup',note:'[示例] 少辣'})),
     buy:async()=>{await click({procStep:'1',procId:'rice-pho'});await submit(form('purchase'));},
     token:()=>JSON.parse(env.sessionStorage.getItem('hfStoreSession')).token};
@@ -321,5 +321,52 @@ for(const backend of ['json','sqlite']) {
    assert.deepEqual(post(env,path).map(r=>r.body.action),['qr_intent','qr_confirm']);
    delete env.after;ui=await page(env);await ui.recover('supplyPay','check');assert.doesNotMatch(ui.screen.innerHTML,/待核对的本店操作/);
    assert.deepEqual(post(env,path).map(r=>r.body.action),['qr_intent','qr_confirm']);
+ });
+
+ test(backend+' [示例] 采购提交点击后权限慢查与实际落单回执在途：步进、手输和变更均不能混入旧申请',async t=>{
+   const env=await setup(t,backend);const ui=await page(env);await ui.login('one');
+   for(const delayAt of ['before-write','after-write']){
+     await ui.click({procId:'rice-pho',procStep:'1'});
+     let started,release;const reached=new Promise(r=>{started=r}),held=new Promise(r=>{release=r});
+     const hook=delayAt==='before-write'?'before':'after';
+     env[hook]=async(row,res)=>{if((delayAt==='before-write'?row.path==='/api/auth/me':row.path==='/api/procurement'&&row.method==='POST')){
+       delete env[hook];started();await held;}return res;};
+     const pending=ui.submit(form('purchase'));await Promise.race([reached,pending.then(()=>assert.fail(ui.msg.textContent))]);
+     await ui.click({procId:'rice-pho',procStep:'2'});
+     for(const type of ['input','change']){
+       const target={dataset:{proc:'rice-pho'},value:'7'};await ui.edit(type,target);assert.equal(target.value,'1');
+       const other={dataset:{proc:'other-ignored'},value:'3'};await ui.edit(type,other);assert.equal(other.value,'0');
+     }
+     release();await pending;assert.match(ui.msg.textContent,/采购单已存在/);assert.match(ui.screen.innerHTML,/data-proc="rice-pho" value="0"/);
+   }
+   const writes=post(env,'/api/procurement');assert.equal(writes.length,2);assert.ok(writes.every(x=>x.body.items.length===1&&x.body.items[0].qty===1));
+ });
+ test(backend+' [示例] 非预期的核对快照与本页草稿不同：反复刷新门店视图仍锁，本人明确另开空白前不提交',async t=>{
+   const env=await setup(t,backend);const ui=await page(env);await ui.login('one');
+   lost(env,r=>r.path==='/api/procurement'&&r.method==='POST');await ui.buy();
+   // Fault injection only in the demo browser's saved record and read projection:
+   // keep the live source-of-truth test PO unchanged; the page retains its own original working copy.
+   const [key,raw]=[...env.localStorage.m].find(([k])=>k.includes(':record:'));
+   const saved=JSON.parse(raw);saved.payload.items[0].qty=2;saved.totalFen=saved.units[0]*2;
+   env.localStorage.setItem(key,JSON.stringify(saved));
+   env.after=async(row,res)=>{if(row.path!=='/api/procurement'||row.method!=='GET')return res;const d=await res.json();
+     const o=d.orders.find(x=>x.requestId===saved.id);o.items[0].qty=2;o.items[0].totalFen=saved.totalFen;o.totalFen=saved.totalFen;return Response.json(d);};
+   await ui.recover('purchase','check');assert.match(ui.screen.innerHTML,/本页草稿不一致/);
+   for(let i=0;i<2;i++){await ui.submit(form('purchase'));assert.match(ui.screen.innerHTML,/明确另开空白草稿/);}
+   assert.equal(post(env,'/api/procurement').length,1);delete env.after;
+   await ui.click({freshDraft:saved.id,kind:'purchase'});assert.match(ui.msg.textContent,/已另开空白/);
+   assert.match(ui.screen.innerHTML,/data-proc="rice-pho" value="0"/);assert.equal(post(env,'/api/procurement').length,1);
+ });
+ test(backend+' [示例] 钱包扣账与支付时间不同保留待核、同一瞬间的等价时区才可以结案',async t=>{
+   const env=await setup(t,backend);let ui=await page(env);await ui.login('one');await ui.buy();
+   const request=post(env,'/api/procurement')[0].body.requestId;const po=(await env.call('/procurement',ui.token())).orders.find(x=>x.requestId===request);
+   const h=await env.call('/auth/hq/login',null,{username:'example-approver',password:secret+'approver'});
+   await env.call('/supply/orders/'+po.id+'/approval',h.token,{action:'approve',reason:'[示例] 批准'});ui=await page(env);
+   const path='/api/supply/orders/'+po.id+'/pay';lost(env,r=>r.path===path&&r.method==='POST');await ui.click({supply:'wallet',id:po.id});
+   let offset=1000;env.after=async(row,res)=>{if(row.path!=='/api/procurement'||row.method!=='GET')return res;const d=await res.json();
+     const o=d.orders.find(x=>x.id===po.id),e=d.wallet.entries.find(x=>x.orderId===o.id&&x.kind==='debit');
+     e.at=new Date(Date.parse(o.paidAt)+8*3600000+offset).toISOString().replace('Z','+08:00');return Response.json(d);};
+   ui=await page(env);await ui.recover('supplyPay','check');assert.match(ui.screen.innerHTML,/结果待核，请勿重下/);assert.equal(post(env,path).length,1);
+   offset=0;ui=await page(env);await ui.recover('supplyPay','check');assert.doesNotMatch(ui.screen.innerHTML,/待核对的本店操作/);assert.equal(post(env,path).length,1);
  });
 }

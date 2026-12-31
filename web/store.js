@@ -107,7 +107,7 @@
     if(!same(scope,own.owner))return 'unknown';
     const rec=journal(scope,kind).read().find(x=>x.id===own.id);
     if(!rec || !same(rec.owner,scope) || rec.kind!==kind)return 'unknown';
-    if(rec.phase==='closed' && rec.outcome==='confirmed'){releaseDraft({check},own);return 'confirmed';}
+    if(rec.phase==='closed' && rec.outcome==='confirmed')return releaseDraft({check},own)?'confirmed':'mixed';
     if(rec.phase==='closed' && rec.outcome==='rejected'){localDraft[kind]=null;return 'rejected';}
     return rec.phase==='pending'?'pending':'unknown';
   }
@@ -128,7 +128,7 @@
         !validIntentId(payload.requestId) || (kind==='pos'&&!validIntentId(payload.clientId))) throw intentStorageError();
     if(localDraft[kind]) {
       const state=syncBound(check,scope,kind);
-      throw Error(state==='confirmed'?'另一标签已确认原单，本次没有重提。':state==='rejected'?'原请求明确拒绝，请复核原草稿后再提交。':'本页仍绑定待核原请求，不能重复提交。');
+      throw Error(state==='mixed'?'原单已确认，但本页编辑与原草稿不一致，请明确另开空白草稿。':state==='confirmed'?'另一标签已确认原单，本次没有重提。':state==='rejected'?'原请求明确拒绝，请复核原草稿后再提交。':'本页仍绑定待核原请求，不能重复提交。');
     }
     if (active(scope,kind).some(x=>kind==='supplyPay'?x.orderId===extra.orderId:!x.detached)) throw Error('已有同类原请求待核，本次未提交。请从待核对区处理。');
     const r={v:1,id:kind==='supplyPay'?uuid():payload.requestId,kind,owner:scope,payload,totalFen,orderId:null,phase:'pending',...extra};
@@ -205,7 +205,7 @@
     const moves=w.entries.filter(e=>e.orderId===o.id);
     if(o.paymentStatus==='paid' && instant(o.paidAt) && validIntentId(o.purchasePaymentId) &&
        ['qr','wallet'].includes(o.paymentMethod) && (o.paymentMethod!=='qr'||validIntentId(o.paymentIntentId))) {
-      if(o.paymentMethod==='wallet' ? !(moves.length===1 && moves[0].kind==='debit' && moves[0].amountFen===-r.totalFen) : moves.length!==0)
+      if(o.paymentMethod==='wallet' ? !(moves.length===1 && moves[0].kind==='debit' && moves[0].amountFen===-r.totalFen && Date.parse(moves[0].at)===Date.parse(o.paidAt)) : moves.length!==0)
         return {state:'unknown'};
       return {state:'done',order:o,label:'原采购单已模拟付款（以单据为准，不认定付款操作人）'};
     }
@@ -224,13 +224,18 @@
   // Durable journals are shared across tabs; a tab's live shopping bag is not.
   // Only the creator page can clear its own unchanged draft, never another tab
   // or a fresh login (including a later login by exactly the same employee).
-  function releaseDraft(api,r) {
+  function releaseDraft(api,r,explicitEmpty=false) {
     api.check();
     if(r.kind==='supplyPay' || localDraft[r.kind]?.id!==r.id) return false;
-    localDraft[r.kind]=null;
+    const own=localDraft[r.kind];
     const pos=r.kind==='pos';
     const items=pos?cart:Object.entries(proc).filter(([,qty])=>qty>0).map(([productId,qty])=>({productId,qty}));
-    if(!same(items.map(i=>itemSig(i,pos)),r.payload.items.map(i=>itemSig(i,pos))))return false;
+    if(!explicitEmpty && (own.requiresEmpty || !same(items.map(i=>itemSig(i,pos)),r.payload.items.map(i=>itemSig(i,pos))))) {
+      // Keep the original binding even when a known working copy is unexpectedly
+      // different. A future render must not silently reinterpret the mixed draft as new.
+      localDraft[r.kind]={...own,requiresEmpty:true};return false;
+    }
+    localDraft[r.kind]=null;
     if(pos){cart=[];tableNo='';}else proc={};
     return true;
   }
@@ -294,9 +299,9 @@
   }
   async function recover(api,r,action) {
     if(action==='separate' && r.kind!=='supplyPay' && (!r.detached || localDraft[r.kind]?.id===r.id)) {
-      if (!confirm('另开一笔是新的业务，不是重试。保留原请求继续核对？')) return '未另开。';
+      if (!confirm('另开一笔是新业务，不是重试；本页绑定的原草稿将清空，原请求保留待核。继续？')) return '未另开。';
       if(!r.detached)save(api,r,{detached:true});
-      releaseDraft(api,r);
+      releaseDraft(api,r,true);
       return '原请求保留待核，当前草稿可独立编辑；未提交、未模拟付款。';
     }
     const proof=await probe(api,r);current(r);
@@ -314,7 +319,12 @@
     for(const kind of kinds.filter(k=>reads[k].every(can))) {
       let records;
       try { records=active(scope,kind); } catch { html.push('<p>本机原意图记录无法读取，此类提交已暂停。</p>');continue; }
-      if(localDraft[kind] && !records.some(r=>r.id===localDraft[kind].id))html.push('<p>本页原请求缺少可核验终态，已锁定草稿，请按原编号人工核对：'+E(localDraft[kind].id)+'</p>');
+      if(localDraft[kind] && !records.some(r=>r.id===localDraft[kind].id)) {
+        const own=localDraft[kind];
+        if(own.requiresEmpty)html.push('<article class="card stack"><p>原单已确认，但本页草稿不一致，已锁定，不会重复提交。</p><small>原编号 '+E(own.id)+'</small>'+
+          '<button type="button" class="ghost" data-fresh-draft="'+E(own.id)+'" data-kind="'+kind+'">明确另开空白草稿</button></article>');
+        else html.push('<p>本页原请求缺少可核验终态，已锁定草稿，请按原编号人工核对：'+E(own.id)+'</p>');
+      }
       for(let r of records) {
         let evidence={state:'unknown'};
         try { evidence=await probe(api,r); } catch(e) { if(e.code==='PORTAL_SCOPE_CHANGED'||e.status===401||e.status===403)throw e; }
@@ -502,6 +512,19 @@
       + '</div>';
   }
 
+  function syncEditorState() {
+    const freeze=busy||locked('purchase');
+    document.querySelectorAll('#purchase input[data-proc],#purchase button[data-proc-step],#purchase button[data-proc-submit]').forEach(el=>{
+      if(freeze && !el.disabled){el.disabled=true;el.dataset.intentFrozen='1';}
+      else if(!freeze && el.dataset.intentFrozen==='1'){el.disabled=false;delete el.dataset.intentFrozen;}
+      if(freeze && el.dataset.proc)el.value=String(proc[el.dataset.proc]||0);
+    });
+  }
+  function refuseProcEdit(input) {
+    if(!busy && !locked('purchase'))return false;
+    if(input?.dataset?.proc)input.value=String(proc[input.dataset.proc]||0);
+    syncEditorState();return true;
+  }
   function syncProcurementSummary() {
     const { count, totalFen } = calcProcTotals();
     document.querySelectorAll('[data-proc-count]').forEach(el => { el.textContent = String(count); });
@@ -702,7 +725,7 @@
 
   async function run(f) {
     if (busy) return;
-    busy = true;
+    busy = true;syncEditorState();
     const id = ++generation;
     const isCurrent = () => id === generation;
     const guarded=scopedPortalApi(() => session?.token || null, isCurrent),check=guarded.check;
@@ -756,7 +779,7 @@
         if (isCurrent()) message.textContent = e.message;
       }
     } finally {
-      if (isCurrent()) busy = false;
+      if (isCurrent()) {busy=false;syncEditorState();}
     }
   }
 
@@ -797,6 +820,12 @@
     if (b.id === 'verify-retry') return run(()=>{});
     const d = b.dataset || {};
     if (!verified) return;
+    if(d.freshDraft && ['purchase','pos'].includes(d.kind))return run(async(api,check)=>{
+      const scope=await live(api,d.kind),own=localDraft[d.kind];
+      if(!own || own.id!==d.freshDraft || !same(own.owner,scope) || syncBound(check,scope,d.kind)!=='mixed')throw resultUnknown();
+      if(!confirm('原单已确认。本页含原单商品的混合草稿将清空；仅另开空白草稿，不提交。确认？'))return '保留现有草稿，未提交。';
+      releaseDraft(api,own,true);return '已另开空白草稿，未提交任何新业务。';
+    });
     if (d.recover && kinds.includes(d.kind)) return run(async api=>{
       const scope=await live(api,d.kind,d.recover==='check');
       const r=active(scope,d.kind).find(x=>x.id===d.record);
@@ -814,7 +843,7 @@
       if (cart[n] && cart[n].qty < 20) cart[n].qty++;
     });
     if (can('procurement:create') && d.procStep !== undefined && d.procId) {
-      if(locked('purchase'))return;
+      if(refuseProcEdit())return;
       const id = d.procId;
       const nextQty = Math.max(0, Math.min(99, Math.floor(Number(proc[id] || 0)) + Number(d.procStep)));
       proc[id] = nextQty;
@@ -892,10 +921,12 @@
     if (!verified) return;
     const t = e.target;
     if (t?.name === 'tableNo') {
+      if(busy||locked('pos')){t.value=tableNo;return;}
       tableNo = String(t.value || '').slice(0, 20);
       return;
     }
     if (t?.dataset?.proc) {
+      if(refuseProcEdit(t))return;
       const val = Math.max(0, Math.min(99, Math.floor(Number(t.value || 0))));
       proc[t.dataset.proc] = Number.isFinite(val) ? val : 0;
       syncProcurementSummary();
@@ -910,6 +941,7 @@
       return run(() => { diningType = t.value; });
     }
     if (can('procurement:create') && t.dataset?.proc) {
+      if(refuseProcEdit(t))return;
       const val = Math.max(0, Math.min(99, Math.floor(Number(t.value || 0))));
       proc[t.dataset.proc] = Number.isFinite(val) ? val : 0;
       t.value = String(proc[t.dataset.proc]);
