@@ -508,3 +508,13 @@ test('F05 本机存储静默丢失原意图写入，不能发出创建请求',as
  const put=storage.set.bind(storage);storage.set=(k,v)=>k.startsWith(PENDING)?storage:put(k,v);
  await buy(a);assert.equal(svc.posts.length,0);assert.equal(svc.pays.length,0);assert.equal(a.page.data.cart.length,1);
 });
+test('F05 页面隐藏后原请求迟到，旧 finally 不再绘制隐藏页或改新页状态',async ()=>{
+ const svc=fixture(),a=native(svc);await load(a);svc.toggles.create='hold';
+ add(a);a.page.order();await until(()=>svc.held.length===1);
+ a.page.onHide();const previous=a.page.setData.bind(a.page);let writes=0;
+ a.page.setData=p=>{writes++;previous(p);};
+ svc.held.shift()();await tick();await tick();
+ assert.equal(writes,0);assert.equal(a.pending().length,1);assert.equal(svc.pays.length,0);
+ await a.page.onShow();await until(()=>a.pending()[0]?.orderId===svc.orders[0].id);
+ assert.equal(svc.pays.length,0);assert.equal(svc.posts.length,1);
+});

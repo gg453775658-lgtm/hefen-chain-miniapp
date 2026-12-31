@@ -469,6 +469,7 @@ Page({
     this.orderSeq = 0;
     this.operationSeq = 0;
     this.closed = false;
+    this.hidden = false;
     this.identity = null;
     this.rawOrders = [];
     try {
@@ -493,12 +494,14 @@ Page({
   },
 
   onShow() {
+    this.hidden = false;
     if (this.client && !this.data.loading && !this.data.busy) {
       return this.loadCatalog();
     }
   },
 
   onHide() {
+    this.hidden = true;
     // Returning later must never resume an interrupted create/pay chain.
     // Durable pending survives; late replies cannot affect the new view.
     this.epoch += 1;
@@ -584,12 +587,12 @@ Page({
   },
 
   captureContext() {
-    if (!this.identity || this.closed) return null;
+    if (!this.identity || this.closed || this.hidden) return null;
     return { ...this.identity, epoch: this.epoch, client:this.client, storeId: this.data.currentStore.id };
   },
 
   activeContext(ctx) {
-    if (!ctx || this.closed || !this.identity || ctx.epoch !== this.epoch
+    if (!ctx || this.closed || this.hidden || !this.identity || ctx.epoch !== this.epoch
         || ctx.scope !== this.identity.scope || ctx.token !== this.identity.token
         || ctx.storeId !== this.data.currentStore.id) return false;
     try {
@@ -856,11 +859,12 @@ Page({
       this.setShop(shop);
       return;
     }
+    const promptEpoch=this.epoch;
     wx.showModal({
       title: '切换门店？',
       content: '切换后当前购物袋将清空。',
       success: r => {
-        if (r.confirm && !this.data.busy && !this.closed) this.setShop(shop);
+        if (r.confirm && !this.data.busy && !this.closed && !this.hidden && promptEpoch===this.epoch) this.setShop(shop);
       },
     });
   },
@@ -1316,8 +1320,10 @@ Page({
         wx.showToast({ title: '结果待核实，请查看原单；不要重复下单', icon: 'none' });
       }
     } finally {
-      if (!this.closed && operation === this.operationSeq) this.setData({ busy: false });
-      this.presentPending();
+      if (!this.closed && !this.hidden && operation === this.operationSeq) {
+        this.setData({busy:false});
+        this.presentPending();
+      }
     }
   },
 
@@ -1339,7 +1345,7 @@ Page({
         return;
       }
       const current = readPending(ctx);
-      if (!current || current.requestId !== original.requestId || current.orderId) return;
+      if (!current || !samePayload(current,original) || current.orderId) return;
       if (!this.data.storeOpen || this.data.menuStale) {
         throw new Error('门店当前不可下单，请先向门店核对原单');
       }
@@ -1360,12 +1366,15 @@ Page({
             if (orders.some(o => matchesPending(original,o,ctx))) this.setData({tab:'orders'});
             // Rejection of a later retry cannot release an earlier uncertain POST.
           }
+          if (!this.activeContext(ctx)) return;
           wx.showToast({ title: '模拟订单结果待核实，请稍后查看原单', icon: 'none' });
         }
       }
     } finally {
-      if (!this.closed && operation === this.operationSeq) this.setData({ busy: false });
-      this.presentPending();
+      if (!this.closed && !this.hidden && operation === this.operationSeq) {
+        this.setData({busy:false});
+        this.presentPending();
+      }
     }
   },
 
@@ -1404,13 +1413,16 @@ Page({
         this.identityFailure(ctx, e);
         if (this.activeContext(ctx)) {
           await this.refreshOrders(ctx);
+          if (!this.activeContext(ctx)) return;
           wx.showModal({ title: '模拟付款结果待核实', content: e.message || '请查看原单，不要重新下单',
             showCancel: false, confirmColor: '#C82820' });
         }
       }
     } finally {
-      if (!this.closed && operation === this.operationSeq) this.setData({ busy: false });
-      this.presentPending();
+      if (!this.closed && !this.hidden && operation === this.operationSeq) {
+        this.setData({busy:false});
+        this.presentPending();
+      }
     }
   },
 });
