@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, openSync, closeSync, copyFileSync, renameSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { endianness, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -23,12 +23,123 @@ const originalTables=['orders','order_items','order_events','payment_intents','p
   'inventory_batches','batch_movements','purchase_orders','purchase_items','shipments','purchase_receipts','receipt_items','idempotency_keys'];
 const rows=db=>Object.fromEntries(originalTables.map(table=>[table,db.all('SELECT * FROM '+table+' ORDER BY rowid')]));
 const meta=db=>JSON.parse(db.get('SELECT metadata_json FROM organizations WHERE id=?',[ORG]).metadata_json);
+const originalAudit=db=>db.all("SELECT * FROM audit_logs WHERE action IN ('order.create','order.pay','hq.settle','hq.settlement.reverse') ORDER BY id");
+const manifestPaths=ctx=>[ctx.dbPath,ctx.jsonPath].map(p=>join(dirname(p),'storage-state.json')).sort();
+const readManifest=p=>JSON.parse(readFileSync(p,'utf8'));
+function directoryFingerprint(dir,prefix=''){
+  return readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name)).flatMap(e=>{
+    const name=prefix+e.name,path=join(dir,e.name);
+    if(e.isDirectory())return [{name,type:'directory'},...directoryFingerprint(path,name+'/')];
+    assert.ok(e.isFile(),'local fixture contains only regular files or directories');
+    const st=statSync(path);
+    return [{name,type:'file',size:st.size,links:st.nlink,sha256:hashFile(path)}];
+  });
+}
+function assertNoFixtureLocks(fingerprint){
+  for(const e of fingerprint)assert.ok(!/(^|\/)(server\.lock|\.backup\.lock)(\.reclaim)?$/.test(e.name),'unexpected application lock: '+e.name);
+}
+function assertNativeEmptyShm(path){
+  const data=readFileSync(path);assert.equal(data.length,32768,'one SQLite native shm page, no valid frame');
+  if(data.every(b=>b===0))return;
+  const read32=offset=>endianness()==='LE'?data.readUInt32LE(offset):data.readUInt32BE(offset);
+  // SQLite native WAL-index header (two 48-byte copies); an initialized empty
+  // WAL has zero mxFrame and zero checkpoint nBackfill. No unknown header allowed.
+  for(const offset of [0,48]){
+    assert.equal(read32(offset),3007000,'expected SQLite wal-index version');
+    assert.equal(data[offset+12],1,'initialized WAL-index');
+    assert.equal(read32(offset+16),0,'no valid WAL frame');
+  }
+  assert.deepEqual(data.subarray(0,48),data.subarray(48,96),'both native headers agree');
+  assert.equal(read32(96),0,'no checkpointed WAL frames');
+}
 const hashFile=p=>createHash('sha256').update(readFileSync(p)).digest('hex');
 const ro=(path,fn)=>{const db=openReadOnlyDatabase({path});try{return fn(db);}finally{db.close();}};
 const ok=r=>{assert.equal(r.status,200,r.data?.code || 'expected successful local API result');return r.data;};
 const key=(h,k)=>({...h,'idempotency-key':'xw506b02-'+k});
+function assertRestoredIdentity(ctx,result,source,backup){
+  assert.equal(result.ok,true);assert.equal(result.manifestSynced,true);
+  assert.equal(result.storageId,source.storageId);assert.equal(result.schemaVersion,source.schemaVersion);
+  assert.equal(result.schemaFingerprint,source.schemaFingerprint);assert.equal(result.sha256,source.sha256);
+  assert.equal(result.restoredFrom,backup.backupPath);assert.equal(result.targetPath,ctx.dbPath);
+  const paths=manifestPaths(ctx);assert.deepEqual(result.syncedManifestPaths.slice().sort(),paths);
+  const m=ro(ctx.dbPath,meta);
+  assert.equal(m.storageId,source.storageId);assert.equal(m.boundSqlitePath,ctx.dbPath);assert.equal(m.boundJsonPath,ctx.jsonPath);
+  assert.equal(m.cutoverLocked,true);assert.equal(m.businessWriteCount,source.businessWriteCount);
+  assert.equal(m.lastBusinessWriteId,source.lastBusinessWriteId);assert.equal(m.lastBusinessWriteAt,source.lastBusinessWriteAt);
+  assert.equal(m.lastBusinessWriteAction,source.lastBusinessWriteAction);
+  assert.equal(m.recoveryEpoch,result.recoveryEpoch);assert.equal(m.recoveryEpochSeq,result.recoveryEpochSeq);
+  assert.deepEqual(m.lastRecovery,result.recoveryRecord);
+  assert.equal(m.lastRecovery.fromBackupPath,backup.backupPath);assert.equal(m.lastRecovery.backupSha256,source.sha256);
+  assert.equal(m.lastRecovery.at,result.restoredAt);assert.equal(m.lastRecovery.preRestoreBackupPath,result.preRestoreBackupPath);
+  const fingerprint=m.lastRecovery.restoredFingerprint;
+  assert.equal(fingerprint.storageId,m.storageId);assert.equal(fingerprint.recoveryEpoch,m.recoveryEpoch);
+  assert.equal(fingerprint.recoveryEpochSeq,m.recoveryEpochSeq);assert.equal(fingerprint.backupRecoveryEpoch,source.recoveryEpoch||null);
+  assert.equal(fingerprint.businessWriteCount,source.businessWriteCount);assert.equal(fingerprint.lastBusinessWriteId,source.lastBusinessWriteId);
+  assert.equal(fingerprint.lastBusinessWriteAt,source.lastBusinessWriteAt);assert.equal(fingerprint.schemaVersion,source.schemaVersion);
+  for(const path of paths){
+    const manifest=readManifest(path);
+    assert.equal(manifest.storageId,m.storageId);assert.equal(manifest.sqlitePath,m.boundSqlitePath);assert.equal(manifest.jsonPath,m.boundJsonPath);
+    assert.equal(manifest.schemaVersion,source.schemaVersion);assert.equal(manifest.cutoverLocked,m.cutoverLocked);
+    for(const key of ['businessWriteCount','lastBusinessWriteId','lastBusinessWriteAt','lastBusinessWriteAction','recoveryEpoch','recoveryEpochSeq'])assert.equal(manifest[key],m[key]);
+    assert.deepEqual(manifest.lastRecovery,m.lastRecovery);
+  }
+  assert.equal(ro(ctx.dbPath,db=>db.get('PRAGMA integrity_check').integrity_check),'ok');
+  assert.deepEqual(ro(ctx.dbPath,db=>db.all('PRAGMA foreign_key_check')),[]);
+  assert.equal(hashFile(backup.backupPath),source.sha256);
+  return m;
+}
+// All these deadlines apply only to this isolated test harness, not production.
+const LISTEN_TIMEOUT_MS=15000, CLOSE_TIMEOUT_MS=15000, HTTP_TIMEOUT_MS=45000;
+function listenLoopback(srv){
+  return new Promise((resolve,reject)=>{
+    const controller=new AbortController();
+    let settled=false;
+    const timer=setTimeout(()=>{
+      finish(new Error('local fixture listen timed out'));
+      controller.abort();
+    },LISTEN_TIMEOUT_MS);
+    function finish(err){
+      if(settled)return;settled=true;clearTimeout(timer);
+      srv.off('listening',ready);srv.off('error',failed);
+      if(err)reject(err);else resolve();
+    }
+    const ready=()=>finish(),failed=err=>finish(err);
+    srv.once('listening',ready);srv.once('error',failed);
+    try{srv.listen({port:0,host:'127.0.0.1',signal:controller.signal});}
+    catch(err){finish(err);}
+  });
+}
+async function closeFixtureServer(srv){
+  // close even an unstarted server: createDemoServer owns SQLite and directory locks
+  // from construction, and releases them on its server 'close' event.
+  await new Promise((resolve,reject)=>{
+    let settled=false;
+    const timer=setTimeout(()=>finish(new Error('local fixture close timed out')),CLOSE_TIMEOUT_MS);
+    function finish(err){
+      if(settled)return;settled=true;clearTimeout(timer);
+      if(err&&err.code!=='ERR_SERVER_NOT_RUNNING')reject(err);else resolve();
+    }
+    try{srv.close(finish);srv.closeAllConnections();}
+    catch(err){finish(err);}
+  });
+}
 async function fixture(t){
   const dir=mkdtempSync(join(tmpdir(),'xw506b02-'));
+  const owned=new Set();
+  const own=srv=>{owned.add(srv);return srv;};
+  async function close(srv){
+    if(!owned.has(srv))return;
+    await closeFixtureServer(srv);
+    owned.delete(srv);
+  }
+  // Register before any subdirectory, password generation or server construction.
+  // A failed startup or assertion must not leave a live server/SQLite lock.
+  t.after(async()=>{
+    const results=await Promise.allSettled([...owned].map(close));
+    const failures=results.filter(r=>r.status==='rejected').map(r=>r.reason);
+    if(failures.length)throw new AggregateError(failures,'local fixture cleanup failed; temporary data retained');
+    rmSync(dir,{recursive:true,force:true});
+  });
   const sqlDir=join(dir,'sqlite'),jsonDir=join(dir,'json-source'),backupDir=join(dir,'separate-backups');
   for(const d of [sqlDir,jsonDir,backupDir])mkdirSync(d);
   const dbPath=join(sqlDir,'drill.sqlite'),jsonPath=join(jsonDir,'demo.json');
@@ -38,10 +149,10 @@ async function fixture(t){
       passwordHash:hashPassword(password),roleScopes}}];
   }));
   let clock=new Date(D1),server,origin;
-  const make=()=>createDemoServer({db:jsonPath,sqlitePath:dbPath,seed:false,storageBackend:'sqlite',now:()=>clock,
-    auditLogPath:join(sqlDir,'audit.jsonl'),env:{DEMO_MODE:'1',STORAGE_BACKEND:'sqlite',AUTH_USERS_JSON:JSON.stringify(Object.values(people).map(p=>p.registration))}});
+  const make=()=>own(createDemoServer({db:jsonPath,sqlitePath:dbPath,seed:false,storageBackend:'sqlite',now:()=>clock,
+    auditLogPath:join(sqlDir,'audit.jsonl'),env:{DEMO_MODE:'1',STORAGE_BACKEND:'sqlite',AUTH_USERS_JSON:JSON.stringify(Object.values(people).map(p=>p.registration))}}));
   const start=async()=>{
-    server=make();await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+    server=make();await listenLoopback(server);
     origin='http://127.0.0.1:'+server.address().port;
     const health=ok(await call('/api/health'));
     assert.equal(health.storage.backend,'sqlite');assert.equal(health.mode,'simulation');assert.equal(health.businessDate,clock.toISOString().slice(0,10));
@@ -52,15 +163,15 @@ async function fixture(t){
     return server;
   };
   async function call(path,b,h={}){
-    const r=await fetch(origin+path,b===undefined?{headers:h}:{method:'POST',headers:{...h,'content-type':'application/json'},body:JSON.stringify(b)});
+    const signal=AbortSignal.timeout(HTTP_TIMEOUT_MS);
+    const r=await fetch(origin+path,b===undefined?{headers:h,signal}:{method:'POST',headers:{...h,'content-type':'application/json'},body:JSON.stringify(b),signal});
     return {status:r.status,data:await r.json()};
   }
   const login=async name=>{const p=people[name],r=ok(await call('/api/auth/login',{username:p.registration.username,password:p.password}));
     assert.equal(r.userId,p.registration.id);return {authorization:'Bearer '+r.token};};
-  const stop=async()=>{if(server?.listening)await new Promise(resolve=>server.close(resolve));};
-  t.after(async()=>{await stop();rmSync(dir,{recursive:true,force:true});});
+  const stop=async()=>{if(server)await close(server);};
   await start();
-  return {dir,dbPath,jsonPath,backupDir,get server(){return server;},get db(){return server.sqliteService.db;},start,stop,make,login,call,at:iso=>{clock=new Date(iso);},now:()=>clock};
+  return {dir,dbPath,jsonPath,backupDir,get server(){return server;},get db(){return server.sqliteService.db;},start,stop,make,own,close,login,call,at:iso=>{clock=new Date(iso);},now:()=>clock};
 }
 const childOpts={encoding:'utf8',timeout:30000,env:{TZ:'UTC',...(process.env.SystemRoot ? {SystemRoot:process.env.SystemRoot} : {})}};
 const argsFor=(script,args)=>[join(root,'scripts',script),...args,'--json'];
@@ -93,6 +204,8 @@ test('XW-506B-02 实际在线WAL VACUUM INTO、错目标拒绝、同环境授权
   const walOrder=await order(ctx,c,'wal-acknowledged');
   const ackAt=Date.now(),walBytes=statSync(walPath).size;
   assert.ok(walBytes>beforeWal);
+  const snapshotAudit=originalAudit(ctx.db);
+  assert.equal(snapshotAudit.length,5); // two orders, one paid, one settlement, one reversal
   const snapshotRows=rows(ctx.db),snapshotMeta=meta(ctx.db),snapshotProjection=exportSqliteStateProjection(ctx.db,{now:ctx.now()});
   const startWall=Date.now(),started=performance.now();
   const backup=cli('db-backup.mjs',['--db',ctx.dbPath,'--dir',ctx.backupDir,'--keep','2']);
@@ -102,14 +215,14 @@ test('XW-506B-02 实际在线WAL VACUUM INTO、错目标拒绝、同环境授权
   assert.ok(ctx.server.listening,'the actual business server remains listening during hot backup');
   assert.equal(backup.schemaVersion,10);assert.equal(backup.integrityCheck,'ok');assert.equal(backup.foreignKeyViolations,0);
   assert.equal(hashFile(backup.backupPath),backup.sha256);assert.ok(basename(backup.backupPath).endsWith('-sha256-'+backup.sha256+'.sqlite'));
-  assert.equal(existsSync(backup.backupPath+'-wal'),false);
+  assert.equal(existsSync(backup.backupPath+'-wal'),false);assert.equal(existsSync(backup.backupPath+'-shm'),false);
   const verified=verifySqliteBackup(backup.backupPath);assert.equal(verified.ok,true);assert.equal(verified.storageId,ctx.server.storageId);
   assert.equal(verified.boundSqlitePath,ctx.dbPath);assert.equal(verified.boundJsonPath,ctx.jsonPath);
   assert.equal(verified.businessWriteCount,snapshotMeta.businessWriteCount);
   assert.equal(verified.latestSchemaVersion,10);assert.equal(verified.appliedMigrationCount,10);assert.equal(verified.isHistoricalSchemaVersion,false);
   assert.match(verified.schemaFingerprint,/^[0-9a-f]{64}$/);assert.equal(verified.lastBusinessWriteAt,snapshotMeta.lastBusinessWriteAt);
   assert.equal(verified.lastBusinessWriteId,snapshotMeta.lastBusinessWriteId);assert.equal(verified.lastBusinessWriteAction,'order.create');
-  const expectedManifestPaths=[ctx.dbPath,ctx.jsonPath].map(p=>join(dirname(p),'storage-state.json')).sort();
+  const expectedManifestPaths=manifestPaths(ctx);
   function checkDomain(db){
     assert.deepEqual(db.all('SELECT version,filename,checksum FROM schema_migrations ORDER BY version').map(row=>{assert.equal(row.checksum,hashFile(join(root,'server/db/migrations',row.filename)));return row.version;}),[1,2,3,4,5,6,7,8,9,10]);
     const orders=db.all('SELECT id,store_id,total_fen,paid_fen,refunded_fen FROM orders ORDER BY created_at');
@@ -124,7 +237,7 @@ test('XW-506B-02 实际在线WAL VACUUM INTO、错目标拒绝、同环境授权
     assert.deepEqual(balance.map(({id,store_id,ingredient_id,on_hand_qty,reserved_qty,available_qty})=>[id,store_id,ingredient_id,on_hand_qty,reserved_qty,available_qty]),opening.map(v=>{const qty=v.store_id===LX?({'rice-pho':200,greens:30}[v.ingredient_id]||0):0;return [v.id,v.store_id,v.ingredient_id,v.on_hand_qty-qty,v.reserved_qty+qty,v.available_qty-2*qty];}));
   }
   ro(backup.backupPath,db=>{
-    checkDomain(db);assert.deepEqual(rows(db),snapshotRows);assert.equal(meta(db).lastBusinessWriteId,snapshotMeta.lastBusinessWriteId);
+    checkDomain(db);assert.deepEqual(originalAudit(db),snapshotAudit);assert.deepEqual(rows(db),snapshotRows);assert.equal(meta(db).lastBusinessWriteId,snapshotMeta.lastBusinessWriteId);
     assert.ok(db.get('SELECT id FROM orders WHERE id=?',[walOrder.id]));
     assert.equal(db.get("SELECT delta_fen FROM settlement_reversals WHERE id=?",[r.id]).delta_fen,r.deltaFen);
     assert.equal(db.get('PRAGMA integrity_check').integrity_check,'ok');assert.deepEqual(db.all('PRAGMA foreign_key_check'),[]);
@@ -149,32 +262,93 @@ test('XW-506B-02 实际在线WAL VACUUM INTO、错目标拒绝、同环境授权
   // running, the bound JSON directory lock properly stops restoration first.
   // Separate valid environment with its own identity; cannot overwrite it with our backup.
   const otherPath=join(wrongDir,'other.sqlite');
-  const other=createDemoServer({db:null,auditLogPath:join(wrongDir,'audit.jsonl'),sqlitePath:otherPath,storageBackend:'sqlite',seed:false,env:{DEMO_MODE:'1'}});
-  await new Promise(resolve=>other.listen(0,'127.0.0.1',resolve));
-  assert.notEqual(other.storageId,ctx.server.storageId);
-  await new Promise(resolve=>other.close(resolve));
-  const otherHash=hashFile(otherPath);
+  const makeOther=()=>ctx.own(createDemoServer({db:null,auditLogPath:join(wrongDir,'audit.jsonl'),sqlitePath:otherPath,storageBackend:'sqlite',seed:false,env:{DEMO_MODE:'1'}}));
+  const other=makeOther();
+  let otherFacts,otherIdentity,otherMigrations;
+  try{
+    await listenLoopback(other);
+    assert.notEqual(other.storageId,ctx.server.storageId);
+    otherFacts=rows(other.sqliteService.db);otherIdentity=meta(other.sqliteService.db);
+    otherMigrations=other.sqliteService.db.all('SELECT * FROM schema_migrations ORDER BY version');
+  }finally{await ctx.close(other);}
+  const otherHash=hashFile(otherPath),otherManifestPath=join(wrongDir,'storage-state.json');
+  const otherManifest=readManifest(otherManifestPath),otherManifestHash=hashFile(otherManifestPath);
+  assert.equal(otherManifest.storageId,other.storageId);assert.equal(otherManifest.sqlitePath,otherPath);
+  const wrongDirBefore=directoryFingerprint(wrongDir);
+  assert.ok(wrongDirBefore.some(e=>e.name==='storage-state.json'));assertNoFixtureLocks(wrongDirBefore);
+  const sidecarNames=[basename(otherPath)+'-wal',basename(otherPath)+'-shm'];
+  assert.ok(wrongDirBefore.every(e=>!sidecarNames.includes(e.name)),'clean original closed environment');
   await delay(30);
   const later=await order(ctx,c,'later-confirmed-outside-recovery-point'),tailAckAt=Date.now();
-  const tailRows=rows(ctx.db),tailMeta=meta(ctx.db);
+  const tailRows=rows(ctx.db),tailMeta=meta(ctx.db),tailAudit=originalAudit(ctx.db);
   assert.ok(tailRows.orders.some(x=>x.id===later.id));assert.equal(tailMeta.businessWriteCount,snapshotMeta.businessWriteCount+1);
   const incidentWall=Date.now(),outageStart=performance.now();
   await ctx.stop();
   const stableHashes=[ctx.dbPath,backup.backupPath,...expectedManifestPaths].map(p=>[p,hashFile(p)]),beforeInvalid=readdirSync(ctx.backupDir).sort();
+  const allBefore=directoryFingerprint(ctx.dir);assertNoFixtureLocks(allBefore);
+  for(const path of [ctx.dbPath,otherPath])for(const suffix of ['-wal','-shm'])assert.equal(existsSync(path+suffix),false);
+  function assertRejectedEnvironmentEvidence(){
+    const allAfter=directoryFingerprint(ctx.dir);assertNoFixtureLocks(allAfter);
+    const allowed=sidecarNames.map(name=>basename(wrongDir)+'/'+name);
+    assert.deepEqual(allAfter.filter(e=>!allowed.includes(e.name)),allBefore);
+    const nativeSidecars=allAfter.filter(e=>allowed.includes(e.name));
+    for(const entry of nativeSidecars){
+      assert.equal(entry.type,'file');assert.equal(entry.links,1);
+      if(entry.name.endsWith('-wal'))assert.equal(entry.size,0);
+      else assertNativeEmptyShm(join(ctx.dir,entry.name));
+    }
+    return nativeSidecars;
+  }
   assert.throws(()=>runSqliteRestore({from:future,target:ctx.dbPath,backupDir:ctx.backupDir,syncManifest:true}),/未知迁移版本 11/);
+  assert.deepEqual(assertRejectedEnvironmentEvidence(),[]);
   assert.throws(()=>runSqliteRestore({from:backup.backupPath,target:wrongPath,backupDir:ctx.backupDir,syncManifest:true}),/存储身份|绑定的目标数据库路径|错位恢复/);
-  assert.equal(existsSync(wrongPath),false);
+  assert.equal(existsSync(wrongPath),false);assert.deepEqual(assertRejectedEnvironmentEvidence(),[]);
   assert.throws(()=>runSqliteRestore({from:backup.backupPath,target:otherPath,backupDir:ctx.backupDir,syncManifest:true}),/存储身份|错位恢复/);
-  assert.equal(hashFile(otherPath),otherHash);for(const [p,digest] of stableHashes)assert.equal(hashFile(p),digest);
+  const firstSidecars=assertRejectedEnvironmentEvidence();
+  assert.throws(()=>runSqliteRestore({from:backup.backupPath,target:otherPath,backupDir:ctx.backupDir,syncManifest:true}),/存储身份|错位恢复/);
+  const repeatedSidecars=assertRejectedEnvironmentEvidence();
+  assert.deepEqual(repeatedSidecars.map(e=>e.name),firstSidecars.map(e=>e.name),'repeat rejection does not accumulate files');
+  assert.equal(hashFile(otherPath),otherHash);assert.equal(hashFile(otherManifestPath),otherManifestHash);
+  assert.deepEqual(readManifest(otherManifestPath),otherManifest);
+  const observed=directoryFingerprint(wrongDir),sidecars=observed.filter(e=>sidecarNames.includes(e.name));
+  assert.deepEqual(observed.filter(e=>!sidecarNames.includes(e.name)),wrongDirBefore);
+  // The raw physical fingerprint and SQLite-native empty sidecar state are
+  // checked twice BEFORE we start any service that could clean them up.
+  // Independently establish that the wrong environment still starts, with the
+  // same identity and domain rows. A genuine startup/close also clears sidecars.
+  const reopenedOther=makeOther();
+  try{
+    await listenLoopback(reopenedOther);
+    assert.equal(reopenedOther.storageId,other.storageId);
+    assert.ok(existsSync(join(wrongDir,'server.lock')),'other environment actually acquired its own lock');
+    const response=await fetch('http://127.0.0.1:'+reopenedOther.address().port+'/api/health',{signal:AbortSignal.timeout(HTTP_TIMEOUT_MS)});
+    assert.equal(response.status,200);const health=await response.json();
+    assert.equal(health.mode,'simulation');assert.equal(health.storage.backend,'sqlite');assert.equal(health.healthy,true);
+    const actualDb=reopenedOther.sqliteService.db;
+    assert.deepEqual(rows(actualDb),otherFacts);assert.deepEqual(actualDb.all('SELECT * FROM schema_migrations ORDER BY version'),otherMigrations);
+    assert.equal(actualDb.get('PRAGMA integrity_check').integrity_check,'ok');assert.deepEqual(actualDb.all('PRAGMA foreign_key_check'),[]);
+    assert.equal(actualDb.getInfo().sqliteVersion,backup.sqliteVersion);
+    const identity=meta(reopenedOther.sqliteService.db);
+    for(const k of ['storageId','businessWriteCount','lastBusinessWriteId','lastBusinessWriteAt','recoveryEpoch','recoveryEpochSeq'])assert.equal(identity[k],otherIdentity[k]);
+  }finally{await ctx.close(reopenedOther);}
+  assert.equal(existsSync(join(wrongDir,'server.lock')),false);
+  assert.ok(sidecarNames.every(name=>!existsSync(join(wrongDir,name))),'normal close clears read-only WAL housekeeping');
+  t.diagnostic('wrong-binding rejection twice: all original files unchanged, no application lock; SQLite '+backup.sqliteVersion+
+    ' native empty sidecars (both rounds, before restart): '+JSON.stringify([firstSidecars,repeatedSidecars].map(round=>round.map(({name,size,sha256})=>({name,size,sha256}))))+
+    '; independent wrong environment restarted with unchanged identity, schema and business rows, actual integrity/FK ok, and closed cleanly');
+  for(const [p,digest] of stableHashes)assert.equal(hashFile(p),digest);
   assert.deepEqual(readdirSync(ctx.backupDir).sort(),beforeInvalid);
   const rtoStart=performance.now(),startRestoreWall=Date.now();
   // This explicitly authorized fixture rollback is within the same environment and paths.
   const result=cli('db-restore.mjs',['--from',backup.backupPath,'--db',ctx.dbPath,'--json-path',ctx.jsonPath,'--backup-dir',ctx.backupDir,'--sync-manifest']);
   assert.equal(result.ok,true);assert.equal(result.manifestSynced,true);assert.equal(result.schemaVersion,10);
   assert.ok(result.preRestoreBackupPath&&existsSync(result.preRestoreBackupPath));
-  ro(result.preRestoreBackupPath,db=>{assert.deepEqual(rows(db),tailRows);assert.equal(meta(db).lastBusinessWriteId,tailMeta.lastBusinessWriteId);});
+  ro(result.preRestoreBackupPath,db=>{assert.deepEqual(originalAudit(db),tailAudit);assert.deepEqual(rows(db),tailRows);assert.equal(meta(db).lastBusinessWriteId,tailMeta.lastBusinessWriteId);});
   assert.ok(Date.parse(result.restoredAt)>=startRestoreWall && Date.parse(result.restoredAt)<=Date.now());
   assert.equal(verifySqliteBackup(result.preRestoreBackupPath).lastBusinessWriteId,tailMeta.lastBusinessWriteId);
+  const restoredIdentity=assertRestoredIdentity(ctx,result,verified,backup);
+  assert.notEqual(restoredIdentity.recoveryEpoch,tailMeta.recoveryEpoch);
+  assert.equal(restoredIdentity.lastRecovery.previousFingerprint.lastBusinessWriteId,tailMeta.lastBusinessWriteId);
   assert.equal(result.sha256,backup.sha256);assert.equal(result.schemaFingerprint,verified.schemaFingerprint);
   assert.deepEqual(result.syncedManifestPaths.slice().sort(),expectedManifestPaths);
   for(const path of expectedManifestPaths){
@@ -186,7 +360,7 @@ test('XW-506B-02 实际在线WAL VACUUM INTO、错目标拒绝、同环境授权
     assert.equal(m.lastRecovery.at,result.restoredAt);assert.equal(m.lastRecovery.previousFingerprint.lastBusinessWriteId,tailMeta.lastBusinessWriteId);
   }
   ro(ctx.dbPath,db=>{
-    checkDomain(db);
+    checkDomain(db);assert.deepEqual(originalAudit(db),snapshotAudit);
     assert.deepEqual(rows(db),snapshotRows);assert.equal(meta(db).businessWriteCount,snapshotMeta.businessWriteCount);
     assert.equal(meta(db).lastBusinessWriteId,snapshotMeta.lastBusinessWriteId);
     assert.notEqual(meta(db).recoveryEpoch,tailMeta.recoveryEpoch);
@@ -201,7 +375,7 @@ test('XW-506B-02 实际在线WAL VACUUM INTO、错目标拒绝、同环境授权
   assert.ok(own.some(o=>o.id===walOrder.id));assert.ok(!own.some(o=>o.id===later.id));
   const restoredView=ok(await ctx.call('/api/hq?date='+D2.slice(0,10),undefined,f));
   assert.equal(restoredView.reversals[0].id,r.id);assert.equal(restoredView.batches[0].id,b.id);
-  assert.deepEqual(rows(ctx.db),snapshotRows);checkDomain(ctx.db);assert.equal(hashFile(backup.backupPath),backup.sha256);
+  assert.deepEqual(rows(ctx.db),snapshotRows);assert.deepEqual(originalAudit(ctx.db),snapshotAudit);checkDomain(ctx.db);assert.equal(hashFile(backup.backupPath),backup.sha256);
   const rtoMs=Math.round(performance.now()-rtoStart);
   assert.ok(incidentWall>=tailAckAt && tailAckAt>=ackAt);
   const endToEndMs=Math.round(performance.now()-outageStart);
@@ -213,11 +387,13 @@ test('XW-506B-02 实际在线WAL VACUUM INTO、错目标拒绝、同环境授权
 
 test('XW-506B-02 清单失败明确未知已安装、启动拒绝及同绑定授权恢复收口；实际保留策略和失败不轮转',async t=>{
   const ctx=await fixture(t);const c=await ctx.login('customer');
-  await order(ctx,c,'before-failure-snapshot');
+  const original=await order(ctx,c,'before-failure-snapshot');
   const snapshot=runSqliteBackup({source:ctx.dbPath,backupDir:ctx.backupDir,prefix:'point-in-time',rotate:false,now:ctx.now()});
-  const frozen=ro(snapshot.backupPath,rows);
+  const frozen=ro(snapshot.backupPath,rows),frozenAudit=ro(snapshot.backupPath,originalAudit),snapshotVerified=verifySqliteBackup(snapshot.backupPath);
+  assert.equal(frozenAudit.length,1);
   const later=await order(ctx,c,'after-snapshot');
-  const before=rows(ctx.db);await ctx.stop();
+  const before=rows(ctx.db),beforeAudit=originalAudit(ctx.db);await ctx.stop();
+  const oldManifests=Object.fromEntries(manifestPaths(ctx).map(p=>[p,readManifest(p)]));
   let fault;
   try{runSqliteRestore({from:snapshot.backupPath,target:ctx.dbPath,jsonPath:ctx.jsonPath,backupDir:ctx.backupDir,syncManifest:true,now:ctx.now(),
       _beforeManifestWrite:({index})=>{if(index===1)throw new Error('XW506B02_LOCAL_SECOND_MANIFEST_FAILURE');}});}
@@ -225,17 +401,36 @@ test('XW-506B-02 清单失败明确未知已安装、启动拒绝及同绑定授
   assert.ok(fault);assert.equal(fault.code,'ERR_RECOVERY_MANIFEST_SYNC_FAILED');
   assert.equal(fault.details.syncedManifestPaths.length,1);assert.equal(fault.details.remainingManifestPaths.length,1);
   assert.ok(existsSync(fault.details.preRestoreBackupPath));
-  ro(fault.details.preRestoreBackupPath,db=>{assert.deepEqual(rows(db),before);assert.ok(db.get('SELECT id FROM orders WHERE id=?',[later.id]));});
-  ro(ctx.dbPath,db=>{assert.deepEqual(rows(db),frozen);assert.equal(db.get('SELECT id FROM orders WHERE id=?',[later.id]),null);});
+  ro(fault.details.preRestoreBackupPath,db=>{assert.deepEqual(originalAudit(db),beforeAudit);assert.deepEqual(rows(db),before);assert.ok(db.get('SELECT id FROM orders WHERE id=?',[later.id]));});
+  ro(ctx.dbPath,db=>{assert.deepEqual(originalAudit(db),frozenAudit);assert.deepEqual(rows(db),frozen);assert.equal(db.get('SELECT id FROM orders WHERE id=?',[later.id]),null);});
   const reservedHashes=[snapshot.backupPath,fault.details.preRestoreBackupPath,...fault.details.syncedManifestPaths,...fault.details.remainingManifestPaths].map(p=>[p,hashFile(p)]);
   const beforeDenied=ro(ctx.dbPath,meta);
-  assert.throws(()=>ctx.make(),err=>err.code==='ERR_SQLITE_STATE_REGRESSION');
+  assert.equal(beforeDenied.recoveryEpoch,fault.details.recoveryEpoch);assert.equal(beforeDenied.recoveryEpochSeq,fault.details.recoveryEpochSeq);
+  assert.equal(beforeDenied.lastRecovery.backupSha256,snapshotVerified.sha256);
+  assert.equal(beforeDenied.lastBusinessWriteId,snapshotVerified.lastBusinessWriteId);
+  assert.deepEqual([...fault.details.syncedManifestPaths,...fault.details.remainingManifestPaths].sort(),manifestPaths(ctx));
+  const synced=readManifest(fault.details.syncedManifestPaths[0]),remaining=readManifest(fault.details.remainingManifestPaths[0]);
+  assert.equal(synced.recoveryEpoch,beforeDenied.recoveryEpoch);assert.equal(synced.recoveryEpochSeq,beforeDenied.recoveryEpochSeq);
+  assert.deepEqual(synced.lastRecovery,beforeDenied.lastRecovery);
+  assert.deepEqual(remaining,oldManifests[fault.details.remainingManifestPaths[0]]);
+  assert.notEqual(remaining.recoveryEpoch,beforeDenied.recoveryEpoch);
+  let unexpected;
+  try{assert.throws(()=>{unexpected=ctx.make();},err=>err.code==='ERR_SQLITE_STATE_REGRESSION');}
+  finally{if(unexpected)await ctx.close(unexpected);}
   assert.deepEqual(ro(ctx.dbPath,rows),frozen);assert.deepEqual(ro(ctx.dbPath,meta),beforeDenied);
   for(const [p,digest] of reservedHashes)assert.equal(hashFile(p),digest);
   const recovered=runSqliteRestore({from:snapshot.backupPath,target:ctx.dbPath,jsonPath:ctx.jsonPath,backupDir:ctx.backupDir,syncManifest:true,now:ctx.now()});
   assert.equal(recovered.ok,true);assert.equal(recovered.manifestSynced,true);
+  const installed=assertRestoredIdentity(ctx,recovered,snapshotVerified,snapshot);
+  assert.notEqual(installed.recoveryEpoch,beforeDenied.recoveryEpoch);assert.ok(installed.recoveryEpochSeq>beforeDenied.recoveryEpochSeq);
+  assert.deepEqual(ro(ctx.dbPath,rows),frozen);assert.deepEqual(ro(ctx.dbPath,originalAudit),frozenAudit);
   await ctx.start();assert.deepEqual(rows(ctx.db),frozen);
-  const fresh=await ctx.login('customer');assert.equal(ok(await ctx.call('/api/orders?channel=mini',undefined,fresh)).orders.length,1);
+  assert.equal((await ctx.call('/api/auth/me',undefined,c)).status,401);
+  assert.equal((await ctx.call('/api/orders?channel=mini',undefined,c)).status,401);
+  const fresh=await ctx.login('customer');
+  const orders=ok(await ctx.call('/api/orders?channel=mini',undefined,fresh)).orders;
+  assert.deepEqual(orders.map(o=>o.id),[original.id]);
+  assert.deepEqual(rows(ctx.db),frozen);assert.deepEqual(originalAudit(ctx.db),frozenAudit);
   assert.equal(inspectRollbackGate(ctx.dbPath).locked,true);
   assert.equal(DEFAULT_SQLITE_BACKUP_KEEP,30);
   // Actual repeated short-cycle local backups: two of this prefix retained; independent
