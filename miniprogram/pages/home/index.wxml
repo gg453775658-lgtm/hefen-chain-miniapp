@@ -224,9 +224,9 @@
       <view class="row-between cart-controls">
         <text class="muted">小计（{{item.qty}} 碗）</text>
         <view class="qty-box">
-          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="-1" bindtap="quantity" aria-label="减少一份">−</button>
+          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="-1" disabled="{{busy || pendingNotice}}" bindtap="quantity" aria-label="减少一份">−</button>
           <text class="qty-val">{{item.qty}}</text>
-          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="1" disabled="{{item.unavailable}}" bindtap="quantity" aria-label="增加一份">＋</button>
+          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="1" disabled="{{busy || pendingNotice || item.unavailable}}" bindtap="quantity" aria-label="增加一份">＋</button>
         </view>
       </view>
     </view>
@@ -260,12 +260,12 @@
           <button
             class="dining-btn {{diningType === 'pickup' ? 'selected' : ''}}"
             data-type="pickup"
-            bindtap="chooseDiningType"
+            disabled="{{busy || pendingNotice}}" bindtap="chooseDiningType"
           >自提（取餐号）</button>
           <button
             class="dining-btn {{diningType === 'dine_in' ? 'selected' : ''}}"
             data-type="dine_in"
-            bindtap="chooseDiningType"
+            disabled="{{busy || pendingNotice}}" bindtap="chooseDiningType"
           >堂食（填桌号）</button>
         </view>
       </view>
@@ -277,7 +277,7 @@
           value="{{tableNo}}"
           maxlength="20"
           placeholder="请输入桌号，如 A08 / 8号桌"
-          bindinput="onTableNoInput"
+          disabled="{{busy || pendingNotice}}" bindinput="onTableNoInput"
         />
       </view>
 
@@ -288,7 +288,7 @@
           value="{{note}}"
           maxlength="120"
           placeholder="如：少辣、不要葱、汤粉分装"
-          bindinput="onNoteInput"
+          disabled="{{busy || pendingNotice}}" bindinput="onNoteInput"
         />
       </view>
 
@@ -399,7 +399,7 @@
           wx:key="id"
           data-i="{{index}}"
           bindtap="size"
-          disabled="{{item.available === false}}"
+          disabled="{{busy || pendingNotice || item.available === false}}"
           class="option-btn {{config.size === index ? 'selected' : ''}}"
         >
           <text>{{item.name}}</text>
@@ -418,7 +418,7 @@
           wx:key="id"
           data-id="{{item.id}}"
           bindtap="toggleExtra"
-          disabled="{{item.available === false}}"
+          disabled="{{busy || pendingNotice || item.available === false}}"
           class="topping-btn {{item.checked ? 'selected' : ''}}"
         >
           <view class="topping-check {{item.checked ? 'checked' : ''}}">{{item.checked ? '✓' : ''}}</view>
@@ -433,6 +433,6 @@
       <text class="price config-breakdown-total">{{config.unitDisplay}}元</text>
     </view>
 
-    <button class="btn-primary btn-full sheet-cta" bindtap="add">加入购物袋 · {{config.unitDisplay}}元</button>
+    <button class="btn-primary btn-full sheet-cta" disabled="{{busy || pendingNotice}}" bindtap="add">加入购物袋 · {{config.unitDisplay}}元</button>
   </view>
 </view>

@@ -56,9 +56,10 @@ function fixture({ demo = true } = {}) {
     if (toggles.offline) return lose(req);
     if (path === '/api/catalog') {
       return result(req, 200, { store: stores.find(s => s.id === url.searchParams.get('storeId')),
-        stores, products, stockGrams: 150000, isOpen: true });
+        stores, products:toggles.catalogProducts || products, stockGrams: 150000, isOpen: true });
     }
     if (path === '/api/auth/me') {
+      if (toggles.dropMe) return lose(req);
       const owner = who(req, url);
       return owner ? result(req, 200, { authenticated: true, role: 'customer', userId: owner.slice(5) })
         : result(req, 401, { code: 'CUSTOMER_AUTH_REQUIRED' });
@@ -77,11 +78,17 @@ function fixture({ demo = true } = {}) {
       if (mode === 'drop-before') { toggles.dropList = true; return lose(req); }
       let order = orders.find(o => o.owner === owner && o.storeId === data.storeId && o.requestId === data.requestId);
       if (!order) {
+        const priced=data.items.map(i=>{
+          const p=(toggles.catalogProducts||products).find(p=>p.id===i.productId);
+          const unitFen=p.priceFen+p.sizes.find(s=>s.id===i.sizeId).priceFen+
+            i.toppingIds.reduce((n,id)=>n+p.toppings.find(v=>v.id===id).priceFen,0);
+          return {...i,unitFen,totalFen:unitFen*i.qty};
+        });
         order = { owner, id: 'order-id-' + ++serial, number: '示例-' + serial, storeId: data.storeId,
           channel:'mini', clientId:data.clientId, createdAt:'2026-12-30T04:00:00Z',
           ...(owner.startsWith('user:')?{customerUserId:owner.slice(5)}:{demoAnonymous:true}),
-          requestId: data.requestId, items: data.items.map(i=>({...i,unitFen:1800,totalFen:1800*i.qty})), status: 'pending_payment',
-          diningType: data.diningType, tableNo: data.tableNo, note: data.note, totalFen: 1800,
+          requestId: data.requestId, items: priced, status: 'pending_payment',
+          diningType: data.diningType, tableNo: data.tableNo, note: data.note, totalFen: priced.reduce((n,i)=>n+i.totalFen,0),
           pickupNo: 'A00' + serial };
         orders.push(order);
       }
@@ -517,4 +524,97 @@ test('F05 页面隐藏后原请求迟到，旧 finally 不再绘制隐藏页或�
  assert.equal(writes,0);assert.equal(a.pending().length,1);assert.equal(svc.pays.length,0);
  await a.page.onShow();await until(()=>a.pending()[0]?.orderId===svc.orders[0].id);
  assert.equal(svc.pays.length,0);assert.equal(svc.posts.length,1);
+});
+test('F05 两设备同账号：B付款A原单时，不清B当前规格完全相同但未提交的购物袋',async ()=>{
+ const s=fixture({demo:false});s.auth.set('first-session','account-example');s.auth.set('second-session','account-example');
+ const a=native(s,new Map([[SESSION,{token:'first-session'}]]));await load(a);s.toggles.create='drop-after';await buy(a);
+ s.toggles.dropList=false;const b=native(s,new Map([[SESSION,{token:'second-session'}]]));await load(b);
+ add(b);const before=copy(b.page.data.cart);const id=s.orders[0].id;await b.page.payPendingOrder(payEvent(id));
+ assert.equal(s.orders[0].status,'paid');assert.equal(s.posts.length,1);assert.equal(s.pays.length,1);
+ assert.deepEqual(b.page.data.cart,before);assert.equal(b.pending().length,0);
+});
+test('F05 暂时无法验证身份：隐藏未提交草稿，重证原顾客/门店才复原；真正撤销/换人不复原',async ()=>{
+ const s=fixture({demo:false});s.auth.set('session-a','example-a');s.auth.set('session-b','example-b');
+ const storage=new Map([[SESSION,{token:'session-a'}]]), n=native(s,storage);await load(n);add(n);
+ n.page.onNoteInput({detail:{value:'[示例] 原本人的备注'}});n.page.chooseDiningType({currentTarget:{dataset:{type:'dine_in'}}});
+ n.page.onTableNoInput({detail:{value:'[示例]八号桌'}});const before=copy(n.page.data.cart);
+ s.toggles.dropMe=true;await n.page.loadCatalog();assert.equal(n.page.data.cart.length,0);assert.equal(n.page.data.note,'');
+ assert.ok(n.page.data.authNotice);n.page.order();assert.equal(s.posts.length,0);
+ s.toggles.dropMe=false;n.page.setShop(1);await until(()=>!n.page.data.loading);assert.equal(n.page.data.cart.length,0);
+ n.page.setShop(0);await until(()=>!n.page.data.loading);assert.deepEqual(n.page.data.cart,before);
+ assert.equal(n.page.data.note,'[示例] 原本人的备注');assert.equal(n.page.data.tableNo,'[示例]八号桌');
+ s.toggles.dropMe=true;await n.page.loadCatalog();s.toggles.dropMe=false;s.auth.delete('session-a');
+ await n.page.loadCatalog();assert.ok(n.page.data.authNotice);storage.set(SESSION,{token:'session-b'});
+ await n.page.loadCatalog();assert.equal(n.page.data.cart.length,0);assert.equal(n.page.data.note,'');assert.equal(s.posts.length,0);
+});
+test('F05 手动模拟付款失败、查单挂起后退出重进：迟到的失败不弹窗或改写当前页',async ()=>{
+ const svc=fixture(),a=native(svc);await load(a);
+ svc.toggles.create='drop-after';await buy(a);svc.toggles.dropList=false;await a.page.refreshOrders();
+ const original=svc.dispatch, id=svc.orders[0].id;let failed=false,release;
+ svc.dispatch=req=>{
+   const p=new URL(req.url).pathname;
+   if(req.method==='POST' && p.endsWith('/pay')) {failed=true;return queueMicrotask(()=>req.success({statusCode:503,data:{error:'[示例]失败中'}}));}
+   if(failed && !release && p==='/api/orders' && req.method==='GET'){release=()=>original(req);return;}
+   return original(req);
+ };
+ const old=a.page.payPendingOrder(payEvent(id));await until(()=>Boolean(release));a.page.onHide();
+ await a.page.onShow();await a.page.refreshOrders();const before=a.notices.length;const data=copy(a.page.data);
+ release();await old;assert.equal(a.notices.length,before);assert.deepEqual(a.page.data,data);
+ assert.equal(svc.pays.length,0);assert.equal(svc.posts.length,1);assert.equal(a.pending()[0].orderId,id);
+});
+test('F05 小程序冻结原单：数量/就餐/备注/桌号的WXML禁用状态与事件回显一致',async ()=>{
+ const w=readFileSync(new URL('../miniprogram/pages/home/index.wxml',import.meta.url),'utf8');
+ for (const tag of w.match(/<(?:button|input)\b[^>]*>/g)) {
+   if(/bind(?:tap|input)="(?:quantity|chooseDiningType|onTableNoInput|onNoteInput|add|size|toggleExtra)"/.test(tag))
+     assert.match(tag,/disabled="\{\{[^}]*busy[^}]*pendingNotice/);
+ }
+ const s=fixture(),a=native(s);await load(a);add(a);
+ a.page.chooseDiningType({currentTarget:{dataset:{type:'dine_in'}}});
+ a.page.onTableNoInput({detail:{value:'TEST8'}});a.page.onNoteInput({detail:{value:'[示例]原备注'}});
+ s.toggles.create='hold';a.page.order();await until(()=>s.held.length===1);
+ for (const mode of ['busy','pending']) {
+   if(mode==='pending'){a.page.onHide();await a.page.onShow();await a.page.refreshOrders();assert.ok(a.page.data.pendingNotice);}
+   assert.equal(a.page.onTableNoInput({detail:{value:'other'}}),'TEST8');
+   assert.equal(a.page.onNoteInput({detail:{value:'changed'}}),'[示例]原备注');
+   a.page.chooseDiningType({currentTarget:{dataset:{type:'pickup'}}});
+   a.page.quantity({currentTarget:{dataset:{by:1,key:a.page.data.cart[0].key}}});
+   assert.equal(a.page.data.diningType,'dine_in');assert.equal(a.page.data.cart[0].qty,1);
+ }
+ s.held.shift()();await tick();assert.equal(s.pays.length,0);
+});
+
+import { MAX_PRICE_FEN,MAX_ORDER_TOTAL_FEN } from '../server/catalog.mjs';
+for(const mode of ['zero','over-limit']) {
+ test('F05 合法菜单的'+mode+'购物袋不锁死：正常事件可编辑、无原意图/下单请求',async ()=>{
+   const s=fixture(), a=native(s);
+   const p=copy(products[0]);p.priceFen=mode==='zero'?0:MAX_PRICE_FEN;
+   if(mode==='over-limit'){
+      p.sizes[0].priceFen=MAX_PRICE_FEN;
+      p.toppings=Array.from({length:4},(_,i)=>({id:'side-'+i,name:'[示例]配菜'+i,priceFen:MAX_PRICE_FEN}));
+   }
+   s.toggles.catalogProducts=[p];await load(a);
+   a.page.open({currentTarget:{dataset:{id:p.id}}});
+   if(mode==='over-limit') for (let i=0;i<4;i++) a.page.toggleExtra({currentTarget:{dataset:{id:'side-'+i}}});
+   a.page.add();
+   const key=a.page.data.cart[0].key;
+   if(mode==='over-limit') for(let i=1;i<20;i++) a.page.quantity({currentTarget:{dataset:{key,by:1}}});
+   assert.equal(mode==='zero'?a.page.data.totalFen===0:a.page.data.totalFen>MAX_ORDER_TOTAL_FEN,true);
+   a.page.order();await done(a);assert.equal(a.pending().length,0);assert.equal(s.posts.length,0);
+   assert.ok(a.notices.some(n=>n.includes('金额')));assert.equal(a.page.data.busy,false);
+   const oldQty=a.page.data.cart[0].qty;a.page.quantity({currentTarget:{dataset:{key,by:-1}}});
+   assert.equal(a.page.data.cart[0]?.qty??0,oldQty-1);
+ });
+}
+test('F05 已核实的已取消原单准确显示已取消，不误标处理中或再次付款',async ()=>{
+ const s=fixture(),a=native(s);await load(a);s.toggles.create='drop-after';await buy(a);
+ s.orders[0].status='cancelled';s.toggles.dropList=false;await a.page.refreshOrders();
+ assert.equal(a.page.data.orders[0].statusLabel,'已取消');assert.equal(a.page.data.orders[0].canPay,false);
+ assert.equal(a.pending().length,0);assert.equal(s.pays.length,0);
+});
+test('F05 合法零价赠品加有价商品总额为正，仍可按原目录下单，不把赠品当非法价',async ()=>{
+ const s=fixture(),a=native(s);const gift={...copy(products[0]),id:'example-gift',priceFen:0};
+ s.toggles.catalogProducts=[products[0],gift];await load(a);add(a);
+ a.page.open({currentTarget:{dataset:{id:gift.id}}});a.page.add();a.page.order();await done(a);
+ assert.equal(s.orders.length,1);assert.equal(s.orders[0].totalFen,1800);assert.equal(s.orders[0].items[1].totalFen,0);
+ assert.equal(s.pays.length,1);assert.equal(a.pending().length,0);
 });

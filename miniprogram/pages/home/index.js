@@ -2,6 +2,23 @@ const BASE = 'http://127.0.0.1:8787';
 
 const MAX_LINE_QTY = 20;
 const MAX_CART_LINES = 25;
+// Same inclusive per-line/cart limit as server/catalog.mjs; do not estimate a
+// historical order with current menu prices. A free line can accompany a paid line.
+const MAX_ORDER_TOTAL_FEN = 1000000000;
+function checkoutAmount(cart) {
+  let total=0;
+  if (!Array.isArray(cart) || !cart.length) return null;
+  for(const line of cart) {
+    if (!line || !Number.isSafeInteger(line.qty) || line.qty<1 || line.qty>MAX_LINE_QTY
+        || ![line.baseFen,line.sizeFen,line.toppingsFen,line.unitFen].every(x=>Number.isSafeInteger(x)&&x>=0)
+        || line.baseFen+line.sizeFen+line.toppingsFen!==line.unitFen) return null;
+    const subtotal=line.unitFen*line.qty;
+    if (subtotal!==line.subtotalFen || !Number.isSafeInteger(subtotal) || subtotal>MAX_ORDER_TOTAL_FEN) return null;
+    total+=subtotal;
+    if(!Number.isSafeInteger(total) || total>MAX_ORDER_TOTAL_FEN) return null;
+  }
+  return total>0?total:null;
+}
 const STORAGE_ORDERS_KEY = 'hefen-demo-orders-v1';
 const STORAGE_CLIENT_KEY = 'hefen-client-v1';
 // A future authorized login flow may supply this credential. This page does not
@@ -101,7 +118,7 @@ const timeValid = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v) &&
     const payload = canonicalOrder(order);
     if (!payload
       || !validIntentId(order.id) || !nonempty(order.number) || !timeValid(order.createdAt)
-      || !Number.isSafeInteger(order.totalFen) || order.totalFen <= 0
+      || !Number.isSafeInteger(order.totalFen) || order.totalFen <= 0 || order.totalFen > MAX_ORDER_TOTAL_FEN
       || (order.status !== 'pending_payment' && !CONFIRMED_STATUSES.includes(order.status))) return false;
     // Check the server's own snapshot arithmetic, not today's catalog price.
     let sum=0;
@@ -230,6 +247,7 @@ const ORDER_STATUS_TEXT = {
   completed: '已完成',
   refunded: '已模拟退款',
   expired: '已超时',
+  cancelled: '已取消',
 };
 
 function toIntFen(value) {
@@ -471,6 +489,8 @@ Page({
     this.closed = false;
     this.hidden = false;
     this.identity = null;
+    this.parkedDrafts = new Map();
+    this.cartBinding = null;
     this.rawOrders = [];
     try {
       const stored = wx.getStorageSync(STORAGE_ORDERS_KEY);
@@ -516,6 +536,8 @@ Page({
 
   onUnload() {
     this.closed = true;
+    if(this.parkedDrafts) this.parkedDrafts.clear();
+    this.identity=null;this.cartBinding=null;
     this.epoch += 1;
     this.identitySeq += 1;
     this.orderSeq += 1;
@@ -523,19 +545,36 @@ Page({
     this.catalogToken = (this.catalogToken || 0) + 1;
   },
 
-  blockIdentity(message, invalidate = true) {
+  // Only process memory keeps an unsubmitted draft during a temporary /me
+  // transport outage. Never persist a token or reveal a draft before a fresh
+  // proof for its original credential, internal customer and selected store.
+  parkVerifiedDraft() {
+    const owner=this.identity;
+    if (!owner || !owner.token || !this.data.cart.length) return;
+    this.parkedDrafts.set(pendingKey(owner.scope,this.data.currentStore.id), {
+      token:owner.token, cart:this.data.cart, diningType:this.data.diningType,tableNo:this.data.tableNo,
+      note:this.data.note, binding:this.cartBinding
+    });
+  },
+
+  blockIdentity(message, invalidate = true, temporary = false) {
+    if (temporary) this.parkVerifiedDraft();
+    else if (this.parkedDrafts) this.parkedDrafts.clear();
+    this.cartBinding=null;
     this.epoch += 1;
+    this.operationSeq += 1;
     if (invalidate) this.identitySeq += 1;
     this.orderSeq += 1;
     this.identity = null;
     this.rawOrders = [];
     this.editCart([]);
-    this.setData({ authNotice: message, verifyNotice:'', orders: [], pendingNotice: '', canRetryPending: false,
+    this.setData({ busy:false, authNotice: message, verifyNotice:'', orders: [], pendingNotice: '', canRetryPending: false,
       tableNo: '', note: '', config: null, diningType: 'pickup', stockError: '' });
   },
 
   async verifyIdentity() {
     const seq = ++this.identitySeq;
+    let temporary=false;
     try {
       if (this.closed || typeof this.client !== 'string' || !/^[\w-]{8,90}$/.test(this.client)
           || wx.getStorageSync(STORAGE_CLIENT_KEY) !== this.client) {
@@ -545,6 +584,7 @@ Page({
       if (supplied !== '' && supplied != null) readback(AUTH_REQUIRED_KEY, true);
       const token = sessionToken();
       let scope;
+      if (this.parkedDrafts && [...this.parkedDrafts.values()].some(d=>d.token!==token)) this.parkedDrafts.clear();
       if (this.identity && token !== this.identity.token) {
         this.blockIdentity('登录状态已变化，正在重新核实', false);
       }
@@ -555,7 +595,12 @@ Page({
         // Do not display stale authenticated orders while revalidating.
         this.orderSeq += 1;
         this.setData({ orders: [], pendingNotice: '', canRetryPending: false });
-        const me = await request('/api/auth/me', 'GET', undefined, token);
+        let me;
+        try { me=await request('/api/auth/me','GET',undefined,token); }
+        catch (err) {
+          temporary = !err.status || err.status===408 || err.status===429 || err.status>=500;
+          throw err;
+        }
         if (seq !== this.identitySeq || this.closed || sessionToken() !== token) return false;
         if (!me || me.authenticated !== true || me.role !== 'customer'
             || typeof me.userId !== 'string' || !me.userId) {
@@ -574,13 +619,22 @@ Page({
         this.rawOrders = [];
         this.setData({ verifyNotice:'', orders: token ? [] : this.localOrders.filter(o=>o.storeId===this.data.currentStore.id || (!o.storeId && o.shop===this.data.currentStore.name)), pendingNotice: '', canRetryPending: false });
       }
+      if(this.identity && this.identity.scope!==scope) this.blockIdentity('顾客身份已变化',false);
       this.identity = { token, scope };
+      const draftKey=pendingKey(scope,this.data.currentStore.id);
+      const saved=this.parkedDrafts && this.parkedDrafts.get(draftKey);
+      if (saved && saved.token===token) {
+        this.cartBinding=saved.binding;
+        this.editCart(saved.cart,Boolean(saved.binding));
+        this.setData({diningType:saved.diningType,tableNo:saved.tableNo,note:saved.note});
+        this.parkedDrafts.delete(draftKey);
+      }
       this.setData({ authNotice: '' });
       this.presentPending();
       return true;
     } catch (e) {
       if (seq === this.identitySeq && !this.closed) {
-        this.blockIdentity(e.message || '暂无法确认登录状态，请稍后重试');
+        this.blockIdentity(e.message || '暂无法确认登录状态，请稍后重试',true,temporary);
       }
       return false;
     }
@@ -608,6 +662,7 @@ Page({
     try {
       const record = readPending(ctx);
       if (record && record.draft && !this.data.cart.length) {
+        this.cartBinding={scope:ctx.scope,storeId:ctx.storeId,requestId:record.requestId};
         this.editCart(record.draft,true);
         this.setData({diningType:record.body.diningType,tableNo:record.body.tableNo || '',note:record.body.note});
       }
@@ -621,7 +676,9 @@ Page({
   },
 
   clearCartForIntent(ctx, record) {
-    if (!this.activeContext(ctx) || !record.body || record.storeId !== ctx.storeId) return;
+    const binding=this.cartBinding;
+    if (!this.activeContext(ctx) || !record.draft || !binding || binding.scope!==ctx.scope
+        || binding.storeId!==ctx.storeId || binding.requestId!==record.requestId || record.storeId !== ctx.storeId) return;
     const diningType = this.data.diningType === 'dine_in' ? 'dine_in' : 'pickup';
     const items = this.data.cart.map(i => ({ productId: i.id, sizeId: i.sizeId,
       toppingIds: i.toppingIds, qty: i.qty }));
@@ -629,6 +686,7 @@ Page({
         && (diningType !== 'dine_in' || (this.data.tableNo || '').trim() === record.body.tableNo)
         && (this.data.note || '').trim() === record.body.note
         && JSON.stringify(items) === JSON.stringify(record.body.items)) {
+      this.cartBinding=null;
       this.editCart([]);
       this.setData({ tab: 'orders', tableNo: '', note: '', stockError: '' });
     }
@@ -792,6 +850,7 @@ Page({
     const nextStore = list[shop] || DEFAULT_STORES[0];
     if (this.data.busy || this.closed) return;
     this.products = null;
+    this.cartBinding=null;
     this.epoch += 1;
     this.identitySeq += 1;
     this.orderSeq += 1;
@@ -925,6 +984,7 @@ Page({
   },
 
   size(e) {
+    if (this.data.busy || this.data.pendingNotice) return;
     const c = this.data.config;
     const i = Number(e.currentTarget.dataset.i);
     if (c && this.data.sizes[i] && this.data.sizes[i].available !== false) {
@@ -933,6 +993,7 @@ Page({
   },
 
   toggleExtra(e) {
+    if (this.data.busy || this.data.pendingNotice) return;
     const c = this.data.config;
     const id = e.currentTarget.dataset.id;
     if (!c || !id) return;
@@ -1074,12 +1135,18 @@ Page({
   },
 
   onTableNoInput(e) {
-    if (this.data.busy || this.data.pendingNotice) return;
+    if (this.data.busy || this.data.pendingNotice) {
+      this.setData({tableNo:this.data.tableNo});
+      return this.data.tableNo;
+    }
     this.setData({ tableNo: String(e.detail.value || '').slice(0, 20) });
   },
 
   onNoteInput(e) {
-    if (this.data.busy || this.data.pendingNotice) return;
+    if (this.data.busy || this.data.pendingNotice) {
+      this.setData({note:this.data.note});
+      return this.data.note;
+    }
     this.setData({ note: String(e.detail.value || '').slice(0, 120) });
   },
 
@@ -1165,6 +1232,11 @@ Page({
           return;
         }
 
+        const confirmedTotal=checkoutAmount(this.data.cart);
+        if (confirmedTotal===null || confirmedTotal!==this.data.totalFen) {
+          wx.showToast({title:'订单金额为零或超限，请调整购物袋',icon:'none'});
+          return;
+        }
         if (this.data.online) {
           return this.createAndMaybePay(contextAtPrompt, {
             storeId: currentStore.id, channel:'mini',
@@ -1223,31 +1295,38 @@ Page({
   async createAndMaybePay(promptCtx, body) {
     if (this.data.busy || !this.activeContext(promptCtx)) return;
     const operation = ++this.operationSeq;
+    const ownsOperation = current => operation === this.operationSeq && this.activeContext(current);
     this.setData({ busy: true });
     let ctx;
     let record;
     try {
-      if (!await this.verifyIdentity() || !this.activeContext(promptCtx)) return;
+      if (!await this.verifyIdentity() || !ownsOperation(promptCtx)) return;
       ctx = this.captureContext();
       // Check the currently authorized online order list before writing another
       // intent. This also prevents anonymous fallback on CUSTOMER_AUTH_REQUIRED.
-      if (!await this.refreshOrders(ctx) || !this.activeContext(ctx)) {
+      if (!await this.refreshOrders(ctx) || !ownsOperation(ctx)) {
         throw new Error('暂无法核对原订单，请稍后重试');
       }
       if (readPending(ctx)) throw new Error('请先核对本门店未决订单');
+      const currentTotal=checkoutAmount(this.data.cart);
+      if (currentTotal===null || currentTotal!==this.data.totalFen) {
+        wx.showToast({title:'订单金额为零或超限，请调整购物袋',icon:'none'});
+        return;
+      }
       const requestId = 'wx-order-' + Date.now() + '-' + Math.random().toString(36).slice(2);
       record = { v: 1, scope: ctx.scope, storeId: ctx.storeId, requestId,
         body: { ...body, requestId }, orderId: null, draft: this.data.cart, prices: this.data.cart.map(l=>l.unitFen) };
       // Fail closed if the durable intent cannot be saved before POST.
       writePending(ctx, record);
+      this.cartBinding={scope:ctx.scope,storeId:ctx.storeId,requestId:record.requestId};
       this.presentPending(ctx);
       const created = await request('/api/orders', 'POST', record.body, ctx.token);
-      if (!this.activeContext(ctx)) return;
+      if (!ownsOperation(ctx)) return;
       if (!matchesPending(record, created,ctx) || !created.id) throw new Error('订单响应待核实');
       if (!samePending(readPending(ctx),record)) throw new Error('原意图状态已变化，先核对原单');
       writePending(ctx,{...record,orderId:created.id});
       const fresh = await this.refreshOrders(ctx);
-      if (!this.activeContext(ctx) || !fresh) throw new Error('原单未获确认');
+      if (!ownsOperation(ctx) || !fresh) throw new Error('原单未获确认');
       const proven=uniqueOrder(ctx,fresh,created.id,record.requestId);
       if (!proven || !matchesPending(record,proven,ctx)) throw new Error('原单未获确认');
       // The original, uninterrupted confirmation covers this simulated pay.
@@ -1257,33 +1336,33 @@ Page({
         if (!pending || pending.orderId !== created.id) throw new Error('订单未能保存，请核对原单');
         const paid = await request('/api/orders/' + encodeURIComponent(created.id) + '/pay', 'POST',
           { clientId: this.client }, ctx.token);
-        if (!this.activeContext(ctx)) return;
+        if (!ownsOperation(ctx)) return;
         if (!matchesPending(pending, paid,ctx) || !CONFIRMED_STATUSES.includes(paid.status)) {
           throw new Error('模拟付款结果待核实');
         }
         const final = await this.refreshOrders(ctx);
-        if (!this.activeContext(ctx) || !final || !final.some(o=>o.status===paid.status && matchesPending(pending,o,ctx))
+        if (!ownsOperation(ctx) || !final || !final.some(o=>o.status===paid.status && matchesPending(pending,o,ctx))
             || readPending(ctx)) throw new Error('模拟付款结果待核实');
       } else if (!CONFIRMED_STATUSES.includes(proven.status)) {
         throw new Error('订单结果待核实');
       }
-      if (!this.activeContext(ctx)) return;
+      if (!ownsOperation(ctx)) return;
       this.clearCartForIntent(ctx, record);
       this.setData({ tab: 'orders' });
       await this.refreshOrders(ctx);
-      if (this.activeContext(ctx)) {
+      if (ownsOperation(ctx)) {
         await this.loadCatalog();
       }
-      if (this.activeContext(ctx)) {
+      if (ownsOperation(ctx)) {
         wx.showToast({ title: '模拟订单已核实，请查看订单状态', icon: 'none' });
       }
     } catch (e) {
-      if (!this.activeContext(ctx || promptCtx)) return;
+      if (!ownsOperation(ctx || promptCtx)) return;
       const active = ctx || promptCtx;
       this.identityFailure(active, e);
-      if (!this.activeContext(active)) return;
+      if (!ownsOperation(active)) return;
       const orders = await this.refreshOrders(active);
-      if (!this.activeContext(active)) return;
+      if (!ownsOperation(active)) return;
       // Only a specific server-side rejected creation may be released, with an
       // authoritative list confirming absence. Ambiguous errors retain the key.
       if (record && Array.isArray(orders)) {
@@ -1295,13 +1374,14 @@ Page({
             const current = readPending(active);
             if (samePending(current, record) && !current.orderId) {
               readback(pendingKey(active.scope, active.storeId), '');
+              this.cartBinding=null;
             }
           } catch (_) {}
         }
       }
       if (e.code === 'STORE_CLOSED') {
         await this.loadCatalog();
-        if (!this.activeContext(active)) return;
+        if (!ownsOperation(active)) return;
         wx.showModal({ title: '门店已打烊', content: e.message || '当前门店已打烊，暂不接单。',
           showCancel: false, confirmColor: '#C82820' });
       } else if (e.code === 'PRODUCT_SOLD_OUT' || e.code === 'INSUFFICIENT_STOCK'
@@ -1310,7 +1390,7 @@ Page({
           ? (e.message || '部分商品已售罄，请调整购物袋后再试。')
           : '门店余量有变，请调整购物袋数量后再试。' });
         await this.loadCatalog();
-        if (!this.activeContext(active)) return;
+        if (!ownsOperation(active)) return;
         wx.showModal({ title: e.code === 'PRODUCT_SOLD_OUT' ? '商品已售罄' : '库存不足',
           content: e.message === '请求失败' ? this.data.stockError : (e.message || this.data.stockError),
           showCancel: false, confirmColor: '#C82820' });
@@ -1320,9 +1400,9 @@ Page({
         wx.showToast({ title: '结果待核实，请查看原单；不要重复下单', icon: 'none' });
       }
     } finally {
-      if (!this.closed && !this.hidden && operation === this.operationSeq) {
+      if (ownsOperation(ctx || promptCtx)) {
         this.setData({busy:false});
-        this.presentPending();
+        this.presentPending(ctx || promptCtx);
       }
     }
   },
@@ -1332,14 +1412,15 @@ Page({
     const ctx = this.captureContext();
     if (!this.activeContext(ctx)) return;
     const operation = ++this.operationSeq;
+    const ownsOperation = current => operation === this.operationSeq && this.activeContext(current);
     this.setData({ busy: true });
     let original;
     try {
-      if (!await this.verifyIdentity() || !this.activeContext(ctx)) return;
+      if (!await this.verifyIdentity() || !ownsOperation(ctx)) return;
       original = readPending(ctx);
       if (!original || original.orderId || !original.body) return;
       const orders = await this.refreshOrders(ctx);
-      if (!orders || !this.activeContext(ctx)) return;
+      if (!orders || !ownsOperation(ctx)) return;
       if (orders.some(o => o.requestId===original.requestId)) {
         this.setData({ tab: 'orders' });
         return;
@@ -1350,7 +1431,7 @@ Page({
         throw new Error('门店当前不可下单，请先向门店核对原单');
       }
       const created = await request('/api/orders', 'POST', current.body, ctx.token);
-      if (!this.activeContext(ctx)) return;
+      if (!ownsOperation(ctx)) return;
       if (!matchesPending(current, created,ctx) || !created.id) throw new Error('订单响应待核实');
       if (!samePending(readPending(ctx),current)) throw new Error('原意图状态已变化，先核对原单');
       writePending(ctx,{...current,orderId:created.id});
@@ -1358,22 +1439,22 @@ Page({
       this.setData({ tab: 'orders' });
       await this.refreshOrders(ctx);
     } catch (e) {
-      if (this.activeContext(ctx)) {
+      if (ownsOperation(ctx)) {
         this.identityFailure(ctx, e);
-        if (this.activeContext(ctx)) {
+        if (ownsOperation(ctx)) {
           const orders = await this.refreshOrders(ctx);
-          if (this.activeContext(ctx) && original && Array.isArray(orders)) {
+          if (ownsOperation(ctx) && original && Array.isArray(orders)) {
             if (orders.some(o => matchesPending(original,o,ctx))) this.setData({tab:'orders'});
             // Rejection of a later retry cannot release an earlier uncertain POST.
           }
-          if (!this.activeContext(ctx)) return;
+          if (!ownsOperation(ctx)) return;
           wx.showToast({ title: '模拟订单结果待核实，请稍后查看原单', icon: 'none' });
         }
       }
     } finally {
-      if (!this.closed && !this.hidden && operation === this.operationSeq) {
+      if (ownsOperation(ctx)) {
         this.setData({busy:false});
-        this.presentPending();
+        this.presentPending(ctx);
       }
     }
   },
@@ -1384,11 +1465,12 @@ Page({
     const orderId = e.currentTarget.dataset.id;
     if (!this.activeContext(ctx) || !orderId) return;
     const operation = ++this.operationSeq;
+    const ownsOperation = current => operation === this.operationSeq && this.activeContext(current);
     this.setData({ busy: true });
     try {
-      if (!await this.verifyIdentity() || !this.activeContext(ctx)) return;
+      if (!await this.verifyIdentity() || !ownsOperation(ctx)) return;
       const orders = await this.refreshOrders(ctx);
-      if (!orders || !this.activeContext(ctx)) return;
+      if (!orders || !ownsOperation(ctx)) return;
       const candidate=orders.find(o=>o.id===orderId);
       const order = candidate && uniqueOrder(ctx,orders,orderId,candidate.requestId);
       if (!order || order.status !== 'pending_payment') return;
@@ -1400,28 +1482,28 @@ Page({
       writePending(ctx, record);
       const paid = await request('/api/orders/' + encodeURIComponent(orderId) + '/pay', 'POST',
         { clientId: this.client }, ctx.token);
-      if (!this.activeContext(ctx)) return;
+      if (!ownsOperation(ctx)) return;
       if (!matchesPending(record, paid,ctx) || !CONFIRMED_STATUSES.includes(paid.status)) {
         throw new Error('模拟付款结果待核实');
       }
       const final=await this.refreshOrders(ctx);
-      if (!this.activeContext(ctx) || !final || readPending(ctx)) throw new Error('原单未获确认');
-      if (this.activeContext(ctx)) await this.loadCatalog();
-      if (this.activeContext(ctx)) wx.showToast({ title: '模拟订单状态已核实', icon: 'none' });
+      if (!ownsOperation(ctx) || !final || readPending(ctx)) throw new Error('原单未获确认');
+      if (ownsOperation(ctx)) await this.loadCatalog();
+      if (ownsOperation(ctx)) wx.showToast({ title: '模拟订单状态已核实', icon: 'none' });
     } catch (e) {
-      if (this.activeContext(ctx)) {
+      if (ownsOperation(ctx)) {
         this.identityFailure(ctx, e);
-        if (this.activeContext(ctx)) {
+        if (ownsOperation(ctx)) {
           await this.refreshOrders(ctx);
-          if (!this.activeContext(ctx)) return;
+          if (!ownsOperation(ctx)) return;
           wx.showModal({ title: '模拟付款结果待核实', content: e.message || '请查看原单，不要重新下单',
             showCancel: false, confirmColor: '#C82820' });
         }
       }
     } finally {
-      if (!this.closed && !this.hidden && operation === this.operationSeq) {
+      if (ownsOperation(ctx)) {
         this.setData({busy:false});
-        this.presentPending();
+        this.presentPending(ctx);
       }
     }
   },
