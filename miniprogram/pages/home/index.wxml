@@ -17,6 +17,25 @@
     <button class="btn-danger-outline stale-btn" bindtap="retryCatalog">重新同步菜单</button>
   </view>
 
+  <view class="stale-box" wx:if="{{authNotice}}">
+    <text class="stale-text">{{authNotice}}</text>
+    <button class="btn-danger-outline stale-btn" bindtap="retryCatalog">重新核实</button>
+  </view>
+  <view class="stale-box" wx:if="{{verifyNotice}}">
+    <text class="stale-text">{{verifyNotice}}</text>
+    <button class="btn-danger-outline stale-btn" disabled="{{busy || loading}}" bindtap="goOrders">重新核对订单</button>
+  </view>
+  <view class="stale-box" wx:if="{{pendingNotice}}">
+    <text class="stale-text">{{pendingNotice}}</text>
+    <button class="btn-danger-outline stale-btn" bindtap="goOrders">查看原单</button>
+    <button wx:if="{{tab === 'orders' &amp;&amp; canRetryPending &amp;&amp; online}}" class="btn-danger-outline stale-btn" disabled="{{busy || loading || menuStale || !storeOpen}}" bindtap="retryPendingOrder">核对并重试原下单（不付款）</button>
+  </view>
+
+  <view class="stale-box" wx:if="{{closedDraft}}">
+    <text class="stale-text">原单已核实，当前购物袋与原单不一致。另开前请先清空。</text>
+    <button class="btn-danger-outline stale-btn" disabled="{{busy || authChecking || authNotice}}" bindtap="discardClosedBag">清空购物袋另开</button>
+  </view>
+
   <!-- ==================== 首页 ==================== -->
   <view wx:if="{{tab === 'home'}}">
     <!-- 选店卡 -->
@@ -210,9 +229,9 @@
       <view class="row-between cart-controls">
         <text class="muted">小计（{{item.qty}} 碗）</text>
         <view class="qty-box">
-          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="-1" bindtap="quantity" aria-label="减少一份">−</button>
+          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="-1" disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice}}" bindtap="quantity" aria-label="减少一份">−</button>
           <text class="qty-val">{{item.qty}}</text>
-          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="1" disabled="{{item.unavailable}}" bindtap="quantity" aria-label="增加一份">＋</button>
+          <button class="step-btn btn-secondary" data-key="{{item.key}}" data-by="1" disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice || item.unavailable}}" bindtap="quantity" aria-label="增加一份">＋</button>
         </view>
       </view>
     </view>
@@ -246,12 +265,12 @@
           <button
             class="dining-btn {{diningType === 'pickup' ? 'selected' : ''}}"
             data-type="pickup"
-            bindtap="chooseDiningType"
+            disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice}}" bindtap="chooseDiningType"
           >自提（取餐号）</button>
           <button
             class="dining-btn {{diningType === 'dine_in' ? 'selected' : ''}}"
             data-type="dine_in"
-            bindtap="chooseDiningType"
+            disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice}}" bindtap="chooseDiningType"
           >堂食（填桌号）</button>
         </view>
       </view>
@@ -263,7 +282,7 @@
           value="{{tableNo}}"
           maxlength="20"
           placeholder="请输入桌号，如 A08 / 8号桌"
-          bindinput="onTableNoInput"
+          disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice}}" bindinput="onTableNoInput"
         />
       </view>
 
@@ -274,7 +293,7 @@
           value="{{note}}"
           maxlength="120"
           placeholder="如：少辣、不要葱、汤粉分装"
-          bindinput="onNoteInput"
+          disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice}}" bindinput="onNoteInput"
         />
       </view>
 
@@ -290,7 +309,7 @@
         class="btn-primary btn-full checkout-btn"
         bindtap="order"
         loading="{{busy}}"
-        disabled="{{busy || loading || menuStale || !storeOpen || stockBlocked || stockError}}"
+        disabled="{{busy || loading || menuStale || !storeOpen || stockBlocked || stockError || authNotice || pendingNotice || basketBound || authChecking || verifyNotice}}"
       >{{!storeOpen ? '门店已打烊，暂不可下单' : ('模拟扫码付款（非真实收款） · ' + total + '元')}}</button>
     </view>
   </view>
@@ -385,7 +404,7 @@
           wx:key="id"
           data-i="{{index}}"
           bindtap="size"
-          disabled="{{item.available === false}}"
+          disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice || item.available === false}}"
           class="option-btn {{config.size === index ? 'selected' : ''}}"
         >
           <text>{{item.name}}</text>
@@ -404,7 +423,7 @@
           wx:key="id"
           data-id="{{item.id}}"
           bindtap="toggleExtra"
-          disabled="{{item.available === false}}"
+          disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice || item.available === false}}"
           class="topping-btn {{item.checked ? 'selected' : ''}}"
         >
           <view class="topping-check {{item.checked ? 'checked' : ''}}">{{item.checked ? '✓' : ''}}</view>
@@ -419,6 +438,6 @@
       <text class="price config-breakdown-total">{{config.unitDisplay}}元</text>
     </view>
 
-    <button class="btn-primary btn-full sheet-cta" bindtap="add">加入购物袋 · {{config.unitDisplay}}元</button>
+    <button class="btn-primary btn-full sheet-cta" disabled="{{busy || pendingNotice || basketBound || authChecking || authNotice}}" bindtap="add">加入购物袋 · {{config.unitDisplay}}元</button>
   </view>
 </view>
