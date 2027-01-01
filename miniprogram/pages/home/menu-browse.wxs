@@ -1,0 +1,28 @@
+// View-only filtering of the current catalog. No requests, writes or pricing.
+function categories(products) {
+  var result = [];
+  for (var i = 0; i < products.length; i++) {
+    var value = products[i].category;
+    if (value && result.indexOf(value) < 0) result.push(value);
+  }
+  return result;
+}
+function includes(value, term) {
+  return (value || '').toLowerCase().indexOf(term) >= 0;
+}
+function items(products, criteria) {
+  var result = [];
+  var term = criteria.term;
+  for (var i = 0; i < products.length; i++) {
+    var p = products[i];
+    if (criteria.category && p.category !== criteria.category) continue;
+    var found = !term || includes(p.name, term);
+    var toppings = p.toppings || [];
+    for (var j = 0; !found && j < toppings.length; j++) {
+      found = includes(toppings[j].name, term);
+    }
+    if (found) result.push(p);
+  }
+  return result;
+}
+module.exports = {categories: categories, items: items};

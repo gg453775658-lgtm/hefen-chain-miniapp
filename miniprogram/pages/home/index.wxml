@@ -1,3 +1,4 @@
+<wxs src="./menu-browse.wxs" module="browse" />
 <view class="wrap">
   <!-- 品牌顶栏 -->
   <view class="brand-bar">
@@ -142,8 +143,25 @@
 
     <view class="card muted" wx:if="{{loading &amp;&amp; !catalog.length}}">正在载入菜单与余量…</view>
 
+    <!-- Browse only: categories/search never change the catalog or stock states. -->
+    <view class="card menu-browse" wx:if="{{catalog.length}}">
+      <view class="row-between">
+        <text class="menu-browse-title">找一碗河粉</text>
+        <text class="muted">{{browse.items(catalog, menuBrowse).length}} / {{catalog.length}} 款</text>
+      </view>
+      <view class="row menu-search-row">
+        <input class="menu-search-input grow" value="{{menuBrowse.query}}" bindinput="browseInput" maxlength="80" type="text" placeholder="搜索菜名或配菜" aria-label="搜索菜名或配菜" />
+        <button class="btn-secondary menu-clear" bindtap="clearBrowse" disabled="{{!menuBrowse.query &amp;&amp; !menuBrowse.category}}">清除</button>
+      </view>
+      <view class="row-wrap">
+        <button class="menu-category {{!menuBrowse.category ? 'selected' : ''}}" data-category="" bindtap="browseCategory">全部分类</button>
+        <button class="menu-category {{menuBrowse.category === item ? 'selected' : ''}}" wx:for="{{browse.categories(catalog)}}" wx:key="*this" data-category="{{item}}" bindtap="browseCategory">{{item}}</button>
+      </view>
+      <text class="muted menu-no-results" wx:if="{{!browse.items(catalog, menuBrowse).length}}">没有匹配菜品。试试其他菜名、配菜或清除筛选。</text>
+    </view>
+
     <!-- 菜品卡片列表 -->
-    <view class="card product-card {{item.soldOut ? 'is-sold-out' : ''}}" wx:for="{{catalog}}" wx:key="id">
+    <view class="card product-card {{item.soldOut ? 'is-sold-out' : ''}}" wx:for="{{browse.items(catalog, menuBrowse)}}" wx:key="id">
       <view class="row-between product-badges">
         <view class="row-wrap">
           <text class="pill pill-accent">{{item.badge}}</text>

@@ -602,14 +602,35 @@
     return '自提';
   }
 
+  const kitchenStages = [['paid', '待制作（已模拟付款）'], ['preparing', '制作中'], ['ready', '待取餐']];
+  function itemLine(i) {
+    const opts = [i.sizeName, ...(i.toppingNames || [])].filter(Boolean);
+    return E(i.name || i.productName || i.productId) + ' × ' + E(i.qty)
+      + (opts.length ? '（' + E(opts.join(' / ')) + '）' : '');
+  }
+  function kitchenSummary(xs) {
+    const counts = new Map(kitchenStages.map(([status]) => [status, 0]));
+    for (const o of xs) if (counts.has(o.status)) counts.set(o.status, counts.get(o.status) + 1);
+    return '<div class="kds-snapshot"><div class="row"><b>后厨看板 · 当前订单快照</b><span class="sim-tag">模拟/演示</span></div>'
+      + '<div class="kds-counts">' + kitchenStages.map(([status, label]) => '<div><span>' + label + '</span><strong>' + counts.get(status) + ' 单</strong></div>').join('') + '</div>'
+      + '<p class="small">按现有订单状态汇总，非独立制作任务；纸单仅预览，未联接打印机或通知设备。</p></div>';
+  }
+  function kitchenTicket(o) {
+    return '<details class="kds-ticket"><summary>后厨制作纸单预览（未打印）</summary><div class="kds-paper">'
+      + '<b>浔味 · 制作单 [示例/模拟]</b><p>取餐号 ' + (O(o, 'pickupNo') || '未生成') + ' · ' + E(diningLabel(o)) + '</p>'
+      + '<p>订单 ' + E(o.number || o.id) + ' · ' + E(cnTime(o.createdAt)) + '</p><ul>' + (o.items || []).map(i => '<li>' + itemLine(i) + '</li>').join('') + '</ul>'
+      + (o.note ? '<p>备注：' + O(o, 'note') + '</p>' : '') + '<p class="small">纸单预览 · 无打印回执</p></div></details>';
+  }
+
   function orderCards(xs, role, names, can = () => true) {
     const next = {
       paid: ['preparing', '开始制作'],
       preparing: ['ready', '通知取餐'],
       ready: ['completed', '完成订单']
     };
-    if (!xs?.length) return blank('暂无订单记录。');
-    return '<div class="grid">' + xs.map(o => {
+    const snapshot = role === 'store' ? kitchenSummary(xs || []) : '';
+    if (!xs?.length) return snapshot + blank('暂无订单记录。');
+    return snapshot + '<div class="grid">' + xs.map(o => {
       const isDineIn = o.diningType === 'dine_in';
       const ticketBar = (o.pickupNo || o.diningType)
         ? '<div class="kitchen-ticket-bar">'
@@ -625,13 +646,10 @@
         + '<span class="soft">' + E(names(o.storeId)) + ' · ' + (o.channel === 'pos' ? '线下收银' : '顾客点单') + '</span>'
         + '<span class="price push">' + fmt(o.totalFen) + '</span>'
         + '</div>'
-        + '<p class="soft">' + (o.items || []).map(i => {
-          const opts = [i.sizeName, ...(i.toppingNames || [])].filter(Boolean);
-          return E(i.name || i.productName || i.productId) + ' × ' + E(i.qty)
-            + (opts.length ? '（' + E(opts.join(' / ')) + '）' : '');
-        }).join('、') + '</p>'
+        + '<p class="soft">' + (o.items || []).map(itemLine).join('、') + '</p>'
         + (o.note ? '<p class="small">备注：' + O(o, 'note') + '</p>' : '')
         + (o.createdAt ? '<p class="small">下单时间：' + E(cnTime(o.createdAt)) + '</p>' : '')
+        + (role === 'store' && kitchenStages.some(([status]) => status === o.status) ? kitchenTicket(o) : '')
         + '<div class="row">'
         + (role === 'store' && can('orders:status') && next[o.status]
           ? '<button type="button" class="primary" data-status="' + next[o.status][0] + '" data-id="' + O(o, 'id') + '">' + next[o.status][1] + '</button>'

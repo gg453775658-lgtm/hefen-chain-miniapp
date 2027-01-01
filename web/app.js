@@ -85,7 +85,9 @@
     if (!validIntentId(existing)) throw intentStorageError('本机演示身份无法核验，只能浏览菜单。');
     return existing;
   }
+  let menuBrowse = { query: '', category: '' };
   function resetView() {
+    menuBrowse = { query: '', category: '' };
     cart = [];
     cartIntentId = null;
     tableNo = '';
@@ -339,6 +341,65 @@
       + '</section>';
   }
 
+  // Browse only the already-visible catalog. Never rebuild a product form on filter
+  // changes: hiding a card must not discard a bowl size or selected toppings.
+  function mountMenuBrowse(products) {
+    const heading = screen.querySelector?.('#menu');
+    const template = document.querySelector('#customer-menu-tools');
+    if (!heading || !template?.content) return;
+    const panel = template.content.firstElementChild.cloneNode(true);
+    const input = panel.querySelector('input');
+    const clear = panel.querySelector('[data-clear-menu]');
+    const count = panel.querySelector('[role=status]');
+    const categories = panel.querySelector('[role=group]');
+    const empty = panel.querySelector('.menu-discovery-empty');
+    const normalize = text => String(text ?? '').normalize('NFKC').trim().toLowerCase();
+    const byId = new Map(products.map(p => [p.id, p]));
+    const cards = [...screen.querySelectorAll('form.product-card')].map(card => {
+      const product = byId.get(card.dataset.id);
+      const search = [product?.name, ...(product?.toppings || []).map(t => t.name)].map(normalize);
+      return { card, category: product?.category || '', search };
+    });
+    const groups = [...new Set(cards.map(x => x.category).filter(Boolean))];
+    if (!groups.includes(menuBrowse.category)) menuBrowse.category = '';
+    input.value = menuBrowse.query;
+    for (const category of ['', ...groups]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ghost';
+      button.textContent = category || '全部分类';
+      button.dataset.category = category;
+      button.addEventListener('click', () => { menuBrowse.category = category; apply(); });
+      categories.append(button);
+    }
+    function apply() {
+      const query = normalize(input.value);
+      let visible = 0;
+      for (const { card, category, search } of cards) {
+        card.hidden = Boolean((menuBrowse.category && category !== menuBrowse.category)
+          || (query && !search.some(value => value.includes(query))));
+        if (!card.hidden) visible++;
+      }
+      for (const button of categories.children) {
+        button.setAttribute('aria-pressed', String(button.dataset.category === menuBrowse.category));
+      }
+      count.textContent = visible + ' / ' + cards.length + ' 款';
+      clear.disabled = !input.value && !menuBrowse.category;
+      empty.hidden = visible > 0;
+      if (!visible) empty.textContent = cards.length
+        ? '没有匹配的河粉。试试其他菜名、配菜或清除筛选。' : '本店暂无菜单。';
+    }
+    input.addEventListener('input', () => { menuBrowse.query = input.value; apply(); });
+    clear.addEventListener('click', () => {
+      menuBrowse = { query: '', category: '' };
+      input.value = '';
+      apply();
+      input.focus();
+    });
+    heading.after(panel);
+    apply();
+  }
+
   async function render(scope) {
     const cat = await scope.api('/catalog?storeId=' + encodeURIComponent(scope.owner.storeId), undefined,
       x => x.store?.id === scope.owner.storeId && Array.isArray(x.stores) && Array.isArray(x.products));
@@ -410,6 +471,7 @@
       + sidebar
       + '</div>'
       + section('我的订单', orderCards(orders, null, names, (_perm,o) => editable && uniqueDemoOrder(list,o.id,o.requestId,scope)===o), '<span class="pill">人民币 RMB</span>');
+    mountMenuBrowse(catalog.products);
     return { recovery, notice };
   }
 
