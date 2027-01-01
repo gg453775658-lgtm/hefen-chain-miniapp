@@ -1,0 +1,61 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+
+const dir = new URL('../miniprogram/pages/home/', import.meta.url);
+const js = readFileSync(new URL('index.js', dir), 'utf8');
+const markup = readFileSync(new URL('index.wxml', dir), 'utf8');
+const wxs = readFileSync(new URL('menu-browse.wxs', dir), 'utf8');
+function view() {
+  let page;
+  // Native Page config and WXS functions execute in an isolated JS VM.
+  // No network or storage object is installed; these controls are presentation only.
+  vm.runInNewContext(js, {Page: p => { page = p; }});
+  const module = {exports:{}};
+  vm.runInNewContext(wxs, {module});
+  const data = structuredClone(page.data);
+  const model = {data, setData: update => Object.assign(data, structuredClone(update))};
+  return {model, page, browse: module.exports};
+}
+const ids = xs => Array.from(xs, x => x.id);
+const input = value => ({detail:{value}});
+const category = value => ({currentTarget:{dataset:{category:value}}});
+
+test('actual native menu fallback: categories, search by dish or topping, intersection and clear are view-only', () => {
+  const {model, page, browse} = view();
+  const d = model.data;
+  const before = structuredClone(d);
+  const list = () => browse.items(d.catalog,d.menuBrowse);
+  assert.deepEqual(Array.from(browse.categories(d.catalog)), ['招牌汤粉','梧州干捞']);
+  assert.equal(list().length,4);
+  page.browseCategory.call(model,category('梧州干捞'));
+  assert.deepEqual(ids(list()),['sour-pho']);
+  page.browseInput.call(model,input('  番茄  '));
+  assert.equal(list().length,0);
+  page.browseCategory.call(model,category(''));
+  assert.deepEqual(ids(list()),['tomato-pho']);
+  page.browseInput.call(model,input('加牛肉'));
+  assert.deepEqual(ids(list()),['beef-pho','tomato-pho','sour-pho']);
+  page.clearBrowse.call(model);
+  assert.equal(list().length,4);
+  assert.deepEqual(d,before);
+});
+
+test('derived catalog renders the live subset and preserves exact current references/availability', () => {
+  const {model, page, browse} = view();
+  const d = model.data;
+  page.browseInput.call(model,input('菌菇'));
+  const item = {...d.catalog[3],soldOut:true,manualSoldOut:true};
+  d.catalog = [item];
+  const result = browse.items(d.catalog,d.menuBrowse);
+  assert.equal(result[0],item);
+  assert.equal(result[0].soldOut,true);
+  assert.equal(result[0].manualSoldOut,true);
+  assert.equal(browse.items([],d.menuBrowse).length,0);
+  assert.deepEqual(Array.from(browse.categories([])),[]);
+  assert.match(markup,/wx:for="{{browse\.items\(catalog, menuBrowse\)}}" wx:key="id"/);
+  assert.match(markup,/disabled="{{loading \|\| menuStale \|\| !storeOpen \|\| item\.soldOut}}"/);
+  assert.match(markup,/data-id="{{item\.id}}"\s+bindtap="open"/);
+  assert.match(js,/catalog: \[\],\s+menuBrowse: \{ query: '', term: '', category: '' \}/);
+});

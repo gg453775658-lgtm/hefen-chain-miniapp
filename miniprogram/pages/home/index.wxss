@@ -769,3 +769,12 @@
   font-weight: 900;
   letter-spacing: 2rpx;
 }
+
+/* Menu browsing (view-only, existing brand palette) */
+.menu-browse-title { font-size: 30rpx; font-weight: 800; }
+.menu-search-row { margin: 16rpx 0; }
+.menu-search-input { min-height: 88rpx; background: #F7F5F0; border: 2rpx solid #D5CEC0; border-radius: 20rpx; padding: 0 16rpx; }
+.menu-clear { flex: none; }
+.menu-category { font-size: 26rpx; border-radius: 999rpx; }
+.menu-category.selected { background: #141414; color: #F7F5F0; border-color: #141414; }
+.menu-no-results { display: block; margin-top: 20rpx; }

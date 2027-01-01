@@ -23,6 +23,20 @@
     <span class="sim-tag">模拟/演示</span>
     <span>本页面为顾客点单演示端：下单与模拟扫码付款（非真实收款）均不产生真实资金流，价格单位为人民币 RMB（元）。</span>
   </div>
+  <template id="customer-menu-tools">
+    <section class="menu-discovery" aria-label="本店菜单筛选">
+      <div class="menu-discovery-top">
+        <label for="dish-query">找一碗河粉</label>
+        <span class="menu-discovery-count" role="status" aria-live="polite"></span>
+      </div>
+      <div class="menu-discovery-row">
+        <input id="dish-query" type="search" maxlength="80" placeholder="搜索菜名或可选配菜，例如：番茄、卤蛋">
+        <button type="button" class="ghost" data-clear-menu>清除筛选</button>
+      </div>
+      <div class="menu-discovery-categories" role="group" aria-label="菜品分类"></div>
+      <p class="menu-discovery-empty" hidden></p>
+    </section>
+  </template>
   <div id="screen" aria-live="polite"></div>
   <div id="message" role="status"></div>
 </main>

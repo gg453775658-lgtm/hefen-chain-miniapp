@@ -926,7 +926,7 @@ body.hq-desktop .topbar-inner,body.hq-desktop main,body.hq-desktop footer{max-wi
 
 /* Responsive Breakpoints */
 @media (max-width:960px){
-  .consumer-layout{grid-template-columns:1fr}
+  .consumer-layout{grid-template-columns:minmax(0,1fr)}
   .bag-sticky{position:static}
   .grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}
   .stepper-5{grid-template-columns:1fr}
@@ -941,3 +941,30 @@ body.hq-desktop .topbar-inner,body.hq-desktop main,body.hq-desktop footer{max-wi
   .proc-summary{flex-direction:column;align-items:stretch}
   .proc-summary button{width:100%}
 }
+
+/* Customer catalog only: filters change presentation, never order availability. */
+.menu-discovery{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:14px 16px;margin-bottom:14px}
+.menu-discovery-top,.menu-discovery-row,.menu-discovery-categories{display:flex;align-items:center;gap:8px}
+.menu-discovery-top{justify-content:space-between;margin-bottom:8px}
+.menu-discovery-top label{font-weight:750}
+.menu-discovery-count{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.menu-discovery-row input{flex:1;min-width:0}
+.menu-discovery-row button{white-space:nowrap}
+.menu-discovery-categories{margin-top:10px;flex-wrap:wrap}
+.menu-discovery-categories button{border-radius:999px;overflow-wrap:anywhere;max-width:100%}
+.menu-discovery-categories button[aria-pressed="true"]{background:var(--ink);border-color:var(--ink);color:var(--surface)}
+.menu-discovery-empty{margin:12px 0 0;color:var(--muted)}
+.product-card[hidden],.menu-discovery-empty[hidden]{display:none}
+
+/* Store-only kitchen snapshot and paper preview; no printer integration. */
+.kds-snapshot{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-card);padding:16px;margin-bottom:14px}
+.kds-counts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr));gap:8px;margin:12px 0}
+.kds-counts>div{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:12px;display:grid;gap:6px}
+.kds-counts strong{font-size:24px;color:var(--ink)}
+.kds-counts span{color:var(--muted);font-size:13px}
+.kds-ticket{border:1px dashed var(--line-strong);border-radius:8px;padding:10px}
+.kds-ticket summary{cursor:pointer;font-weight:650}
+.kds-paper{margin-top:12px;background:var(--bg);color:var(--ink);padding:14px;border-radius:4px;overflow-wrap:anywhere}
+.kds-paper p{margin:8px 0}
+.kds-paper ul{padding-inline-start:20px;margin:10px 0;border-block:1px dashed var(--line-strong);padding-block:8px}
+.kds-paper li+li{margin-top:6px}

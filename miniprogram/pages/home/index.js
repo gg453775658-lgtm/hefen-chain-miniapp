@@ -457,6 +457,7 @@ Page({
     menuStale: false,
     stockKg: '',
     catalog: FALLBACK_CATALOG,
+    menuBrowse: { query: '', term: '', category: '' },
     sizes: FALLBACK_CATALOG[0].sizes,
     extras: FALLBACK_CATALOG[0].toppings,
     banner: normalizeBanner(DEFAULT_BANNER),
@@ -917,6 +918,7 @@ Page({
       stockKg: '',
       loading: true,
       catalog: [],
+      menuBrowse: { query: '', term: '', category: '' },
     });
     this.loadCatalog();
   },
@@ -963,6 +965,21 @@ Page({
         if (r.confirm && !this.data.busy && !this.closed && !this.hidden && promptEpoch===this.epoch) this.setShop(shop);
       },
     });
+  },
+
+  // Only presentation state; original catalog and product IDs stay authoritative.
+  browseInput(e) {
+    const query = String(e.detail.value || '').slice(0, 80);
+    this.setData({ menuBrowse: { ...this.data.menuBrowse, query, term: query.trim().toLowerCase() } });
+  },
+
+  browseCategory(e) {
+    const category = e.currentTarget.dataset.category || '';
+    this.setData({ menuBrowse: { ...this.data.menuBrowse, category } });
+  },
+
+  clearBrowse() {
+    this.setData({ menuBrowse: { query: '', term: '', category: '' } });
   },
 
   open(e) {
