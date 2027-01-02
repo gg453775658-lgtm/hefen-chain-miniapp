@@ -35,6 +35,23 @@
       </div>
       <div class="menu-discovery-categories" role="group" aria-label="菜品分类"></div>
       <p class="menu-discovery-empty" hidden></p>
+      <details class="dish-compare" data-dish-compare hidden>
+        <summary>对比两碗粉的碗型和配菜</summary>
+        <p class="small">只看本店菜单，不会改变购物袋。配菜是可加选项，不是完整配料表。</p>
+        <div class="dish-compare-pickers">
+          <label>第一碗<select data-compare-dish="left"></select></label>
+          <label>第二碗<select data-compare-dish="right"></select></label>
+        </div>
+        <table>
+          <caption class="small">本店菜单对比 · 模拟/演示</caption>
+          <thead><tr><th scope="col">对比项</th><th scope="col" data-compare-field="name"></th><th scope="col" data-compare-field="name"></th></tr></thead>
+          <tbody>
+            <tr><th scope="row">菜单状态</th><td data-compare-field="state"></td><td data-compare-field="state"></td></tr>
+            <tr><th scope="row">碗型</th><td data-compare-field="sizes"></td><td data-compare-field="sizes"></td></tr>
+            <tr><th scope="row">可选配菜</th><td data-compare-field="toppings"></td><td data-compare-field="toppings"></td></tr>
+          </tbody>
+        </table>
+      </details>
     </section>
   </template>
   <div id="screen" aria-live="polite"></div>

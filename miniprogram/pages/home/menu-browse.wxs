@@ -25,4 +25,13 @@ function items(products, criteria) {
   }
   return result;
 }
-module.exports = {categories: categories, items: items};
+function optionNames(options, fallback) {
+  if (!options || !options.length) return fallback;
+  var names = [];
+  for (var i = 0; i < options.length; i++) {
+    var option = options[i];
+    names.push(option.name + (option.available === false ? '（已售罄）' : ''));
+  }
+  return names.join('、');
+}
+module.exports = {categories: categories, items: items, optionNames: optionNames};

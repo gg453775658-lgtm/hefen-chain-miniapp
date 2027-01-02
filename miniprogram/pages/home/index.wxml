@@ -160,6 +160,26 @@
       <text class="muted menu-no-results" wx:if="{{!browse.items(catalog, menuBrowse).length}}">没有匹配菜品。试试其他菜名、配菜或清除筛选。</text>
     </view>
 
+    <!-- Compare only the current rendered catalog; never changes the ordering form. -->
+    <view class="card dish-compare" wx:if="{{catalog.length >= 2 &amp;&amp; !loading}}">
+      <button class="btn-secondary" bindtap="toggleDishCompare">{{compareDishes.open ? '收起菜单对比' : '对比两碗粉的碗型和配菜'}}</button>
+      <view wx:if="{{compareDishes.open}}">
+        <text class="muted dish-compare-note">模拟/演示 · 只看当前展示目录，不改变购物袋。可选配菜不是完整配料表。</text>
+        <text wx:if="{{!online || menuStale}}" class="muted dish-compare-note">当前目录为离线演示或尚未同步的展示，请以门店核实为准。</text>
+        <view class="dish-compare-columns">
+          <view class="dish-compare-col" wx:for="{{compareDishes.indices}}" wx:key="*this" wx:for-item="dishIndex" wx:for-index="side">
+            <text class="muted">{{side === 0 ? '第一碗' : '第二碗'}}</text>
+            <picker range="{{catalog}}" range-key="name" value="{{dishIndex}}" data-side="{{side}}" bindchange="chooseCompareDish">
+              <view class="picker-trigger dish-compare-name">{{catalog[dishIndex].name}} ▾</view>
+            </picker>
+            <view class="dish-compare-row"><text class="muted">菜单状态</text><text>{{catalog[dishIndex].soldOut ? '菜品已售罄' : '见本店点单卡'}}</text></view>
+            <view class="dish-compare-row"><text class="muted">碗型</text><text>{{browse.optionNames(catalog[dishIndex].sizes, '未列碗型')}}</text></view>
+            <view class="dish-compare-row"><text class="muted">可选配菜</text><text>{{browse.optionNames(catalog[dishIndex].toppings, '未列可选配菜')}}</text></view>
+          </view>
+        </view>
+      </view>
+    </view>
+
     <!-- 菜品卡片列表 -->
     <view class="card product-card {{item.soldOut ? 'is-sold-out' : ''}}" wx:for="{{browse.items(catalog, menuBrowse)}}" wx:key="id">
       <view class="row-between product-badges">

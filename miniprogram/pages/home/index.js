@@ -458,6 +458,7 @@ Page({
     stockKg: '',
     catalog: FALLBACK_CATALOG,
     menuBrowse: { query: '', term: '', category: '' },
+    compareDishes: { open: false, indices: [0, 1] },
     sizes: FALLBACK_CATALOG[0].sizes,
     extras: FALLBACK_CATALOG[0].toppings,
     banner: normalizeBanner(DEFAULT_BANNER),
@@ -789,6 +790,7 @@ Page({
         loading: false,
         stockKg: Number.isFinite(Number(r.stockGrams)) ? fmtKg(r.stockGrams) : '',
         catalog: this.products,
+        compareDishes: { open: false, indices: [0, 1] },
         banner: normalizeBanner(r.banner),
       });
       this.editCart(this.data.cart,Boolean(this.cartBinding));
@@ -811,6 +813,7 @@ Page({
         loading: false,
         stockKg: '',
         catalog: FALLBACK_CATALOG,
+        compareDishes: { open: false, indices: [0, 1] },
         banner: normalizeBanner(DEFAULT_BANNER),
       });
       return false;
@@ -919,6 +922,7 @@ Page({
       loading: true,
       catalog: [],
       menuBrowse: { query: '', term: '', category: '' },
+      compareDishes: { open: false, indices: [0, 1] },
     });
     this.loadCatalog();
   },
@@ -980,6 +984,24 @@ Page({
 
   clearBrowse() {
     this.setData({ menuBrowse: { query: '', term: '', category: '' } });
+  },
+
+  toggleDishCompare() {
+    if (this.data.catalog.length < 2 || this.data.loading) return;
+    this.setData({ compareDishes: { ...this.data.compareDishes, open: !this.data.compareDishes.open } });
+  },
+
+  chooseCompareDish(e) {
+    if (this.data.loading || !this.data.compareDishes.open) return;
+    const side = Number(e.currentTarget.dataset.side);
+    const index = Number(e.detail.value);
+    const catalog = this.data.catalog;
+    if (catalog.length < 2 || (side !== 0 && side !== 1) ||
+        !Number.isInteger(index) || index < 0 || index >= catalog.length) return;
+    const indices = [...this.data.compareDishes.indices];
+    if (indices[1 - side] === index) indices[1 - side] = indices[side];
+    indices[side] = index;
+    this.setData({ compareDishes: { open: true, indices } });
   },
 
   open(e) {

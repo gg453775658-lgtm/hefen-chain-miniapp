@@ -396,8 +396,57 @@
       apply();
       input.focus();
     });
+    mountDishComparison(panel, cards, byId);
     heading.after(panel);
     apply();
+  }
+
+  // Scope all comparison state to this freshly rendered menu, not storage or cart.
+  function mountDishComparison(panel, cards, byId) {
+    const details = panel.querySelector('[data-dish-compare]');
+    if (!details) return;
+    const dishes = new Map();
+    for (const { card } of cards) {
+      const dish = byId.get(card.dataset.id);
+      if (dish) dishes.set(dish.id, { dish, soldOut: card.classList.contains('is-sold-out') });
+    }
+    if (dishes.size < 2) return;
+    const selects = [...details.querySelectorAll('select')];
+    const previous = [];
+    for (const [side, select] of selects.entries()) {
+      for (const [id, { dish }] of dishes) {
+        const option = document.createElement('option');
+        option.value = id;
+        option.textContent = dish.name;
+        select.append(option);
+      }
+      select.selectedIndex = side;
+      select.addEventListener('change', () => {
+        // Choosing the other bowl swaps columns rather than comparing a dish with itself.
+        const peer = selects[1 - side];
+        if (peer.value === select.value) peer.value = previous[side];
+        update();
+      });
+    }
+    function optionNames(options, fallback) {
+      return options.map(o => o.name + (o.available === false ? '（已售罄）' : '')).join('、') || fallback;
+    }
+    function update() {
+      for (const [side, select] of selects.entries()) {
+        previous[side] = select.value;
+        const { dish, soldOut } = dishes.get(select.value);
+        const row = {
+          name: dish.name, state: soldOut ? '菜品已售罄' : '见本店点单卡',
+          sizes: optionNames(dish.sizes, '未列碗型'),
+          toppings: optionNames(dish.toppings, '未列可选配菜')
+        };
+        for (const [key, value] of Object.entries(row)) {
+          details.querySelectorAll('[data-compare-field="' + key + '"]')[side].textContent = value;
+        }
+      }
+    }
+    update();
+    details.hidden = false;
   }
 
   async function render(scope) {
