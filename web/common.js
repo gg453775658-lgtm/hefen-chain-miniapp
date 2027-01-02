@@ -618,7 +618,7 @@
     return '<div class="kds-snapshot"><div class="row"><b>后厨看板 · 当前订单快照</b><span class="sim-tag">模拟/演示</span></div>'
       + '<div class="kds-counts">' + kitchenStages.map(([status, label]) => '<details class="kds-queue" open data-stage="' + E(status) + '"><summary><span>' + label + '</span><strong>' + groups.get(status).length + ' 单</strong></summary>'
         + (groups.get(status).length ? '<ul class="kds-queue-list">' + groups.get(status).map(queue).join('') + '</ul>' : '<p class="small">本阶段暂无订单</p>') + '</details>').join('') + '</div>'
-      + '<p class="small">展开或收起每个阶段，队列沿用本次快照顺序。只读辅助，非独立制作任务；下方原订单卡仍保留操作及纸单预览，未联接打印机或通知设备。</p></div>';
+      + '<p class="small">展开或收起每个阶段，队列沿用本次快照顺序。只读辅助，非独立制作任务；下方原订单卡仍保留操作及纸单预览，未联接打印机或通知设备。标为待取餐只会更新订单状态，不会发送短信或微信提醒，请按门店流程叫号。</p></div>';
   }
   function kitchenTicket(o) {
     return '<details class="kds-ticket"><summary>后厨制作纸单预览（未打印）</summary><div class="kds-paper">'
@@ -630,7 +630,7 @@
   function orderCards(xs, role, names, can = () => true) {
     const next = {
       paid: ['preparing', '开始制作'],
-      preparing: ['ready', '通知取餐'],
+      preparing: ['ready', '标为待取餐'],
       ready: ['completed', '完成订单']
     };
     const snapshot = role === 'store' ? kitchenSummary(xs || []) : '';
