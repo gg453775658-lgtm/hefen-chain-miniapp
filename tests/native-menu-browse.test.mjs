@@ -87,3 +87,18 @@ test('native dish comparison swaps columns and preserves all non-comparison data
   assert.match(js,/catalog: this.products,\s+compareDishes: \{ open: false, indices: \[0, 1\] \}/);
   assert.match(js,/catalog: \[\],\s+menuBrowse: \{ query: '', term: '', category: '' \},\s+compareDishes: \{ open: false, indices: \[0, 1\] \}/);
 });
+
+test('native empty catalogue notice only appears for a synced, open store with no dishes', () => {
+  const line = markup.split('\n').find(line => line.includes('本店暂未展示菜品'));
+  assert.ok(line, 'empty catalogue must not present a blank menu');
+  assert.match(line, /切换门店/);
+  const guard = line.match(/wx:if="{{([^}]+)}}"/)[1].replaceAll('&amp;', '&');
+  const visible = override => vm.runInNewContext(guard, {
+    online: true, loading: false, menuStale: false, storeOpen: true, catalog: [], ...override
+  });
+  assert.equal(visible({}), true);
+  for (const state of [{loading:true}, {online:false}, {menuStale:true}, {storeOpen:false},
+    {catalog:[{id:'existing'}], menuBrowse:{query:'no match'}}]) {
+    assert.equal(visible(state), false);
+  }
+});
