@@ -59,3 +59,31 @@ test('derived catalog renders the live subset and preserves exact current refere
   assert.match(markup,/data-id="{{item\.id}}"\s+bindtap="open"/);
   assert.match(js,/catalog: \[\],\s+menuBrowse: \{ query: '', term: '', category: '' \}/);
 });
+
+test('native dish comparison swaps columns and preserves all non-comparison data', () => {
+  const {model, page, browse} = view();
+  const d = model.data;
+  d.loading = false;
+  const before = structuredClone(d);
+  page.toggleDishCompare.call(model);
+  assert.equal(d.compareDishes.open, true);
+  const choose = (side, value) => page.chooseCompareDish.call(model, {currentTarget:{dataset:{side}},detail:{value}});
+  choose(0, '1');
+  assert.deepEqual(d.compareDishes.indices,[1,0]);
+  choose(1, '2');
+  assert.deepEqual(d.compareDishes.indices,[1,2]);
+  const current = structuredClone(d.compareDishes);
+  choose(0, '99'); choose(3, '0'); choose(0, '0.3');
+  assert.deepEqual(d.compareDishes,current);
+  assert.equal(browse.optionNames([{name:'卤蛋',available:false},{name:'牛肉',available:true}],'未列可选配菜'),'卤蛋（已售罄）、牛肉');
+  assert.equal(browse.optionNames([],'未列可选配菜'),'未列可选配菜');
+  page.toggleDishCompare.call(model);
+  const after = structuredClone(d);
+  delete before.compareDishes;
+  delete after.compareDishes;
+  assert.deepEqual(after,before);
+  assert.match(markup,/catalog.length >= 2 &amp;&amp; !loading/);
+  assert.match(markup,/range="{{catalog}}" range-key="name"/);
+  assert.match(js,/catalog: this.products,\s+compareDishes: \{ open: false, indices: \[0, 1\] \}/);
+  assert.match(js,/catalog: \[\],\s+menuBrowse: \{ query: '', term: '', category: '' \},\s+compareDishes: \{ open: false, indices: \[0, 1\] \}/);
+});

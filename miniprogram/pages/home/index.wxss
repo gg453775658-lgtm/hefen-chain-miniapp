@@ -778,3 +778,10 @@
 .menu-category { font-size: 26rpx; border-radius: 999rpx; }
 .menu-category.selected { background: #141414; color: #F7F5F0; border-color: #141414; }
 .menu-no-results { display: block; margin-top: 20rpx; }
+
+/* Native dish comparison: presentation only. */
+.dish-compare-note { display: block; margin: 14rpx 0; }
+.dish-compare-columns { display: flex; align-items: stretch; gap: 14rpx; }
+.dish-compare-col { flex: 1; min-width: 0; padding: 12rpx; border: 2rpx solid #D5CEC0; border-radius: 16rpx; overflow-wrap: anywhere; }
+.dish-compare-name { white-space: normal; word-break: break-all; }
+.dish-compare-row { display: flex; flex-direction: column; gap: 6rpx; margin-top: 16rpx; padding-top: 12rpx; border-top: 2rpx solid #E6E1D6; word-break: break-all; }
