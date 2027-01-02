@@ -609,11 +609,16 @@
       + (opts.length ? '（' + E(opts.join(' / ')) + '）' : '');
   }
   function kitchenSummary(xs) {
-    const counts = new Map(kitchenStages.map(([status]) => [status, 0]));
-    for (const o of xs) if (counts.has(o.status)) counts.set(o.status, counts.get(o.status) + 1);
+    const groups = new Map(kitchenStages.map(([status]) => [status, []]));
+    for (const o of xs) if (groups.has(o.status)) groups.get(o.status).push(o);
+    const queue = o => '<li><b>取餐号 ' + (O(o, 'pickupNo') || '未生成') + ' · ' + E(diningLabel(o)) + '</b>'
+      + '<p class="small">订单 ' + E(o.number || o.id) + (o.createdAt ? ' · ' + E(cnTime(o.createdAt)) : '') + '</p>'
+      + '<ul>' + (o.items || []).map(i => '<li>' + itemLine(i) + '</li>').join('') + '</ul>'
+      + (o.note ? '<p>备注：' + O(o, 'note') + '</p>' : '') + '</li>';
     return '<div class="kds-snapshot"><div class="row"><b>后厨看板 · 当前订单快照</b><span class="sim-tag">模拟/演示</span></div>'
-      + '<div class="kds-counts">' + kitchenStages.map(([status, label]) => '<div><span>' + label + '</span><strong>' + counts.get(status) + ' 单</strong></div>').join('') + '</div>'
-      + '<p class="small">按现有订单状态汇总，非独立制作任务；纸单仅预览，未联接打印机或通知设备。</p></div>';
+      + '<div class="kds-counts">' + kitchenStages.map(([status, label]) => '<details class="kds-queue" open data-stage="' + E(status) + '"><summary><span>' + label + '</span><strong>' + groups.get(status).length + ' 单</strong></summary>'
+        + (groups.get(status).length ? '<ul class="kds-queue-list">' + groups.get(status).map(queue).join('') + '</ul>' : '<p class="small">本阶段暂无订单</p>') + '</details>').join('') + '</div>'
+      + '<p class="small">展开或收起每个阶段，队列沿用本次快照顺序。只读辅助，非独立制作任务；下方原订单卡仍保留操作及纸单预览，未联接打印机或通知设备。</p></div>';
   }
   function kitchenTicket(o) {
     return '<details class="kds-ticket"><summary>后厨制作纸单预览（未打印）</summary><div class="kds-paper">'

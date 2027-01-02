@@ -980,3 +980,12 @@ body.hq-desktop .topbar-inner,body.hq-desktop main,body.hq-desktop footer{max-wi
 .dish-compare caption{text-align:start;margin-bottom:6px}
 .dish-compare td,.dish-compare th{text-align:start;vertical-align:top;white-space:normal;overflow-wrap:anywhere;padding:6px;border-bottom:1px solid var(--line)}
 .dish-compare tr>:first-child{width:4.2em}
+
+/* Read-only stage queues inside the existing store snapshot. */
+.kds-counts>.kds-queue{min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:12px}
+.kds-queue summary{cursor:pointer;font-weight:650;overflow-wrap:anywhere}
+.kds-queue summary strong{display:block;margin:6px 0}
+.kds-queue-list{list-style:none;margin:12px 0 0;padding:0;max-height:27rem;overflow:auto}
+.kds-queue-list>li{padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.kds-queue-list ul{margin:6px 0;padding-inline-start:18px}
+.kds-queue-list p{margin:6px 0}
