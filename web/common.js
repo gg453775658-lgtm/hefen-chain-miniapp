@@ -353,8 +353,7 @@
     + '<path d="M168 104c-4-24 10-44 26-48 8-2 15 3 16 12 2 14-6 28-14 38l-13-4c7-9 13-20 12-30-1-5-4-6-7-5-10 3-18 17-15 35Z" fill="#FFFDF9" stroke="#E4DDD0" stroke-width="1.2"/>'
     + '<path d="M174 68l114-36M177 82l116-24" stroke="#C9A87C" stroke-width="5.5" stroke-linecap="round"/>'
     + '<circle cx="118" cy="118" r="3" fill="#5D8C4A"/><circle cx="146" cy="126" r="2.8" fill="#5D8C4A"/><circle cx="206" cy="119" r="3" fill="#5D8C4A"/>'
-    + '<rect x="264" y="168" width="32" height="32" rx="6" fill="#C82820"/>'
-    + '<text x="280" y="191" text-anchor="middle" fill="#FFFFFF" font-size="18" font-weight="900" font-family="Songti SC,serif">浔</text>'
+    + '<image href="/art/xunwei-final.png" x="248" y="158" width="52" height="52" preserveAspectRatio="xMidYMid meet"/>'
     + '</svg>';
 
   function dishArt(art) {

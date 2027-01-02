@@ -75,6 +75,7 @@ const staticRoutes = new Map([
   ['/app.js', ['web/app.js', 'application/javascript; charset=utf-8']],
   ['/store.js', ['web/store.js', 'application/javascript; charset=utf-8']],
   ['/hq.js', ['web/hq.js', 'application/javascript; charset=utf-8']],
+  ['/art/xunwei-final.png', ['miniprogram/art/xunwei-final.png', 'image/png']],
   ['/art/banner-bowl.png', ['miniprogram/art/banner-bowl.png', 'image/png']],
 ]);
 const isLoopbackIP = x => x === '127.0.0.1' || x === '::1' || x === '::ffff:127.0.0.1';

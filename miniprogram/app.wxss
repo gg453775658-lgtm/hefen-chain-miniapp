@@ -80,19 +80,13 @@ button[disabled] {
   min-width: 0;
 }
 
-.seal-mark {
-  width: 64rpx;
-  height: 64rpx;
-  border-radius: 16rpx;
-  background: #C82820;
-  color: #FFFFFF;
-  font-size: 36rpx;
-  font-weight: 900;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.brand-mark {
+  width: 80rpx;
+  height: 80rpx;
+  max-width: 80px;
+  max-height: 80px;
+  display: block;
   flex: none;
-  border: 2rpx solid rgba(255, 255, 255, 0.25);
 }
 
 .brand-text {

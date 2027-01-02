@@ -3,7 +3,7 @@
   <!-- 品牌顶栏 -->
   <view class="brand-bar">
     <view class="brand-lockup">
-      <view class="seal-mark">浔</view>
+      <image class="brand-mark" src="/art/xunwei-final.png" mode="aspectFit" aria-hidden="true" />
       <view class="brand-text">
         <text class="brand-name">浔味·河粉工厂连锁</text>
         <text class="brand-sub">广西梧州风味 · 现切河粉</text>
@@ -72,7 +72,7 @@
 
     <!-- 品牌横幅（来自目录接口） -->
     <view class="hero" wx:if="{{banner.active !== false}}">
-      <view class="hero-deco-seal">浔</view>
+      <image class="hero-brand-mark" src="/art/xunwei-final.png" mode="aspectFit" aria-hidden="true" />
       <view class="hero-kicker-row">
         <view class="hero-kicker-line"></view>
         <text class="hero-kicker">{{banner.kicker}}</text>
