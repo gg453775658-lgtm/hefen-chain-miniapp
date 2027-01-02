@@ -76,20 +76,12 @@ footer{
   gap:10px;
   flex-wrap:wrap;
 }
-.seal-mark{
-  width:34px;
-  height:34px;
-  border-radius:8px;
-  background:var(--seal);
-  color:#FFFFFF;
-  display:inline-flex;
-  align-items:center;
-  justify-content:center;
-  font-family:"Songti SC","Noto Serif SC",Georgia,serif;
-  font-size:18px;
-  font-weight:900;
+.brand-mark{
+  display:block;
+  width:44px;
+  height:auto;
+  object-fit:contain;
   flex:none;
-  box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.3);
 }
 .brand-title{
   font-size:clamp(18px,2.4vw,21px);
