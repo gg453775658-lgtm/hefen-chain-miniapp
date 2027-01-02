@@ -143,6 +143,8 @@
 
     <view class="card muted" wx:if="{{loading &amp;&amp; !catalog.length}}">正在载入菜单与余量…</view>
 
+    <view class="card muted" wx:if="{{online &amp;&amp; !loading &amp;&amp; !menuStale &amp;&amp; storeOpen &amp;&amp; !catalog.length}}">本店暂未展示菜品。可在上方切换门店，或稍后再来。</view>
+
     <!-- Browse only: categories/search never change the catalog or stock states. -->
     <view class="card menu-browse" wx:if="{{catalog.length}}">
       <view class="row-between">
